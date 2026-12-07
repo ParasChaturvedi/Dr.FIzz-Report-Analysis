@@ -16,6 +16,7 @@ from .rules import _f
 # Used only to say "this page gets far fewer clicks than its position should".
 EXPECTED_CTR = {1: 0.28, 2: 0.15, 3: 0.10, 4: 0.07, 5: 0.05, 6: 0.04, 7: 0.03, 8: 0.03, 9: 0.025, 10: 0.02}
 QUESTION = re.compile(r"^(how|what|why|when|which|who|where|can|do|does|is|are|should|best|top|vs\b)|\bvs\b|\?$", re.I)
+UTILITY = re.compile(r"/(thank-?you|thanks|cart|checkout|my-account|account|login|register|lost-password|order-received|wishlist|search|privacy-policy|terms[^/]*|cookie[^/]*|refund[^/]*)/?$", re.I)
 SKIP_TYPES = {"elementor_library", "wp_block", "wp_template", "wp_template_part", "wp_navigation", "attachment"}
 
 SIGNAL_NAMES = {
@@ -154,8 +155,8 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
         for it in inventory:
             if it.get("status") != "publish" or it.get("type") in SKIP_TYPES or not it.get("url"):
                 continue
-            if "?" in it["url"]:
-                continue
+            if "?" in it["url"] or UTILITY.search(it["url"]):
+                continue  # utility and legal pages are not search targets
             seo = it.get("seo") or {}
             if seo.get("noindex"):
                 continue
