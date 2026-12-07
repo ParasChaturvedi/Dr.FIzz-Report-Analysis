@@ -14,6 +14,8 @@ import ThemeToggle from "./components/ThemeToggle";
 import SidebarInfoPanel from "./components/SidebarInfoPanel";
 import Dashboard from "./components/Dashboard";
 import ContentEditor from "./components/ContentEditor";
+import SitesPanel from "./components/admin/SitesPanel";
+import { useAuthUser } from "./components/auth/authContext";
 import { prefetchOpportunitiesAndContent } from "@/lib/prefetch-opportunities";
 
 /* ---------- Mobile-only compact steps: 3 / 2 with dotted connectors ---------- */
@@ -132,6 +134,18 @@ export default function Home() {
 
   const [editorData, setEditorData] = useState(null);
   const [catalog, setCatalog] = useState([]);
+
+  // "My Website" opens as a full page in the main area (same sidebar), like a step.
+  // null | { siteId }. Leaving it returns to whatever step was showing.
+  const auth = useAuthUser();
+  const [myWebsite, setMyWebsite] = useState(null);
+  useEffect(() => {
+    const open = (e) => setMyWebsite({ siteId: e?.detail?.siteId || null, at: Date.now() });
+    window.addEventListener("app:open-my-websites", open);
+    return () => window.removeEventListener("app:open-my-websites", open);
+  }, []);
+  useEffect(() => { setMyWebsite(null); }, [currentStep]);
+  useEffect(() => { if (myWebsite) scrollContainerRef.current?.scrollTo?.(0, 0); }, [myWebsite]);
 
   const infoRef = useRef(null);
   const scrollContainerRef = useRef(null);
@@ -506,10 +520,10 @@ export default function Home() {
       />
 
       {/* Dashboard has its own theme toggle inside the header (Figma) */}
-      {currentStep !== "dashboard" && <ThemeToggle />}
+      {currentStep !== "dashboard" && !myWebsite && <ThemeToggle />}
 
       <main className={`flex-1 min-w-0 flex flex-col min-h-0 transition-all duration-300 ${mainOffsetClass}`}>
-        {currentStep !== "5b" && currentStep !== "dashboard" && currentStep !== "contentEditor" && (
+        {!myWebsite && currentStep !== "5b" && currentStep !== "dashboard" && currentStep !== "contentEditor" && (
           <>
             <MobileStepsThreeTwo currentStep={currentStep} />
 
@@ -537,12 +551,14 @@ export default function Home() {
           <div
             ref={scrollContainerRef}
             className={`relative flex-1 min-w-0 h-full bg-[var(--bg-panel)] shadow-sm ${
-              currentStep === "dashboard" || currentStep === "contentEditor" || currentStep === "5b"
+              myWebsite || currentStep === "dashboard" || currentStep === "contentEditor" || currentStep === "5b"
                 ? "rounded-2xl"
                 : "rounded-bl-2xl rounded-br-2xl"
             } overflow-y-scroll overscroll-contain no-scrollbar`}
           >
-            {renderCurrentStep()}
+            {myWebsite
+              ? <SitesPanel key={myWebsite.at} variant="page" isAdmin={!!auth?.user?.pluginKeyAdmin} initialSiteId={myWebsite.siteId} onClose={() => setMyWebsite(null)} />
+              : renderCurrentStep()}
           </div>
         </div>
       </main>

@@ -493,7 +493,8 @@ function NotConnectedGate({ onLinked, offline = null }) {
 }
 
 /* ---------------- panel ---------------- */
-export default function SitesPanel({ onClose, isAdmin, initialSiteId }) {
+export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = "modal" }) {
+  const asPage = variant === "page";
   const [sites, setSites] = useState(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState(initialSiteId || null);
@@ -517,24 +518,34 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId }) {
   const live = isAdmin || !!sites?.some((x) => x.live || x.needs_renewal);
   const lastOffline = !live ? sites?.find((x) => x.linked_to_you) : null;
   useEffect(() => {
+    if (asPage) return undefined;
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, asPage]);
+
+  const outer = asPage
+    ? { className: "min-h-full w-full flex flex-col [&_button]:cursor-pointer [&_button:disabled]:cursor-not-allowed", style: { background: "#F7F7F9", fontFamily: FONT }, role: "region", "aria-label": "My websites" }
+    : { className: "fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-6 [&_button]:cursor-pointer [&_button:disabled]:cursor-not-allowed", style: { background: "rgba(10,10,15,0.55)", fontFamily: FONT }, role: "dialog", "aria-modal": "true", "aria-label": "My websites" };
+  const inner = asPage
+    ? { className: "w-full flex-1 flex flex-col", style: { background: "#F7F7F9" } }
+    : { className: "w-full max-w-[1180px] max-h-[92vh] rounded-2xl overflow-hidden flex flex-col", style: { background: "#F7F7F9", boxShadow: "0 24px 80px rgba(0,0,0,0.4)" } };
 
   return (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-6 [&_button]:cursor-pointer [&_button:disabled]:cursor-not-allowed" style={{ background: "rgba(10,10,15,0.55)", fontFamily: FONT }} role="dialog" aria-modal="true" aria-label="My websites">
-      <div className="w-full max-w-[1180px] max-h-[92vh] rounded-2xl overflow-hidden flex flex-col" style={{ background: "#F7F7F9", boxShadow: "0 24px 80px rgba(0,0,0,0.4)" }}>
+    <div {...outer}>
+      <div {...inner}>
         <div style={{ height: 4, background: "linear-gradient(90deg, #CA5223 0%, #E5741F 45%, #FA9D15 100%)" }} />
-        <div className="flex items-center justify-between px-6 py-4" style={{ background: "#fff", borderBottom: "1px solid #ECECEF" }}>
+        <div className={`flex items-center justify-between px-6 py-4 ${asPage ? "sticky top-0 z-10" : ""}`} style={{ background: "#fff", borderBottom: "1px solid #ECECEF" }}>
           <div>
             <div style={{ fontSize: 18, fontWeight: 700, color: "#111" }}>{isAdmin ? "Connected websites" : "My websites"}</div>
             <div style={{ fontSize: 12.5, color: "#6B7280" }}>{isAdmin ? "Every website with the DoctorFizz plugin, and what each one has sent" : "Websites linked to your account through the DoctorFizz WordPress plugin"}</div>
           </div>
-          <button onClick={onClose} aria-label="Close" className="rounded-lg h-9 w-9 grid place-items-center hover:bg-[#F3F4F6]" style={{ border: "1px solid #E5E7EB", color: "#374151", fontSize: 18 }}>×</button>
+          {asPage
+            ? <button onClick={onClose} className="rounded-lg h-9 px-3 inline-flex items-center gap-1.5 hover:bg-[#F3F4F6]" style={{ border: "1px solid #E5E7EB", color: "#374151", fontSize: 13.5, fontWeight: 600 }}><span aria-hidden>←</span> Back</button>
+            : <button onClick={onClose} aria-label="Close" className="rounded-lg h-9 w-9 grid place-items-center hover:bg-[#F3F4F6]" style={{ border: "1px solid #E5E7EB", color: "#374151", fontSize: 18 }}>×</button>}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5">
+        <div className={asPage ? "flex-1 p-4 sm:p-6" : "flex-1 overflow-y-auto p-5"}>
           {error && <div className="rounded-xl px-4 py-3 mb-4" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13.5 }}>{error}</div>}
           {!sites && !error && <div style={{ color: "#6B7280", fontSize: 14, padding: 24 }}>Loading…</div>}
 
