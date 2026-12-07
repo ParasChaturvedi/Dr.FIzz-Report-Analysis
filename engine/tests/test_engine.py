@@ -60,6 +60,7 @@ def test_location_from_wordpress():
     assert analyze.pick_location({}, {"timezone": "Asia/Kolkata"})[0] == "India"
     assert analyze.pick_location({}, {"timezone": "UTC+5", "locale": "en_GB"})[0] == "United Kingdom"
     assert analyze.pick_location({}, {"timezone": "UTC", "locale": "en"})[0] is None
+    assert analyze.pick_location({}, {"timezone": "+00:00", "locale": "en_US"})[0] is None
     assert analyze.pick_location({"location_name": "Canada"}, {"timezone": "Asia/Kolkata"})[0] == "Canada"
 
 

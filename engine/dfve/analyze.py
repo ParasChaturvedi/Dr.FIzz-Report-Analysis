@@ -33,7 +33,8 @@ def pick_location(payload: dict, meta: dict) -> tuple[str | None, str]:
         return TZ_COUNTRY[tz], f"WordPress timezone {tz}"
     loc = (meta or {}).get("locale") or ""
     m = re.match(r"^[a-z]{2}_([A-Z]{2})", loc)
-    if m and m.group(1) in LOCALE_COUNTRY:
+    # en_US is WordPress's default language, so it says nothing about the country.
+    if m and loc != "en_US" and m.group(1) in LOCALE_COUNTRY:
         return LOCALE_COUNTRY[m.group(1)], f"WordPress language {loc}"
     return None, f"WordPress timezone ({tz or 'not set'}) and language ({loc or 'not set'}) do not name a country"
 
