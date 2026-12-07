@@ -129,7 +129,7 @@ export async function GET(req) {
       (await sessionsCol())?.find({ userId: { $in: [String(u._id), u._id] } }, { projection: { _id: 0, createdAt: 1, expiresAt: 1, ua: 1, ip: 1, lastSeenAt: 1 } }).sort({ createdAt: -1 }).limit(20).toArray() ?? [],
       siteRows({ linked_user_id: String(u._id) }),
     ]);
-    return json({ ok: true, user: { ...publicUser(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled }, activity: activity.map(act), sessions, sites });
+    return json({ ok: true, is_me: String(u._id) === String(a.user._id), user: { ...publicUser(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled }, activity: activity.map(act), sessions, sites });
   }
 
   if (section === "sites") return json({ ok: true, sites: await siteRows() });
