@@ -19,6 +19,7 @@ import {
   Network,
   Target,
   Globe,
+  ShieldCheck,
 } from "lucide-react";
 import { useAuthUser } from "./auth/authContext";
 
@@ -71,6 +72,18 @@ export default function Sidebar({
     window.addEventListener("app:my-website-state", on);
     return () => window.removeEventListener("app:my-website-state", on);
   }, []);
+  // Admin is open (one of the admin pages is showing): its item shows as active.
+  const isAdmin = user?.role === "admin" || !!user?.pluginKeyAdmin;
+  const [adminOpen, setAdminOpen] = useState(false);
+  useEffect(() => {
+    const on = (e) => setAdminOpen(!!e?.detail?.open);
+    window.addEventListener("app:admin-state", on);
+    return () => window.removeEventListener("app:admin-state", on);
+  }, []);
+  const openAdmin = (e) => {
+    const r = e?.currentTarget?.getBoundingClientRect?.();
+    try { window.dispatchEvent(new CustomEvent("app:open-admin", { detail: { top: r ? r.top : null } })); } catch {}
+  };
   const displayName = user?.name || "Profile";
   const avatarUrl = user?.avatar || null;
   const initials = (() => {
@@ -117,6 +130,7 @@ export default function Sidebar({
           <div className="my-2 w-8 border-t border-[#191A1A]/20" />
           {railItem(Grid, "Others", false, () => {})}
           {railItem(Globe, "My Website", myWebsiteOpen, () => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} })}
+          {isAdmin && railItem(ShieldCheck, "Admin", adminOpen, openAdmin)}
         </nav>
 
         <div className="flex-1" />
@@ -241,6 +255,7 @@ export default function Sidebar({
               active={myWebsiteOpen}
               onClick={() => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} }}
             />
+            {isAdmin && <NavItem label="Admin" Icon={ShieldCheck} active={adminOpen} onClick={openAdmin} />}
           </>
         ) : (
           // editor variant

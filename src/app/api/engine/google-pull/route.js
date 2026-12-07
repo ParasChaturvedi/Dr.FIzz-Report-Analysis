@@ -1,9 +1,10 @@
 // POST /api/engine/google-pull  { site_id }   header X-DFVE-Engine: <engine secret>
-// The engine (VPS) asks for the weekly Search Console + GA4 pull of one site.
+// The engine (VPS) asks for the weekly Search Console + GA4 (+ Bing Webmaster) pull of one site.
 // The pull runs here because this server holds the Google client secret.
 import { NextResponse } from "next/server";
 import { engineSecretOk, getGoogleConn, pullGoogle } from "@/lib/plugin/googleSite";
 import { sitesCol } from "@/lib/plugin/sites";
+import { getBingConn, pullBing } from "@/lib/plugin/bingSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,9 +17,13 @@ export async function POST(req) {
   const site = sc ? await sc.findOne({ site_id: String(body.site_id || ""), status: "connected" }) : null;
   if (!site) return NextResponse.json({ error: "site not found" }, { status: 404 });
   const conn = await getGoogleConn(site.site_id);
-  if (!conn || conn.status !== "connected") return NextResponse.json({ ok: true, skipped: "Google is not connected for this site." });
+  const bconn = await getBingConn(site.site_id);
+  const result = {};
+  const skipped = [];
   try {
-    return NextResponse.json({ ok: true, result: await pullGoogle(site, conn) });
+    if (conn?.status === "connected") Object.assign(result, await pullGoogle(site, conn)); else skipped.push("Google is not connected for this site.");
+    if (bconn) result.bing = await pullBing(site, bconn); else skipped.push("Bing Webmaster is not connected.");
+    return NextResponse.json({ ok: true, result, skipped: skipped.join(" ") || null });
   } catch (e) {
     return NextResponse.json({ error: String(e?.message || e).slice(0, 300) }, { status: 502 });
   }

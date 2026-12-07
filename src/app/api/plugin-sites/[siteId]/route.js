@@ -36,6 +36,7 @@ export async function GET(req, { params }) {
       last_seen_at: found.site.last_seen_at || null,
     }, { headers: noStore });
   }
-  const data = await buildDashboard(found.site, found.key);
+  const { limits, ...rest } = await buildDashboard(found.site, found.key);
+  const data = isKeyAdmin(user) ? { ...rest, limits } : rest; // cost figures are for the DoctorFizz admin only
   return NextResponse.json({ data: { ...data, status: found.site.status, ...lv, key_state: state } }, { headers: noStore });
 }

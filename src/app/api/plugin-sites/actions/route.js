@@ -9,6 +9,8 @@
 //   { action: "analyze", site_id, location_name? } → queue a full analysis now
 //   { action: "shortlist_edit", site_id, remove: [kw], add: [kw] }        → hand edits to the keyword shortlist
 //   { action: "prompts_edit", site_id, remove_ids: [id], add: [{prompt, campaign}] } → new prompt set version
+//   { action: "bing_connect", site_id, api_key } | { action: "bing_pull" | "bing_disconnect", site_id }
+//   { action: "csv_import", site_id, engine: "google"|"bing", csv }       → Search Console or Bing export
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
@@ -16,6 +18,7 @@ import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser,
 import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { connectBing, disconnectBing, getBingConn, importCsv, pullBing } from "@/lib/plugin/bingSite";
 import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
@@ -69,6 +72,30 @@ export async function POST(req) {
     if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
+  }
+  if (action.startsWith("bing_") || action === "csv_import") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const sid = found.site.site_id;
+    if (action === "bing_disconnect") return json(await disconnectBing(sid));
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    const by = `app:${String(user.email || "").toLowerCase()}`;
+    if (action === "csv_import") {
+      if (body.engine === "google" && (await getGoogleConn(sid))?.status === "connected") return json({ error: "Search Console is connected, so its data is pulled automatically every week. No upload needed." }, 409);
+      if (body.engine === "bing" && (await getBingConn(sid))) return json({ error: "Bing Webmaster is connected, so its data is pulled automatically every week. No upload needed." }, 409);
+      const r = await importCsv(found.site, { engine: String(body.engine || ""), csv: body.csv }, by);
+      return r.ok ? json(r) : json({ error: r.error }, 400);
+    }
+    if (action === "bing_connect") {
+      const r = await connectBing(found.site, body.api_key, by);
+      if (r.error) return json({ error: r.error }, 400);
+      return json({ ...r, pull: await pullBing(found.site, await getBingConn(sid)) });
+    }
+    if (action === "bing_pull") {
+      const conn = await getBingConn(sid);
+      if (!conn) return json({ error: "Connect Bing Webmaster first." }, 409);
+      return json({ ok: true, pull: await pullBing(found.site, conn) });
+    }
   }
   if (action === "shortlist_edit" || action === "prompts_edit") {
     const found = await getVisibleSite(user, String(body.site_id || ""));

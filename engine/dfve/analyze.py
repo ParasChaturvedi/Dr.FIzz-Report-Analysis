@@ -143,8 +143,9 @@ def run(job: dict, lease) -> dict:
     checked = set()
     if c["status"] == "ok":
         lease.progress("signals", "Search Console, GA4 and WordPress data")
-        findings += signals.evaluate(c, gsc_snap, ga4_snap, inv_items)
-        checked = {"gsc." if gsc_snap else None, "ga4." if ga4_snap else None, "wp." if inv_items else None} - {None}
+        bing_snap = latest_snapshot("ve_bing_snapshots", site_id)
+        findings += signals.evaluate(c, gsc_snap, ga4_snap, inv_items, bing_snap)
+        checked = {"gsc." if gsc_snap else None, "ga4." if ga4_snap else None, "wp." if inv_items else None, "bing." if bing_snap else None} - {None}
     t = _now()
     if findings:
         col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
@@ -164,7 +165,7 @@ def run(job: dict, lease) -> dict:
     resolved = 0
     if c["status"] == "ok":
         for key, r in existing.items():
-            data_rule = r["rule_id"].split(".")[0] + "." in {"gsc.", "ga4.", "wp."}
+            data_rule = r["rule_id"].split(".")[0] + "." in {"gsc.", "ga4.", "wp.", "bing."}
             if data_rule and r["rule_id"].split(".")[0] + "." not in checked:
                 continue  # that data did not come in this run, so it says nothing about the fix
             if r["status"] == "proposed" and key not in fired:
@@ -209,4 +210,4 @@ def run(job: dict, lease) -> dict:
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
-            "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv}
+            "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv}

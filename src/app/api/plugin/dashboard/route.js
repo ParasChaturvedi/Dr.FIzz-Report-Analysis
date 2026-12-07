@@ -14,6 +14,7 @@ export async function POST(req) {
   const kc = await keysCol();
   const key = kc && v.site.key_id ? await kc.findOne({ key_id: v.site.key_id }) : null;
   await touchSite(v.site.site_id);
-  const data = await buildDashboard(v.site, key);
+  const { limits, ...data } = await buildDashboard(v.site, key); // cost figures are for the DoctorFizz admin only
+  void limits;
   return NextResponse.json({ ok: true, data }, { headers: { "cache-control": "no-store" } });
 }

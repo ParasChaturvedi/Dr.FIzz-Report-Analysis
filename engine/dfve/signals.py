@@ -25,6 +25,7 @@ SIGNAL_NAMES = {
     "gsc.question_gap": "People ask this on Google and the page does not answer it well",
     "gsc.competing_pages": "Two or more pages compete for the same search",
     "gsc.no_impressions": "Indexable page that Google never showed in 28 days",
+    "bing.striking_distance": "Close to page 1 on Bing (and Copilot, which searches Bing) for a real search",
     "gsc.not_indexed": "Google has not indexed this page (URL Inspection)",
     "gsc.canonical_mismatch": "Google picked a different canonical URL than the page declares",
     "ga4.low_engagement": "Visitors land here and leave without engaging",
@@ -78,7 +79,7 @@ def _floor(values, frac=0.2, minimum=5):
     return max(minimum, vals[0] * frac if len(vals) > 5 else minimum)
 
 
-def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[dict] | None) -> list[dict]:
+def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[dict] | None, bing: dict | None = None) -> list[dict]:
     out = []
     pages = crawl.get("pages") or []
     by_norm = {}
@@ -198,6 +199,24 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
                                       f"This page is in the sitemap and indexable, but Google did not show it once in {window}.",
                                       "Check it in Search Console (URL Inspection) to see if it is indexed. If it is not, request indexing; if it is, give it a clear search target in the title and H1 and link to it from related pages.",
                                       {"impressions": 0, "window": window}))
+
+    # ── Bing Webmaster (Bing also feeds Copilot and ChatGPT search) ──
+    if bing and bing.get("status") == "ok":
+        tq = bing.get("top_queries") or []
+        imp_floor = _floor([q.get("impressions") for q in tq], 0.1, 10)
+        gpage = {(q.get("query") or "").lower(): q.get("page") for q in (gsc or {}).get("top_queries") or []}
+        by_page = {}
+        for q in tq:
+            pos, imp = q.get("position"), q.get("impressions") or 0
+            if pos and imp >= imp_floor and 4 <= pos <= 20:
+                by_page.setdefault(gpage.get(q["query"].lower()) or base, []).append(q)
+        for page, qs in list(by_page.items())[:25]:
+            qs = qs[:8]
+            listing = "; ".join(f'"{q["query"]}" position {q["position"]}, {q.get("impressions") or 0} impressions' for q in qs)
+            out.append(_f("bing.striking_distance", "Bing", 2, page,
+                          f"Close to page 1 on Bing ({bing.get('window') or 'last 28 days'}): {listing}. Bing results also feed Copilot and ChatGPT search.",
+                          "For each search, make one page the clear answer: use the words in its title, H1 and first paragraph, answer it directly near the top, and link to it from related pages with that wording.",
+                          {"keywords": [q["query"] for q in qs], "positions": [q["position"] for q in qs]}))
 
     # ── GA4 ──
     if ga4 and ga4.get("status") == "ok":

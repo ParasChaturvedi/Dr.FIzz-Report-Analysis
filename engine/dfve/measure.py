@@ -102,6 +102,7 @@ def build(site: dict) -> dict:
     # Rankings of the shortlist (Search Console first, DataForSEO otherwise).
     kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    bing = col("ve_bing_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     ga4 = col("ve_ga4_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     rankings, avg_rank, ranked = None, None, []
     if kw and kw.get("items"):
@@ -124,6 +125,7 @@ def build(site: dict) -> dict:
         "avg_rank": avg_rank, "keywords_ranked": len(ranked), "keywords_total": len((kw or {}).get("items") or []),
         "gsc_clicks": ((gsc or {}).get("totals") or {}).get("clicks"), "gsc_impressions": ((gsc or {}).get("totals") or {}).get("impressions"),
         "ai_referral_sessions": sum(a.get("sessions") or 0 for a in (ga4 or {}).get("ai_referrals") or []) if ga4 else None,
+        "bing_clicks": ((bing or {}).get("totals") or {}).get("clicks"), "bing_impressions": ((bing or {}).get("totals") or {}).get("impressions"),
         "ga4_sessions": ((ga4 or {}).get("totals") or {}).get("sessions") if ga4 else None,
         "seo_score": _score(seo_parts, SEO_W), "geo_score": _score(geo_parts, GEO_W),
         "seo_parts": {k: round(v) if v is not None else None for k, v in seo_parts.items()},

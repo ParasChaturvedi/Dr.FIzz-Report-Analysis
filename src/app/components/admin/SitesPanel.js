@@ -183,6 +183,60 @@ function stageLines(d) {
 }
 
 /* ---------------- Connect Google (Search Console + GA4) for one website ---------------- */
+function BingCard({ d, siteId, act, reload, canRun }) {
+  const b = d.bing || { status: "not_connected" };
+  const [key, setKey] = useState("");
+  const [msg, setMsg] = useState("");
+  const [working, setWorking] = useState(false);
+  const run = async (payload, done) => {
+    setWorking(true); setMsg("");
+    try { const r = await act({ site_id: siteId, ...payload }); setMsg(done(r)); reload(); } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const upload = (engine) => (e) => {
+    const f = e.target.files?.[0];
+    e.target.value = "";
+    if (!f) return;
+    if (f.size > 5_000_000) { setMsg("The file is too large (5 MB at most)."); return; }
+    f.text().then((csv) => run({ action: "csv_import", engine, csv }, (r) => `${engine === "google" ? "Search Console" : "Bing"} ${r.kind} file read: ${r.rows} rows. It is used in the next analysis.`));
+  };
+  const pullText = (r) => (r.pull?.status === "ok" ? `Bing: ${r.pull.rows} searches pulled.` : r.pull?.error || "Saved.");
+  const bd = d.bing_data;
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Bing Webmaster Tools</div>
+      <div style={{ fontSize: 12.5, color: "#6B7280" }}>
+        {b.status === "connected"
+          ? `Connected: ${b.site_url}. Last pull ${when(b.last_pull_at)}.${bd?.totals ? ` ${bd.totals.clicks} clicks, ${bd.totals.impressions} impressions, ${bd.totals.queries} searches.` : ""} Pulled again every week. Bing results also feed Copilot and ChatGPT search.`
+          : "Paste your Bing Webmaster API key (Bing Webmaster Tools, Settings, API access). DoctorFizz pulls Bing searches every week and sends your sitemap to Bing when pages change."}
+      </div>
+      {canRun && (
+        <div className="flex gap-2 flex-wrap items-center mt-3">
+          {b.status === "connected" ? <>
+            <button disabled={working} onClick={() => run({ action: "bing_pull" }, pullText)} style={btn(true)}>{working ? "Pulling…" : "Pull Bing data now"}</button>
+            <button disabled={working} onClick={() => window.confirm("Disconnect Bing from this website? Stored Bing data stays; new pulls stop.") && run({ action: "bing_disconnect" }, () => "Bing disconnected.")} style={btn(false)}>Disconnect</button>
+          </> : (
+            <form className="flex gap-2 flex-wrap items-center" onSubmit={(e) => { e.preventDefault(); run({ action: "bing_connect", api_key: key }, (r) => { setKey(""); return `Bing connected (${r.site_url}). ${pullText(r)}`; }); }}>
+              <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)} placeholder="Bing Webmaster API key" style={{ ...inputStyle, minWidth: 280 }} />
+              <button type="submit" disabled={working || key.trim().length < 16} style={btn(true)}>{working ? "Connecting…" : "Connect Bing"}</button>
+            </form>
+          )}
+        </div>
+      )}
+      {canRun && (
+        <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+          No account to connect? Upload a CSV export instead (Queries or Pages):{" "}
+          {d.google?.status !== "connected" && <label style={{ color: "#111", fontWeight: 600, textDecoration: "underline", cursor: "pointer", marginRight: 12 }}>Search Console CSV<input type="file" accept=".csv,text/csv" onChange={upload("google")} style={{ display: "none" }} /></label>}
+          {b.status !== "connected" && <label style={{ color: "#111", fontWeight: 600, textDecoration: "underline", cursor: "pointer" }}>Bing CSV<input type="file" accept=".csv,text/csv" onChange={upload("bing")} style={{ display: "none" }} /></label>}
+          {d.google?.status === "connected" && b.status === "connected" && <span>not needed, both are connected.</span>}
+          {d.csv_google && <div>Search Console CSV in use: {d.csv_google.queries} searches, {d.csv_google.pages} pages, uploaded {when(d.csv_google.created_at)}.</div>}
+        </div>
+      )}
+      {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
+    </div>
+  );
+}
+
 function GoogleCard({ d, siteId, act, reload, canRun }) {
   const g = d.google || { status: "not_connected" };
   const [props, setProps] = useState(null);
@@ -444,6 +498,7 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
       </div>
 
       <GoogleCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
+      <BingCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
 
       <div>
         <H>What the crawl found</H>

@@ -287,6 +287,11 @@ export async function resubmitSitemaps(site, conn, reason = "manual") {
       results.push({ path, ok: false, error: String(e?.message || e).slice(0, 160) });
     }
   }
+  try {
+    const { getBingConn, submitBingSitemaps } = await import("@/lib/plugin/bingSite");
+    const b = await getBingConn(site.site_id);
+    if (b) results.push(...(await submitBingSitemaps(b, [...new Set(paths)])).map((x) => ({ ...x, engine: "bing" })));
+  } catch { /* Bing is optional */ }
   const rec = { at: new Date(), reason, results };
   await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_sitemap_submit: rec } });
   return rec;
