@@ -80,9 +80,8 @@ export default function Sidebar({
     window.addEventListener("app:admin-state", on);
     return () => window.removeEventListener("app:admin-state", on);
   }, []);
-  const openAdmin = (e) => {
-    const r = e?.currentTarget?.getBoundingClientRect?.();
-    try { window.dispatchEvent(new CustomEvent("app:open-admin", { detail: { top: r ? r.top : null } })); } catch {}
+  const openAdmin = () => {
+    try { window.dispatchEvent(new Event("app:open-admin-console")); } catch {}
   };
   const displayName = user?.name || "Profile";
   const avatarUrl = user?.avatar || null;

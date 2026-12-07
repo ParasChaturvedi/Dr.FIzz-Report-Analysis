@@ -15,6 +15,7 @@ import SidebarInfoPanel from "./components/SidebarInfoPanel";
 import Dashboard from "./components/Dashboard";
 import ContentEditor from "./components/ContentEditor";
 import SitesPanel from "./components/admin/SitesPanel";
+import AdminConsole from "./components/admin/AdminConsole";
 import { useAuthUser } from "./components/auth/authContext";
 import { prefetchOpportunitiesAndContent } from "@/lib/prefetch-opportunities";
 
@@ -141,12 +142,16 @@ export default function Home() {
   const [myWebsite, setMyWebsite] = useState(null);
   // Tell the sidebar whether My Website is open (its item turns active).
   useEffect(() => {
-    try { window.dispatchEvent(new CustomEvent("app:my-website-state", { detail: { open: !!myWebsite } })); } catch {}
+    try { window.dispatchEvent(new CustomEvent("app:my-website-state", { detail: { open: !!myWebsite && !myWebsite.admin } })); } catch {}
+    try { window.dispatchEvent(new CustomEvent("app:admin-state", { detail: { open: !!myWebsite?.admin } })); } catch {}
   }, [myWebsite]);
   useEffect(() => {
     const open = (e) => setMyWebsite({ siteId: e?.detail?.siteId || null, at: Date.now() });
+    // Admin console (admins only) opens as a full page in the same place.
+    const openAdmin = () => setMyWebsite({ admin: true, at: Date.now() });
     window.addEventListener("app:open-my-websites", open);
-    return () => window.removeEventListener("app:open-my-websites", open);
+    window.addEventListener("app:open-admin-console", openAdmin);
+    return () => { window.removeEventListener("app:open-my-websites", open); window.removeEventListener("app:open-admin-console", openAdmin); };
   }, []);
   const stepRef = useRef(currentStep);
   useEffect(() => {
@@ -577,7 +582,9 @@ export default function Home() {
                 : "rounded-bl-2xl rounded-br-2xl"
             } overflow-y-scroll overscroll-contain no-scrollbar`}
           >
-            {myWebsite
+            {myWebsite?.admin
+              ? <AdminConsole key={myWebsite.at} onClose={() => setMyWebsite(null)} onOpenSite={(siteId) => setMyWebsite({ siteId, at: Date.now() })} />
+              : myWebsite
               ? <SitesPanel key={myWebsite.at} variant="page" isAdmin={!!auth?.user?.pluginKeyAdmin} initialSiteId={myWebsite.siteId} notice={myWebsite.notice || null} onClose={() => setMyWebsite(null)} />
               : renderCurrentStep()}
           </div>

@@ -144,7 +144,7 @@ export function publicUser(user) {
 }
 
 // Append-only activity log for the admin panel. Best-effort — never throws.
-export async function logActivity({ userId, email, type, detail, path, ua }) {
+export async function logActivity({ userId, email, type, detail, path, ua, ip }) {
   try {
     const a = await activityCol();
     if (!a) return;
@@ -155,6 +155,7 @@ export async function logActivity({ userId, email, type, detail, path, ua }) {
       detail: detail || null,
       path: path || null,
       ua: ua || null,
+      ip: ip || null,
       at: new Date(),
     });
   } catch {}

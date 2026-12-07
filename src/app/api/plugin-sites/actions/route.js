@@ -17,6 +17,8 @@ import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
 import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
+import { getCollection } from "@/lib/cache/mongo";
+import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing } from "@/lib/plugin/bingSite";
 import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
@@ -27,10 +29,36 @@ export const dynamic = "force-dynamic";
 const noStore = { "cache-control": "no-store" };
 const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStore });
 
+// Every website action goes to the admin activity log: who, what, which site, result.
+// Secrets and file contents (Bing key, CSV) are never logged.
+const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
+  decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", prompts_edit: "edited the prompt set",
+  bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export",
+  google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap" };
+
 export async function POST(req) {
   const user = await sessionUser(req);
   if (!user) return json({ error: "Please log in first." }, 401);
   const body = await req.json().catch(() => ({}));
+  const res = await handle(req, user, body);
+  const what = LOGGED[String(body.action || "")];
+  if (what) {
+    let err = null;
+    if (res.status >= 400) { try { err = (await res.clone().json()).error; } catch {} }
+    const target = body.website || (body.site_id ? await siteHost(body.site_id) : "");
+    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})` : "";
+    await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
+      detail: `${what}${extra}${target ? ` ${target}` : ""}${err ? `, failed: ${err}` : ""}`.slice(0, 300),
+      ua: req.headers.get("user-agent"), ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null });
+  }
+  return res;
+}
+
+async function siteHost(siteId) {
+  try { return (await (await getCollection("plugin_sites")).findOne({ site_id: String(siteId) }, { projection: { host: 1 } }))?.host || ""; } catch { return ""; }
+}
+
+async function handle(req, user, body) {
   const action = String(body.action || "");
 
   if (action === "check") return json(await checkWebsite(user, body.website));

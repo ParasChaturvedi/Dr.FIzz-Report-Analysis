@@ -92,6 +92,7 @@ export async function getSessionUser(sessionId) {
     const oid = await toObjectId(sess.userId);
     if (oid) user = await u.findOne({ _id: oid });
     if (!user) user = await u.findOne({ _id: sess.userId }); // fallback if _id was stored as string
+    if (user?.disabled) return null; // disabled by an admin
     return user ? { user, session: sess } : null;
   } catch {
     return null;
