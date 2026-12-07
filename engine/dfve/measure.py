@@ -11,7 +11,8 @@ SEO score (how close the site is to fully optimised for Google):
   rankings  30%   share of shortlisted keywords ranking in Google's top 10
 
 GEO score (how close the site is to being cited by AI answers):
-  citations 35%   share of AI answers (4 engines) that cite the site
+  citations 35%   share of AI answers (ChatGPT, Claude, Gemini, Perplexity,
+                  Google AI Overviews, AI Mode) that cite the site
   mentions  25%   share of AI answers that name the business
   readiness 40%   AI crawlers allowed, llms.txt, Organization schema, FAQ schema
                   where pages ask questions, question searches answered"""
@@ -49,10 +50,15 @@ def build(site: dict) -> dict:
                                              {"answer": 0})) if ps else []
     per_engine = {}
     for r in runs:
-        e = per_engine.setdefault(r["engine"], {"runs": 0, "cited": 0, "mentioned": 0})
+        e = per_engine.setdefault(r["engine"], {"runs": 0, "cited": 0, "mentioned": 0, "no_answer": 0})
+        if r.get("has_answer") is False:  # Google showed no AI answer for this query: not a miss, not counted
+            e["no_answer"] += 1
+            continue
         e["runs"] += 1
         e["cited"] += bool(r.get("cited"))
         e["mentioned"] += bool(r.get("mentioned"))
+    checked = len(runs)
+    runs = [r for r in runs if r.get("has_answer") is not False]
     n = len(runs)
     cit = sum(bool(r.get("cited")) for r in runs) / n if n else None
     men = sum(bool(r.get("mentioned")) for r in runs) / n if n else None
@@ -108,7 +114,7 @@ def build(site: dict) -> dict:
     geo_parts = {"citations": cit * 100 if cit is not None else None, "mentions": men * 100 if men is not None else None, "readiness": readiness}
     doc = {
         "site_id": site_id, "week_start": ws, "created_at": now, "prompt_set_version": ps["version"] if ps else None,
-        "runs": n, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
+        "runs": n, "runs_checked": checked, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
         "share_of_voice": round(sov, 4) if sov is not None else None, "engines": per_engine, "top_brands": top_brands,
         "avg_rank": avg_rank, "keywords_ranked": len(ranked), "keywords_total": len((kw or {}).get("items") or []),
         "gsc_clicks": ((gsc or {}).get("totals") or {}).get("clicks"), "gsc_impressions": ((gsc or {}).get("totals") or {}).get("impressions"),

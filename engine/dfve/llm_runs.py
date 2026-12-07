@@ -1,5 +1,6 @@
 """C3: ask ChatGPT, Claude, Gemini and Perplexity the site's prompt set (with
-web search on, like a real user) through DataForSEO LLM Responses, and store
+web search on, like a real user) through DataForSEO LLM Responses, plus Google
+AI Overviews and AI Mode through DataForSEO SERP, and store
 each real answer: the sources it cited, the brands it named, and whether this
 site was cited or mentioned.
 
@@ -27,7 +28,13 @@ ENGINES = {
     "gemini": ("gemini", "gemini-3.8-flash", 0.033),
     "perplexity": ("perplexity", "sonar", 0.007),
 }
-PER_PROMPT = sum(e[2] for e in ENGINES.values())
+# Google's own AI answers, from a live Google results page (DataForSEO SERP).
+SERP_ENGINES = {
+    "google_aio": ("serp/google/organic/live/advanced", "google-ai-overview", 0.004),
+    "google_ai_mode": ("serp/google/ai_mode/live/advanced", "google-ai-mode", 0.004),
+}
+ALL_ENGINES = {**ENGINES, **SERP_ENGINES}
+PER_PROMPT = sum(e[2] for e in ALL_ENGINES.values())
 MIN_PROMPTS = 5
 
 
@@ -63,8 +70,49 @@ def prompts_this_week(site: dict, total: int) -> tuple[int, str | None]:
     if n >= total:
         return total, None
     if n < MIN_PROMPTS:
-        return 0, f"Not enough of this month's DataForSEO limit left for AI answer checks (USD {left:.2f} left, about USD {PER_PROMPT:.2f} per prompt on 4 engines)."
+        return 0, f"Not enough of this month's DataForSEO limit left for AI answer checks (USD {left:.2f} left, about USD {PER_PROMPT:.2f} per prompt on {len(ALL_ENGINES)} engines)."
     return n, f"{n} of {total} prompts ran this week to stay inside the monthly limit (USD {b['cap']:g})."
+
+
+HIGHLIGHT = re.compile(r"\[Highlight (start|end)\]")
+
+
+def _goto_target(u: str) -> str:
+    """Google AI Overview links are google.com/goto redirects; keep the real URL when it is readable."""
+    from urllib.parse import parse_qs
+    if "google.com/goto" not in (u or ""):
+        return u
+    t = (parse_qs(urlsplit(u).query).get("url") or [""])[0]
+    return t if t.startswith("http") else ""
+
+
+def ask_serp(engine: str, prompt: str, *, host: str, site_id: str, job_id, location_name: str, language_code: str) -> dict:
+    ep, model, est = SERP_ENGINES[engine]
+    body = {"keyword": prompt[:700], "location_name": location_name, "language_code": language_code}
+    if engine == "google_aio":
+        body.update(depth=10, load_async_ai_overview=True)
+    t = dataforseo.post(ep, body, host=host, site_id=site_id, job_id=job_id, estimate=est)
+    res = (t.get("result") or [{}])[0] or {}
+    ai = next((i for i in res.get("items") or [] if i.get("type") == "ai_overview"), None)
+    urls, names = [], []
+    if ai:
+        refs = list(ai.get("references") or [])
+        for el in ai.get("items") or []:
+            refs += el.get("references") or []
+        for r in refs:
+            u = _goto_target(r.get("url") or "")
+            if u and u not in urls:
+                urls.append(u)
+            d = (r.get("domain") or "").lower()
+            if d and d != "google.com" and not any(_host(x) == _host(f"https://{d}/") for x in urls):
+                urls.append(f"https://{d}/")
+            for n in (r.get("source"), r.get("title")):
+                if n and n not in names:
+                    names.append(n[:200])
+    text = HIGHLIGHT.sub("", (ai or {}).get("markdown") or "").strip()
+    return {"engine": engine, "mode": "google_serp", "model": model, "answer": text, "cited_urls": urls[:50],
+            "cited_names": names[:60], "has_answer": bool(ai and text), "cost_usd": t.get("cost"), "fan_out_queries": [],
+            "location": location_name}
 
 
 def ask(engine: str, prompt: str, *, host: str, site_id: str, job_id) -> dict:
@@ -80,8 +128,9 @@ def ask(engine: str, prompt: str, *, host: str, site_id: str, job_id) -> dict:
             for a in s.get("annotations") or []:
                 if a.get("url") and a["url"] not in urls:
                     urls.append(a["url"])
-    return {"engine": engine, "mode": "web_search", "model": res.get("model_name") or model, "answer": "\n".join(text).strip(),
-            "cited_urls": urls[:50], "cost_usd": t.get("cost"), "fan_out_queries": (res.get("fan_out_queries") or [])[:10]}
+    answer = "\n".join(text).strip()
+    return {"engine": engine, "mode": "web_search", "model": res.get("model_name") or model, "answer": answer,
+            "cited_urls": urls[:50], "cited_names": [], "has_answer": bool(answer), "cost_usd": t.get("cost"), "fan_out_queries": (res.get("fan_out_queries") or [])[:10]}
 
 
 def extract_brands(answers: list[str]) -> list[list[str]]:
@@ -118,7 +167,13 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     done = {(r["prompt_id"], r["engine"]) for r in col("ve_platform_runs").find(
         {"site_id": site_id, "prompt_set_version": prompt_set_version, "week_start": ws}, {"prompt_id": 1, "engine": 1})}
     n, note = prompts_this_week(site, len(prompts))
-    todo = [(p, e) for p in prompts[:n] for e in ENGINES if (p["_id"], e) not in done]
+    dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "location_name": {"$ne": None}}, sort=[("created_at", -1)])
+    serp_loc = (dfs or {}).get("location_name")
+    serp_lang = (dfs or {}).get("language_code") or "en"
+    engines = list(ENGINES) + (list(SERP_ENGINES) if serp_loc else [])
+    if not serp_loc:
+        note = " ".join(x for x in [note, "Google AI Overviews and AI Mode were skipped: no search location is known for this site yet."] if x)
+    todo = [(p, e) for p in prompts[:n] for e in engines if (p["_id"], e) not in done]
     if not todo:
         return {"status": "ok", "runs": 0, "note": note or "This week's runs are already done."}
     terms = brand_terms(site)
@@ -129,12 +184,18 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
 
     def one(pe):
         p, e = pe
-        try:
-            return p, ask(e, p["prompt"], host=host, site_id=site_id, job_id=job_id)
-        except budget.CapReached as ex:
-            errors.append(str(ex))
-        except dataforseo.DfsError as ex:
-            errors.append(f"{e}: {ex}")
+        for attempt in (1, 2):
+            try:
+                if e in SERP_ENGINES:
+                    return p, ask_serp(e, p["prompt"], host=host, site_id=site_id, job_id=job_id, location_name=serp_loc, language_code=serp_lang)
+                return p, ask(e, p["prompt"], host=host, site_id=site_id, job_id=job_id)
+            except budget.CapReached as ex:
+                errors.append(str(ex))
+                break
+            except dataforseo.DfsError as ex:
+                if attempt == 2 or "40101" not in str(ex):  # 40101 = DataForSEO's search engine hiccup, worth one retry
+                    errors.append(f"{e}: {ex}")
+                    break
         return p, None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -144,22 +205,28 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
             if progress and i % 8 == 0:
                 progress("ai_answers", f"{i + 1} of {len(todo)} AI answers")
 
-    brands = extract_brands([r["answer"] for _, r in results])
+    answered = [i for i, (_, r) in enumerate(results) if r["answer"]]
+    got = extract_brands([results[i][1]["answer"] for i in answered])
+    brands = [[] for _ in results]
+    for i, b in zip(answered, got):
+        brands[i] = b
     now = datetime.now(timezone.utc)
     docs = []
     for (p, r), named in zip(results, brands):
         domains = sorted({_host(u) for u in r["cited_urls"] if _host(u)})
         mentioned = bool(brand_re and brand_re.search(r["answer"]))
+        cited = any(d == host or d.endswith("." + host) for d in domains) or bool(
+            brand_re and any(brand_re.search(x) for x in r.get("cited_names") or []))
         pos = None
         if mentioned:
             pos = next((i + 1 for i, b in enumerate(named) if brand_re.search(b)), None)
         docs.append({
             "site_id": site_id, "prompt_set_version": prompt_set_version, "prompt_id": p["_id"], "prompt_code": p.get("code"),
             "prompt": p["prompt"], "campaign": p.get("campaign"), "engine": r["engine"], "mode": r["mode"], "model": r["model"],
-            "location": loc, "captured_at": now, "week_start": ws, "cited_urls": r["cited_urls"], "cited_domains": domains,
-            "cited": any(d == host or d.endswith("." + host) for d in domains), "mentioned": mentioned, "our_position": pos,
+            "location": r.get("location") or loc, "captured_at": now, "week_start": ws, "cited_urls": r["cited_urls"], "cited_domains": domains,
+            "cited": cited, "cited_names": r.get("cited_names") or [], "has_answer": r["has_answer"], "mentioned": mentioned, "our_position": pos,
             "brands_named": named, "answer": r["answer"][:20000], "fan_out_queries": r["fan_out_queries"], "cost_usd": r["cost_usd"],
-            "source": "dataforseo_llm_responses",
+            "source": "dataforseo_serp" if r["engine"] in SERP_ENGINES else "dataforseo_llm_responses",
         })
     if docs:
         col("ve_platform_runs").insert_many(docs)

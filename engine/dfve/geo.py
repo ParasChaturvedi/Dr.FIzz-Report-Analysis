@@ -39,7 +39,7 @@ def run(job: dict, lease) -> dict:
     # C3: this week's AI answers.
     runs = None
     if ps:
-        lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini and Perplexity")
+        lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini, Perplexity and Google AI")
         runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
         if runs.get("note"):
             notes.append(runs["note"])

@@ -281,7 +281,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
 /* ---------------- analysis (engine job, crawl, keywords) ---------------- */
 const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", google: "Pulling Search Console and GA4", rules: "Checking every page", copy: "Writing suggested text" };
 /* ---------------- SEO & GEO: scores, AI answers, shortlist, weekly ---------------- */
-const MEASURED = ["chatgpt", "claude", "gemini", "perplexity"];
+const MEASURED = ["chatgpt", "claude", "gemini", "perplexity", "google_aio", "google_ai_mode"];
 const pct = (v) => (v == null ? "" : `${Math.round(v * 100)}%`);
 const PART_NAMES = { technical: "Technical", on_page: "On page", rankings: "Rankings (top 10)", citations: "Cited by AI", mentions: "Named by AI", readiness: "AI readiness" };
 
@@ -307,7 +307,7 @@ function GeoTab({ d }) {
   const w = d.measure.weeks[0] || null;
   const t = d.target;
   const kw = d.shortlist.keyword_set;
-  const mark = (e) => (!e || !e.runs ? <span style={{ color: "#9CA3AF" }}>not run</span> : e.cited ? <Pill tone="ok">Cited</Pill> : e.mentioned ? <Pill tone="warn">Named</Pill> : <span style={{ color: "#6B7280" }}>No</span>);
+  const mark = (e) => (e && !e.runs && e.no_answer ? <span style={{ color: "#9CA3AF" }}>no AI answer</span> : !e || !e.runs ? <span style={{ color: "#9CA3AF" }}>not run</span> : e.cited ? <Pill tone="ok">Cited</Pill> : e.mentioned ? <Pill tone="warn">Named</Pill> : <span style={{ color: "#6B7280" }}>No</span>);
   return (
     <div>
       <div className="flex flex-wrap gap-3 mt-3">
@@ -320,7 +320,7 @@ function GeoTab({ d }) {
       <H>AI answers this week</H>
       <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={MEASURED.map((k) => {
         const e = t.engines_latest?.[k] || { runs: 0, cited: 0, mentioned: 0 };
-        return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k]}</td><td className={td}>{e.runs}</td>
+        return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k]}</td><td className={td}>{e.runs}{e.no_answer ? <span style={{ color: "#9CA3AF" }}> (no AI answer for {e.no_answer} more)</span> : null}</td>
           <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
           <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td></tr>);
       })} />

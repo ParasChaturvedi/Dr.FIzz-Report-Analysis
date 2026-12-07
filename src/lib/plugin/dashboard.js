@@ -147,15 +147,16 @@ export async function buildDashboard(site, key) {
   const latestWeek = weeksSeen[weeksSeen.length - 1] || null;
   const tally = (wk) => {
     const out = {};
-    for (const e of ENGINES) out[e] = { runs: 0, cited: 0, mentioned: 0, last_run_at: null };
+    for (const e of ENGINES) out[e] = { runs: 0, cited: 0, mentioned: 0, no_answer: 0, last_run_at: null };
     for (const r of runs) {
       if (weekOf(r) !== wk) continue;
       const p = out[r.engine];
       if (!p) continue;
+      if (!p.last_run_at || new Date(r.captured_at) > new Date(p.last_run_at)) p.last_run_at = iso(r.captured_at);
+      if (r.has_answer === false) { p.no_answer += 1; continue; } // Google showed no AI answer for this query
       p.runs += 1;
       if (isCited(r)) p.cited += 1;
       if (isMentioned(r)) p.mentioned += 1;
-      if (!p.last_run_at || new Date(r.captured_at) > new Date(p.last_run_at)) p.last_run_at = iso(r.captured_at);
     }
     return out;
   };
@@ -167,7 +168,8 @@ export async function buildDashboard(site, key) {
     if (weekOf(r) !== latestWeek) continue;
     const k = String(r.prompt_id || r.prompt || "");
     const row = (promptRates[k] ||= { prompt_id: r.prompt_id ? String(r.prompt_id) : null, prompt: r.prompt || null, engines: {} });
-    const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0 });
+    const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0, no_answer: 0 });
+    if (r.has_answer === false) { e.no_answer += 1; continue; }
     e.runs += 1;
     if (isCited(r)) e.cited += 1;
     if (isMentioned(r)) e.mentioned += 1;
@@ -176,7 +178,7 @@ export async function buildDashboard(site, key) {
   const runLog = recentRuns.map((r) => ({
     id: String(r._id), captured_at: iso(r.captured_at), engine: r.engine, mode: r.mode || null, model: r.model || null,
     location: r.location || null, prompt: r.prompt || null, cited: isCited(r), mentioned: isMentioned(r),
-    our_position: r.our_position ?? null, cited_urls: (r.cited_urls || []).slice(0, 20), brands_named: (r.brands_named || []).slice(0, 20),
+    our_position: r.our_position ?? null, has_answer: r.has_answer !== false, cited_urls: (r.cited_urls || []).slice(0, 20), brands_named: (r.brands_named || []).slice(0, 20),
     answer_excerpt: r.answer ? String(r.answer).slice(0, 600) : null,
   }));
   const budget = await getBudget(site.host);
