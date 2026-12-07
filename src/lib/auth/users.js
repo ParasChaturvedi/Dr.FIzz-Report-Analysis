@@ -13,6 +13,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { usersCol, activityCol } from "./session";
 import { hashPassword, verifyPassword } from "./password";
+import { isKeyAdmin } from "@/lib/plugin/apiKeys";
 
 export const norm = (e) => String(e || "").trim().toLowerCase();
 
@@ -138,6 +139,7 @@ export function publicUser(user) {
     avatar: user.avatar || null,
     provider: user.provider || "email",
     newsletter: !!user.newsletter,
+    pluginKeyAdmin: isKeyAdmin(user),
   };
 }
 

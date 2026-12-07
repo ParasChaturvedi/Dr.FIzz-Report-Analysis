@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import AdminPanel from "../admin/AdminPanel";
+import PluginKeysPanel from "../admin/PluginKeysPanel";
 
 const FONT = "var(--font-poppins), ui-sans-serif, system-ui, -apple-system, sans-serif";
 
@@ -18,6 +19,7 @@ function initials(user) {
 
 export default function AccountControl({ user, open, onClose, onLogout, onEditProfile }) {
   const [adminOpen, setAdminOpen] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
   const ref = useRef(null);
   const isAdmin = (user?.role || "user") === "admin";
 
@@ -31,7 +33,7 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
     return () => document.removeEventListener("mousedown", onDoc);
   }, [open, onClose]);
 
-  if (!user || !open) return null;
+  if (!user || (!open && !keysOpen)) return null; // keep the keys panel mounted after the popover closes
 
   return (
     <>
@@ -82,6 +84,16 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
                 <span aria-hidden>🛡️</span> Admin panel
               </button>
             )}
+            {user?.pluginKeyAdmin && (
+              <button
+                type="button"
+                onClick={() => { setKeysOpen(true); onClose?.(); }}
+                className="w-full text-left px-4 py-3 hover:bg-[#F7F7F9] flex items-center gap-2.5"
+                style={{ fontSize: 14, color: "#111", fontWeight: 500, borderTop: "1px solid #F1F1F4" }}
+              >
+                <span aria-hidden>🔑</span> Plugin API keys
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}
@@ -95,6 +107,7 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
       </div>
 
       {adminOpen && <AdminPanel onClose={() => setAdminOpen(false)} />}
+      {keysOpen && <PluginKeysPanel onClose={() => setKeysOpen(false)} />}
     </>
   );
 }

@@ -1,0 +1,49 @@
+// POST /api/plugin/connect/key   (server-to-server, called by the plugin)
+// Body: { api_key, site, verify_code, meta }
+// Connects a WordPress site with an admin-issued API key. The key must be
+// active, inside its access period and issued for this website, and the plugin
+// must prove it runs on that site (verify callback) before site_id + secret are
+// issued (returned only here).
+import { NextResponse } from "next/server";
+import { bareHost, findKey, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
+import { hostOf, issueSiteCredentials, normalizeSiteUrl, verifyPluginHoldsCode } from "@/lib/plugin/sites";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const fail = (error, status = 400) => NextResponse.json({ ok: false, error }, { status, headers: { "cache-control": "no-store" } });
+
+export async function POST(req) {
+  const body = await req.json().catch(() => ({}));
+  const apiKey = String(body.api_key || "").trim();
+  const code = String(body.verify_code || "");
+  const siteUrl = normalizeSiteUrl(body.site);
+  if (!apiKey || !siteUrl) return fail("An API key and the site address are required.");
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(code)) return fail("Bad verify code. Update the plugin and try again.");
+
+  const key = await findKey(apiKey);
+  const state = keyState(key);
+  if (state === "unknown") return fail("This API key is not valid. Ask your DoctorFizz admin for a key.", 401);
+  if (state === "revoked") return fail("This API key has been revoked. Ask your DoctorFizz admin for a new key.", 401);
+  if (state === "expired") {
+    const d = new Date(key.expires_at).toISOString().slice(0, 10);
+    return fail(`This API key's access ended on ${d}. Ask your DoctorFizz admin to extend it.`, 403);
+  }
+
+  const host = hostOf(siteUrl);
+  if (bareHost(host) !== key.host) {
+    return fail(`This API key was issued for ${key.host}, not ${host}. Use the key issued for this website.`, 403);
+  }
+
+  const verified = await verifyPluginHoldsCode(siteUrl, code);
+  if (!verified.ok) {
+    return fail(`DoctorFizz could not confirm the plugin on ${host} (${verified.error}). Check that the site's REST API (/wp-json/) is not blocked by a security plugin or firewall, then try again.`, 422);
+  }
+
+  const { site_id, secret } = await issueSiteCredentials({ keyId: key.key_id, siteUrl, meta: body.meta || {} });
+  await markKeyUsed(key.key_id);
+  return NextResponse.json(
+    { ok: true, site_id, secret, site_url: siteUrl, key_prefix: key.prefix, expires_at: key.expires_at },
+    { headers: { "cache-control": "no-store" } }
+  );
+}
