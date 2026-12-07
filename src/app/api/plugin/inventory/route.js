@@ -26,8 +26,11 @@ function cleanItem(it = {}) {
     word_count: Number.isFinite(Number(it.word_count)) ? Number(it.word_count) : null,
     seo: {
       plugin: s(seo.plugin, 20),
+      read: seo.read === false ? false : true,
       title: s(seo.title, 500),
       description: s(seo.description, 1000),
+      title_templated: !!seo.title_templated,
+      description_templated: !!seo.description_templated,
       focus_keyword: s(seo.focus_keyword, 200),
       canonical: s(seo.canonical, 2048),
       noindex: seo.noindex == null ? null : !!seo.noindex,

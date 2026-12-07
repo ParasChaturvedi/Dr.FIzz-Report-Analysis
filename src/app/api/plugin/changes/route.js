@@ -1,0 +1,109 @@
+// POST /api/plugin/changes   (signed by the plugin)
+// Records a change the plugin applied or rolled back on the site (before and
+// after, URL, who, when). Feeds Measure annotations. Insert-only.
+// Body: { action: "check" | "applied" | "rolled_back", recommendation_id, post_id, url, field, before, after, by, purge, indexnow }
+// "check" validates an apply before the plugin writes anything (nothing stored).
+// Records carry event_id (unique per change) and event_at (when it happened on
+// the site), so a record the plugin re-sends after a network failure is stored
+// once, and a late record never moves a recommendation's status backwards.
+import { NextResponse } from "next/server";
+import { ObjectId } from "mongodb";
+import { verifySignedRequest } from "@/lib/plugin/sites";
+import { VE, veCol } from "@/lib/plugin/dashboard";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const s = (v, n) => (v == null ? null : String(v).slice(0, n));
+// WordPress sanitises text (tags, extra whitespace, a lone < becomes &lt;), so compare normalised.
+const ENT = { "&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&#039;": "'", "&#39;": "'", "&nbsp;": " " };
+const norm = (v) => String(v ?? "").replace(/<[a-z\/!][^>]*>/gi, "").replace(/&(lt|gt|amp|quot|nbsp|#0?39);/g, (m) => ENT[m] ?? m).replace(/\s+/g, " ").trim();
+// Same page: post IDs when both are known, else the URL path (host and
+// trailing slash ignored, since the plugin reports its own permalink).
+const pathOf = (u) => { try { return new URL(String(u)).pathname.replace(/\/+$/, "") || "/"; } catch { return null; } };
+function samePage(rec, b) {
+  if (rec.post_id && b.post_id) return Number(rec.post_id) === Number(b.post_id);
+  const a = pathOf(rec.url), c = pathOf(b.url);
+  return !!a && a === c;
+}
+
+let idxReady = false;
+
+export async function POST(req) {
+  const v = await verifySignedRequest(req);
+  if (v.error) return NextResponse.json({ ok: false, error: v.error, code: v.code || null }, { status: v.status });
+  const b = v.body || {};
+  if (!["check", "applied", "rolled_back"].includes(b.action)) return NextResponse.json({ ok: false, error: "bad action" }, { status: 400 });
+  if (!["seo_title", "seo_description"].includes(b.field)) return NextResponse.json({ ok: false, error: "bad field" }, { status: 400 });
+  let recId = null;
+  try { recId = b.recommendation_id ? new ObjectId(String(b.recommendation_id)) : null; } catch { recId = null; }
+
+  const recs = await veCol(VE.recommendations);
+  const changesCol = await veCol(VE.changes);
+  if (!idxReady) { idxReady = true; changesCol.createIndex({ site_id: 1, event_id: 1 }, { unique: true, partialFilterExpression: { event_id: { $type: "string" } } }).catch(() => {}); }
+  const eventId = typeof b.event_id === "string" && /^[A-Za-z0-9-]{8,64}$/.test(b.event_id) ? b.event_id : null;
+  if (eventId && b.action !== "check") {
+    const seen = await changesCol.findOne({ site_id: v.site.site_id, event_id: eventId }, { projection: { _id: 1 } });
+    if (seen) return NextResponse.json({ ok: true, duplicate: true });
+  }
+  const nowS = Date.now() / 1000;
+  const evS = Number(b.event_at);
+  const eventAt = new Date(1000 * (Number.isFinite(evS) && evS > nowS - 30 * 86400 && evS < nowS + 300 ? evS : nowS));
+  // An apply is only ever recorded against an approved recommendation, for
+  // exactly the field and text that were approved (no free-form applies).
+  const applying = b.action === "applied" || b.action === "check";
+  if (applying && !recId) return NextResponse.json({ ok: false, error: "Only approved recommendations can be applied." }, { status: 409 });
+  let rec = null;
+  if (recId) {
+    rec = await recs.findOne({ _id: recId, site_id: v.site.site_id });
+    if (!rec) return NextResponse.json({ ok: false, error: "Recommendation not found." }, { status: 404 });
+    if (applying) {
+      if (!samePage(rec, b)) return NextResponse.json({ ok: false, error: "This recommendation was approved for a different page." }, { status: 409 });
+      if (b.action === "applied" && rec.status === "applied") {
+        // A retried record for a change that is already stored: accept once.
+        const prev = await (await veCol(VE.changes)).findOne({ site_id: v.site.site_id, recommendation_id: String(recId), action: "applied" }, { sort: { at: -1 } });
+        if (prev && norm(prev.after) === norm(b.after)) return NextResponse.json({ ok: true, duplicate: true });
+      }
+      // A late record of an apply that was rolled back afterwards: still log it (history), checks below still apply.
+      const late = b.action === "applied" && rec.status_event_at && eventAt < new Date(rec.status_event_at);
+      if (rec.status !== "approved" && !late) return NextResponse.json({ ok: false, error: "Only approved recommendations can be applied." }, { status: 409 });
+      const approvedField = rec.apply?.field || null;
+      const approvedText = rec.apply?.value ?? rec.copy ?? null;
+      if (approvedField !== b.field || approvedText == null || norm(approvedText) !== norm(b.after)) {
+        return NextResponse.json({ ok: false, error: "The text being applied is not the approved text." }, { status: 409 });
+      }
+    }
+  }
+  if (b.action === "check") return NextResponse.json({ ok: true });
+  const doc = {
+    site_id: v.site.site_id,
+    action: b.action,
+    recommendation_id: recId ? String(recId) : null,
+    post_id: Number(b.post_id) || null,
+    url: s(b.url, 2048),
+    field: b.field,
+    before: s(b.before, 2000),
+    after: s(b.after, 2000),
+    by: `wordpress:${s(b.by, 120) || "unknown"}`,
+    note: s(b.note, 300),
+    purge: s(b.purge, 200),
+    indexnow: s(b.indexnow, 200),
+    approved_by: rec?.decided_by || null,
+    approved_at: rec?.decided_at || null,
+    event_id: eventId,
+    at: eventAt,
+    received_at: new Date(),
+  };
+  try { await changesCol.insertOne(doc); } catch (e) {
+    if (e?.code === 11000) return NextResponse.json({ ok: true, duplicate: true }); // same event raced in twice
+    throw e;
+  }
+  if (recId) {
+    // Only the newest event decides the status (records can arrive out of order).
+    await recs.updateOne(
+      { _id: recId, $or: [{ status_event_at: { $exists: false } }, { status_event_at: null }, { status_event_at: { $lte: eventAt } }] },
+      { $set: { status: b.action === "applied" ? "applied" : "approved", [`${b.action}_at`]: eventAt, status_event_at: eventAt } }
+    );
+  }
+  return NextResponse.json({ ok: true });
+}

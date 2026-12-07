@@ -8,6 +8,7 @@
 import { useEffect, useRef, useState } from "react";
 import AdminPanel from "../admin/AdminPanel";
 import PluginKeysPanel from "../admin/PluginKeysPanel";
+import SitesPanel from "../admin/SitesPanel";
 
 const FONT = "var(--font-poppins), ui-sans-serif, system-ui, -apple-system, sans-serif";
 
@@ -20,8 +21,16 @@ function initials(user) {
 export default function AccountControl({ user, open, onClose, onLogout, onEditProfile }) {
   const [adminOpen, setAdminOpen] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
+  const [sitesOpen, setSitesOpen] = useState(null); // null | { siteId }
   const ref = useRef(null);
   const isAdmin = (user?.role || "user") === "admin";
+
+  // Sidebar "My Website" opens the websites panel.
+  useEffect(() => {
+    const openSites = () => setSitesOpen({ siteId: null });
+    window.addEventListener("app:open-my-websites", openSites);
+    return () => window.removeEventListener("app:open-my-websites", openSites);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -33,7 +42,7 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
     return () => document.removeEventListener("mousedown", onDoc);
   }, [open, onClose]);
 
-  if (!user || (!open && !keysOpen)) return null; // keep the keys panel mounted after the popover closes
+  if (!user || (!open && !keysOpen && !sitesOpen && !adminOpen)) return null; // keep panels mounted after the popover closes
 
   return (
     <>
@@ -68,7 +77,7 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
             </div>
             <button
               type="button"
-              onClick={() => { onEditProfile?.(); setOpen(false); }}
+              onClick={() => { onEditProfile?.(); onClose?.(); }}
               className="w-full text-left px-4 py-3 hover:bg-[#F7F7F9] flex items-center gap-2.5"
               style={{ fontSize: 14, color: "#111", fontWeight: 500 }}
             >
@@ -77,13 +86,21 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
             {isAdmin && (
               <button
                 type="button"
-                onClick={() => { setAdminOpen(true); setOpen(false); }}
+                onClick={() => { setAdminOpen(true); onClose?.(); }}
                 className="w-full text-left px-4 py-3 hover:bg-[#F7F7F9] flex items-center gap-2.5"
                 style={{ fontSize: 14, color: "#111", fontWeight: 500, borderTop: "1px solid #F1F1F4" }}
               >
                 <span aria-hidden>🛡️</span> Admin panel
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => { setSitesOpen({ siteId: null }); onClose?.(); }}
+              className="w-full text-left px-4 py-3 hover:bg-[#F7F7F9] flex items-center gap-2.5"
+              style={{ fontSize: 14, color: "#111", fontWeight: 500, borderTop: "1px solid #F1F1F4" }}
+            >
+              <span aria-hidden>🌐</span> {user?.pluginKeyAdmin ? "Connected websites" : "My websites"}
+            </button>
             {user?.pluginKeyAdmin && (
               <button
                 type="button"
@@ -107,7 +124,8 @@ export default function AccountControl({ user, open, onClose, onLogout, onEditPr
       </div>
 
       {adminOpen && <AdminPanel onClose={() => setAdminOpen(false)} />}
-      {keysOpen && <PluginKeysPanel onClose={() => setKeysOpen(false)} />}
+      {keysOpen && <PluginKeysPanel onClose={() => setKeysOpen(false)} onOpenSite={(siteId) => { setKeysOpen(false); setSitesOpen({ siteId }); }} />}
+      {sitesOpen && <SitesPanel isAdmin={!!user?.pluginKeyAdmin} initialSiteId={sitesOpen.siteId} onClose={() => setSitesOpen(null)} />}
     </>
   );
 }

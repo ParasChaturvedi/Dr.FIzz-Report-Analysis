@@ -16,6 +16,7 @@ import {
   MapPin,
   Network,
   Target,
+  Globe,
 } from "lucide-react";
 import { useAuthUser } from "./auth/authContext";
 
@@ -106,6 +107,7 @@ export default function Sidebar({
           {railItem(History, "History", false, () => {})}
           <div className="my-2 w-8 border-t border-[#191A1A]/20" />
           {railItem(Grid, "Others", false, () => {})}
+          {railItem(Globe, "My Website", false, () => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} })}
         </nav>
 
         <div className="flex-1" />
@@ -222,6 +224,12 @@ export default function Sidebar({
               label="CRO"
               Icon={Target}
               onClick={() => { try { window.dispatchEvent(new Event("app:open-cro")); } catch {} }}
+            />
+            <div className="my-2 mx-2 border-t border-[var(--border)]" />
+            <NavItem
+              label="My Website"
+              Icon={Globe}
+              onClick={() => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} }}
             />
           </>
         ) : (

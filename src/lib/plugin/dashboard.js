@@ -1,0 +1,224 @@
+// src/lib/plugin/dashboard.js
+// Builds the WordPress dashboard payload for one connected site. Real data
+// only: every section is either filled from a stored collection or returned
+// empty with the reason it is empty. Nothing is estimated or generated here.
+//
+// Visibility Engine collections (prefixed ve_ so they never collide with the
+// existing app's collections). Written by the engine workers; read here.
+import { getCollection } from "@/lib/cache/mongo";
+import { inventoryCol } from "@/lib/plugin/sites";
+import { bareHost } from "@/lib/plugin/apiKeys";
+
+export const VE = {
+  keywordSets: "ve_keyword_sets",
+  promptSets: "ve_prompt_sets",
+  prompts: "ve_prompts",
+  runs: "ve_platform_runs",
+  findings: "ve_findings",
+  recommendations: "ve_recommendations",
+  changes: "ve_changes",
+  gsc: "ve_gsc_snapshots",
+  ga4: "ve_ga4_snapshots",
+  bing: "ve_bing_snapshots",
+  crawls: "ve_crawls",
+  targets: "ve_targets",
+  weekly: "ve_weekly_reports",
+  connections: "ve_connections",
+};
+export const veCol = (name) => getCollection(name);
+
+export const ENGINES = ["chatgpt", "gemini", "claude", "perplexity", "copilot", "google_aio", "google_ai_mode"];
+
+const MAX_ROWS = 500;
+const MAX_PAGES = 5000;
+// Monday (UTC) of the week a run was captured in, as YYYY-MM-DD.
+function weekStart(d) {
+  const t = new Date(d);
+  const day = (t.getUTCDay() + 6) % 7;
+  t.setUTCDate(t.getUTCDate() - day);
+  return t.toISOString().slice(0, 10);
+}
+const iso = (d) => (d ? new Date(d).toISOString() : null);
+
+async function latest(colName, siteId, sort = { created_at: -1 }) {
+  const c = await veCol(colName);
+  return c ? c.findOne({ site_id: siteId }, { sort }) : null;
+}
+async function list(colName, query, sort, limit = MAX_ROWS) {
+  const c = await veCol(colName);
+  return c ? c.find(query).sort(sort).limit(limit).toArray() : [];
+}
+const strip = ({ _id, ...rest }) => ({ id: String(_id), ...rest });
+
+function sourceStatus(conn, snap, label, unlock) {
+  if (snap && (snap.status === "error" || snap.status === "blocked")) {
+    return { status: "error", last_pulled_at: iso(snap.created_at), rows: null, note: `${label}: ${snap.error || (snap.status === "blocked" ? "access was blocked" : "the last pull failed")}. Nothing from this pull is shown.` };
+  }
+  if (snap) return { status: "ok", last_pulled_at: iso(snap.created_at), rows: snap.row_count ?? null, note: null };
+  if (conn) return { status: "waiting", last_pulled_at: null, rows: null, note: `${label} is connected; the first pull has not run yet.` };
+  return { status: "missing", last_pulled_at: null, rows: null, note: unlock };
+}
+
+export async function buildDashboard(site, key) {
+  const siteId = site.site_id;
+
+  // Raw inventory from the plugin's own sync (measurements, not findings).
+  let inventory = { status: "missing", note: "No page sync has completed yet. Click Sync pages now.", items: [], total: null };
+  if (site.last_inventory?.sync_id) {
+    const col = await inventoryCol();
+    const batches = col ? await col.find({ site_id: siteId, sync_id: site.last_inventory.sync_id }).sort({ batch: 1 }).toArray() : [];
+    const items = batches.flatMap((b) => b.items || []);
+    const byType = {};
+    for (const it of items) byType[it.type || "other"] = (byType[it.type || "other"] || 0) + 1;
+    inventory = {
+      status: "ok",
+      note: null,
+      synced_at: iso(site.last_inventory.completed_at),
+      total: items.length,
+      by_type: byType,
+      shown: Math.min(items.length, MAX_PAGES),
+      items: items.slice(0, MAX_PAGES).map((it) => ({
+        id: it.id, type: it.type, url: it.url, title: it.title, builder: it.builder, word_count: it.word_count,
+        modified_gmt: it.modified_gmt,
+        seo_title: it.seo?.title || null, seo_description: it.seo?.description || null,
+        seo_read: it.seo?.read !== false, seo_title_templated: !!it.seo?.title_templated, seo_description_templated: !!it.seo?.description_templated,
+        seo_plugin: it.seo?.plugin || null, noindex: it.seo?.noindex ?? null, canonical: it.seo?.canonical || null,
+      })),
+    };
+  }
+
+  const conns = await list(VE.connections, { site_id: siteId, status: "connected" }, { created_at: -1 }, 20);
+  const conn = (p) => conns.find((c) => c.provider === p) || null;
+  const [gsc, ga4, bing, crawl] = await Promise.all([latest(VE.gsc, siteId), latest(VE.ga4, siteId), latest(VE.bing, siteId), latest(VE.crawls, siteId)]);
+
+  const sources = {
+    wordpress: { status: inventory.status === "ok" ? "ok" : "missing", last_pulled_at: inventory.synced_at || null, rows: inventory.total || null, note: inventory.note },
+    gsc: sourceStatus(conn("google"), gsc, "Google Search Console", "Not connected for this site, so no Search Console data is shown."),
+    ga4: sourceStatus(conn("google"), ga4, "GA4", "Not connected for this site, so no GA4 data is shown."),
+    bing: sourceStatus(conn("bing"), bing, "Bing Webmaster Tools", "Not connected for this site, so no Bing data is shown."),
+    dataforseo: sourceStatus(conn("dataforseo"), await latest(VE.keywordSets, siteId), "DataForSEO", "Keyword volumes, difficulty and SERP data come from DataForSEO once its monthly cost cap is set."),
+    crawl: crawl && (crawl.status === "error" || crawl.status === "blocked")
+      ? { status: "error", last_pulled_at: iso(crawl.created_at), rows: null, note: `The crawl ${crawl.status === "blocked" ? "was blocked" : "failed"}: ${crawl.error || "no detail"}. Its results are not used.` }
+      : crawl
+      ? { status: "ok", last_pulled_at: iso(crawl.created_at), rows: crawl.page_count ?? null, note: null, ruleset_version: crawl.ruleset_version || null }
+      : { status: "missing", last_pulled_at: null, rows: null, note: "The DoctorFizz crawl has not run for this site yet." },
+  };
+
+  const [kwSet, prSet] = await Promise.all([latest(VE.keywordSets, siteId, { version: -1 }), latest(VE.promptSets, siteId, { version: -1 })]);
+  const prompts = prSet ? await list(VE.prompts, { site_id: siteId, prompt_set_version: prSet.version }, { campaign: 1, code: 1 }) : [];
+  const targets = await list(VE.targets, { site_id: siteId }, { kind: 1, label: 1 });
+  // Runs of the current prompt-set version only, so weeks compare like with like.
+  const runQuery = prSet ? { site_id: siteId, prompt_set_version: prSet.version } : null;
+  const runsCol = runQuery ? await veCol(VE.runs) : null;
+  const runs = runsCol ? await runsCol.find(runQuery, { projection: { answer: 0 } }).sort({ captured_at: -1 }).limit(20000).toArray() : [];
+  const recentRuns = runsCol ? await runsCol.find(runQuery).sort({ captured_at: -1 }).limit(100).toArray() : [];
+  const recs = await list(VE.recommendations, { site_id: siteId }, { priority: 1, created_at: -1 });
+  const changes = await list(VE.changes, { site_id: siteId }, { at: -1 }, 200);
+  const weeks = await list(VE.weekly, { site_id: siteId }, { week_start: -1 }, 26);
+
+  // Cited = the engine linked to this site; mentioned = it named the brand.
+  // Counted only from stored runs. Baseline = earliest week of the current
+  // prompt set, latest = most recent week.
+  const host = bareHost(site.host || "");
+  const isCited = (r) => r.cited === true || (Array.isArray(r.cited_domains) && r.cited_domains.some((d) => bareHost(d) === host));
+  const isMentioned = (r) => r.mentioned === true || (r.our_position != null && r.our_position !== false);
+  const weekOf = (r) => (r.week_start ? iso(r.week_start).slice(0, 10) : r.captured_at ? weekStart(r.captured_at) : "unknown");
+  const weeksSeen = [...new Set(runs.map(weekOf))].sort();
+  const baselineWeek = weeksSeen[0] || null;
+  const latestWeek = weeksSeen[weeksSeen.length - 1] || null;
+  const tally = (wk) => {
+    const out = {};
+    for (const e of ENGINES) out[e] = { runs: 0, cited: 0, mentioned: 0, last_run_at: null };
+    for (const r of runs) {
+      if (weekOf(r) !== wk) continue;
+      const p = out[r.engine];
+      if (!p) continue;
+      p.runs += 1;
+      if (isCited(r)) p.cited += 1;
+      if (isMentioned(r)) p.mentioned += 1;
+      if (!p.last_run_at || new Date(r.captured_at) > new Date(p.last_run_at)) p.last_run_at = iso(r.captured_at);
+    }
+    return out;
+  };
+  const perEngine = tally(baselineWeek);
+  const latestEngine = tally(latestWeek);
+  // Per prompt per engine for the latest week ("cited in 2 of 3 runs").
+  const promptRates = {};
+  for (const r of runs) {
+    if (weekOf(r) !== latestWeek) continue;
+    const k = String(r.prompt_id || r.prompt || "");
+    const row = (promptRates[k] ||= { prompt_id: r.prompt_id ? String(r.prompt_id) : null, prompt: r.prompt || null, engines: {} });
+    const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0 });
+    e.runs += 1;
+    if (isCited(r)) e.cited += 1;
+    if (isMentioned(r)) e.mentioned += 1;
+  }
+  // Latest raw runs for audit: engine, mode, model, location, sources, brands.
+  const runLog = recentRuns.map((r) => ({
+    id: String(r._id), captured_at: iso(r.captured_at), engine: r.engine, mode: r.mode || null, model: r.model || null,
+    location: r.location || null, prompt: r.prompt || null, cited: isCited(r), mentioned: isMentioned(r),
+    our_position: r.our_position ?? null, cited_urls: (r.cited_urls || []).slice(0, 20), brands_named: (r.brands_named || []).slice(0, 20),
+    answer_excerpt: r.answer ? String(r.answer).slice(0, 600) : null,
+  }));
+  const budget = conn("dataforseo");
+
+  return {
+    generated_at: new Date().toISOString(),
+    site: {
+      site_id: siteId, host: site.host, site_url: site.site_url, connected_at: iso(site.connected_at),
+      last_seen_at: iso(site.last_seen_at), meta: site.meta || {},
+    },
+    key: key ? { prefix: key.prefix, client_name: key.client_name, expires_at: iso(key.expires_at) } : null,
+    sources,
+    // What exists today. The UI only offers or promises what is true here.
+    capabilities: {
+      google_connect: false,
+      sitemap_resubmit: false,
+      csv_upload: false,
+      shortlist_editing: false,
+      manual_change_log: false,
+      checklist_export: true,
+    },
+    limits: {
+      cost_cap_usd: budget?.cost_cap_usd ?? null,
+      spent_usd: budget?.spent_usd ?? null,
+      capped: !!budget?.capped,
+      note: budget?.cost_cap_usd != null ? null : "No DataForSEO cost cap is set yet, so jobs that need paid data do not run.",
+    },
+    inventory,
+    analyze: {
+      cuts: gsc?.cuts || [],
+      cuts_note: gsc ? null : "Regex cuts need Search Console data. They appear after the first Search Console pull.",
+      window: gsc?.window || null,
+      index_status: gsc?.index_status || [],
+      technical_issues: crawl?.issues || [],
+    },
+    shortlist: {
+      keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at), weights: kwSet.weights || null, locations: kwSet.locations || [], items: kwSet.items || [] } : null,
+      business_profile: kwSet?.business_profile || null,
+      prompt_set: prSet ? { version: prSet.version, created_at: iso(prSet.created_at) } : null,
+      prompts: prompts.map(strip),
+      note: kwSet || prSet ? null : "The shortlist is built after Analyze has Search Console and DataForSEO data for your target locations.",
+    },
+    target: {
+      map: targets.map(strip),
+      engines: perEngine,
+      engines_latest: latestEngine,
+      baseline_week: baselineWeek,
+      latest_week: latestWeek,
+      prompt_rates: Object.values(promptRates),
+      runs: runLog,
+      note: runs.length ? null : "No prompt runs yet. Baseline runs start once the prompt set is approved.",
+    },
+    recommend: {
+      ruleset_version: recs[0]?.ruleset_version || null,
+      items: recs.map(strip),
+      note: recs.length ? null : "No recommendations yet. The rules engine runs after the crawl and the baseline.",
+    },
+    measure: {
+      weeks: weeks.map(strip),
+      note: weeks.length ? null : "Weekly reports start after the baseline. A change is judged on at least 4 weekly runs.",
+    },
+    changes: changes.map(strip),
+  };
+}

@@ -5,7 +5,7 @@
 // must prove it runs on that site (verify callback) before site_id + secret are
 // issued (returned only here).
 import { NextResponse } from "next/server";
-import { bareHost, findKey, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
+import { bareHost, findKey, keyHosts, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
 import { hostOf, issueSiteCredentials, normalizeSiteUrl, verifyPluginHoldsCode } from "@/lib/plugin/sites";
 
 export const runtime = "nodejs";
@@ -31,8 +31,9 @@ export async function POST(req) {
   }
 
   const host = hostOf(siteUrl);
-  if (bareHost(host) !== key.host) {
-    return fail(`This API key was issued for ${key.host}, not ${host}. Use the key issued for this website.`, 403);
+  const approved = keyHosts(key);
+  if (!approved.includes(bareHost(host))) {
+    return fail(`This API key is not approved for ${bareHost(host)} (approved: ${approved.join(", ")}). Ask your DoctorFizz admin to add this website.`, 403);
   }
 
   const verified = await verifyPluginHoldsCode(siteUrl, code);

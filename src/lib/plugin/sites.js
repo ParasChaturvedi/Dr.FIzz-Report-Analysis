@@ -171,6 +171,10 @@ export async function issueSiteCredentials({ keyId, siteUrl, meta = {} }) {
     },
     { upsert: true }
   );
+  // One live connection per website: an older record for the same host (for
+  // example from an earlier key) is closed so it can no longer sign requests.
+  const bare = host.replace(/^www\./, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  await revokeSites({ host: { $regex: `^(www\\.)?${bare}$`, $options: "i" }, site_id: { $ne: site_id }, status: "connected" }, "replaced");
   return { site_id, secret };
 }
 
@@ -215,6 +219,8 @@ export function publicSite(doc) {
     revoked_by: doc.revoked_by || null,
     last_seen_at: doc.last_seen_at || null,
     last_inventory: doc.last_inventory || null,
+    linked_email: doc.linked_email || null,
+    linked_at: doc.linked_at || null,
     meta: doc.meta || {},
   };
 }
@@ -234,7 +240,9 @@ export function signRequest(secret, parts) {
 
 // Verify a signed plugin request. Reads the raw body (so the signature covers
 // exactly what was sent) and returns { site, body } or { error, status }.
-export async function verifySignedRequest(req) {
+// opts.allowExpired: the disconnect route still works after the access period
+// ends, so removing the plugin always closes the site in DoctorFizz.
+export async function verifySignedRequest(req, opts = {}) {
   const siteId = req.headers.get("x-df-site");
   const ts = req.headers.get("x-df-timestamp");
   const nonce = req.headers.get("x-df-nonce");
@@ -255,8 +263,8 @@ export async function verifySignedRequest(req) {
   const kc = await keysCol();
   const key = kc && site.key_id ? await kc.findOne({ key_id: site.key_id }, { projection: { status: 1, expires_at: 1 } }) : null;
   const ks = keyState(key);
-  if (ks === "expired") return { error: "This site's DoctorFizz access period has ended. Ask your DoctorFizz admin to extend the API key.", status: 403, code: "expired" };
-  if (ks !== "active") return { error: "API key revoked", status: 401, code: "revoked" };
+  if (ks === "expired" && !opts.allowExpired) return { error: "This site's DoctorFizz access period has ended. Ask your DoctorFizz admin to extend the API key.", status: 403, code: "expired" };
+  if (ks !== "active" && !(ks === "expired" && opts.allowExpired)) return { error: "API key revoked", status: 401, code: "revoked" };
 
   let secret;
   try { secret = decryptJson(site.secret_enc).secret; } catch { return { error: "credential error", status: 500 }; }

@@ -1,0 +1,568 @@
+// src/app/components/admin/SitesPanel.js
+// "My websites": a user adds their website, DoctorFizz checks whether the
+// WordPress plugin is connected there, and the user proves the site is theirs
+// with the 6 digit code shown in WordPress (new every 30 s). Linked websites
+// show everything the plugin sent plus the five Visibility Engine stages.
+// The key admin sees every connected website here.
+// Real data only: an empty section says why it is empty.
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+
+const FONT = "var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif";
+const RUST = "#C35328";
+const inputStyle = { fontSize: 14, border: "1px solid #E5E7EB", borderRadius: 10, padding: "9px 12px", background: "#fff", color: "#111" };
+const btn = (primary) => ({ background: primary ? RUST : "#fff", color: primary ? "#fff" : "#111", border: primary ? "none" : "1px solid #E5E7EB", borderRadius: 10, padding: "9px 16px", fontSize: 13.5, fontWeight: 600 });
+const PLUGIN_ZIP = "/downloads/doctorfizz-visibility.zip";
+const ENGINE_NAMES = { chatgpt: "ChatGPT", gemini: "Gemini", claude: "Claude", perplexity: "Perplexity", copilot: "Copilot", google_aio: "Google AI Overviews", google_ai_mode: "Google AI Mode" };
+const SOURCE_NAMES = { wordpress: "WordPress page sync", gsc: "Google Search Console", ga4: "GA4", bing: "Bing Webmaster Tools", dataforseo: "DataForSEO (keywords, SERP)", crawl: "DoctorFizz site crawl" };
+
+// Checklist CSV of recommendations (for edits made by hand or on non-WordPress pages).
+function downloadChecklist(host, items) {
+  const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const ev = (r) => [r.evidence?.query && `Query: ${r.evidence.query}`, r.evidence?.prompt && `Prompt: ${r.evidence.prompt}`, r.evidence?.competitor_source && `Winning source: ${r.evidence.competitor_source}`].filter(Boolean).join("; ");
+  const rows = [["Priority", "Page", "Rule", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]]
+    .concat(items.map((r) => [`P${r.priority ?? ""}`, r.url, r.rule_id || r.family || "", r.problem, ev(r), r.fix, r.copy || "", r.status]));
+  const blob = new Blob([rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `doctorfizz-checklist-${host}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function when(d) {
+  if (!d) return "never";
+  const s = (Date.now() - new Date(d).getTime()) / 1000;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  if (s < 86400 * 14) return `${Math.floor(s / 86400)} days ago`;
+  return date(d);
+}
+function date(d) { try { return new Date(d).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }); } catch { return ""; } }
+
+function Pill({ tone = "idle", children }) {
+  const c = { ok: ["#DCFCE7", "#166534"], warn: ["#FEF3C7", "#92400E"], bad: ["#FEE2E2", "#B91C1C"], idle: ["#F3F4F6", "#4B5563"] }[tone];
+  return <span className="rounded-full px-2.5 py-0.5 whitespace-nowrap" style={{ fontSize: 11.5, fontWeight: 600, background: c[0], color: c[1] }}>{children}</span>;
+}
+function Empty({ title, why }) {
+  return (
+    <div className="rounded-xl px-4 py-4" style={{ border: "1px dashed #E5DCCD", background: "#FFFCF7" }}>
+      <div style={{ fontWeight: 600, fontSize: 14, color: "#111" }}>{title}</div>
+      <div style={{ fontSize: 13, color: "#6B7280", marginTop: 4, maxWidth: "75ch" }}>{why}</div>
+    </div>
+  );
+}
+function Table({ head, rows }) {
+  return (
+    <div className="overflow-x-auto rounded-xl" style={{ border: "1px solid #ECECEF", background: "#fff" }}>
+      <table className="w-full" style={{ fontSize: 13, borderCollapse: "collapse", minWidth: Math.max(640, head.length * 130) }}>
+        <thead><tr style={{ color: "#6B7280", textAlign: "left", background: "#FAFAFB" }}>{head.map((h) => <th key={h} className="px-3 py-2 font-medium whitespace-nowrap">{h}</th>)}</tr></thead>
+        <tbody>{rows}</tbody>
+      </table>
+    </div>
+  );
+}
+// Lengths only for resolved text; templates and unreadable stores are labelled.
+function SeoCell({ it, v, templated }) {
+  const muted = { color: "#9CA3AF" };
+  if (it.seo_read === false) return <span style={muted}>not readable from the SEO plugin</span>;
+  if (!v) return <span style={muted}>not set (SEO plugin default used)</span>;
+  if (templated) return <>{v} <span style={muted}>(template, length not measured)</span></>;
+  return <>{v} <span style={muted}>({v.length})</span></>;
+}
+const td = "px-3 py-2 align-top";
+const H = ({ children }) => <div style={{ fontWeight: 700, fontSize: 15, color: "#111", margin: "20px 0 8px" }}>{children}</div>;
+
+/* ---------------- add a website ---------------- */
+function AddWebsite({ onLinked, inGate = false }) {
+  const [website, setWebsite] = useState("");
+  const [check, setCheck] = useState(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const act = async (payload) => {
+    const r = await fetch("/api/plugin-sites/actions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || "Request failed.");
+    return d;
+  };
+  const doCheck = async (e) => {
+    e?.preventDefault();
+    setBusy(true); setError(""); setCheck(null); setCode("");
+    try {
+      const d = await act({ action: "check", website });
+      if (d.state === "linked_you") { onLinked(d.site_id); setWebsite(""); } else setCheck(d);
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  };
+  const doLink = async (e) => {
+    e.preventDefault();
+    setBusy(true); setError("");
+    try {
+      const d = await act({ action: "link", website, code });
+      setCheck(null); setWebsite(""); setCode("");
+      onLinked(d.site_id);
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  };
+  const install = () => {
+    const a = document.createElement("a");
+    a.href = PLUGIN_ZIP; a.download = "doctorfizz-visibility.zip";
+    document.body.appendChild(a); a.click(); a.remove();
+    window.open(`https://${check.host}/wp-admin/plugin-install.php?tab=upload`, "_blank", "noopener,noreferrer");
+  };
+
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <form onSubmit={doCheck} className="flex flex-wrap items-end gap-3">
+        <label className="flex flex-col gap-1" style={{ flex: "1 1 260px", fontSize: 12.5, color: "#6B7280", fontWeight: 500 }}>
+          What is your website?
+          <input required maxLength={300} value={website} onChange={(e) => { setWebsite(e.target.value); setCheck(null); }} placeholder="example.com" style={inputStyle} />
+        </label>
+        <button type="submit" disabled={busy} style={{ ...btn(true), opacity: busy ? 0.7 : 1 }}>{busy && !check ? "Checking…" : "Check website"}</button>
+      </form>
+      {error && <div className="rounded-lg px-3 py-2 mt-3" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13 }}>{error}</div>}
+
+      {check?.state === "not_connected" && (
+        <div className="mt-4">
+          <div style={{ fontSize: 13.5, color: "#111" }}>{check.message}</div>
+          {!inGate && <ol style={{ fontSize: 13, color: "#4B5563", margin: "10px 0 12px 18px", listStyle: "decimal" }}>
+            <li>Click Install plugin: the plugin file downloads and your WordPress upload page opens.</li>
+            <li>Choose the downloaded file, click Install Now, then Activate.</li>
+            <li>Open DoctorFizz in the WordPress menu and paste your API key.</li>
+            <li>Come back here and check the website again.</li>
+          </ol>}
+          <div className="flex gap-2 flex-wrap" style={{ marginTop: inGate ? 10 : 0 }}>
+            <button type="button" onClick={install} style={btn(true)}>Install plugin</button>
+            <button type="button" onClick={doCheck} style={btn(false)}>I have connected it, check again</button>
+          </div>
+        </div>
+      )}
+
+      {check?.state === "code_needed" && (
+        <form onSubmit={doLink} className="mt-4">
+          <div style={{ fontSize: 13.5, color: "#111" }}>The plugin is connected on <b>{check.host}</b>. Prove it is yours: {check.message.replace(/^Open/, "open")}</div>
+          <div className="flex flex-wrap items-end gap-3 mt-3">
+            <label className="flex flex-col gap-1" style={{ fontSize: 12.5, color: "#6B7280", fontWeight: 500 }}>
+              Account link code
+              <input required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9 ]{6,7}" maxLength={7} value={code} onChange={(e) => setCode(e.target.value)}
+                placeholder="123 456" style={{ ...inputStyle, width: 150, fontFamily: "ui-monospace, monospace", fontSize: 18, letterSpacing: "0.15em" }} />
+            </label>
+            <button type="submit" disabled={busy} style={{ ...btn(true), opacity: busy ? 0.7 : 1 }}>{busy ? "Linking…" : "Link website"}</button>
+            <a href={`https://${check.host}/wp-admin/admin.php?page=doctorfizz`} target="_blank" rel="noopener noreferrer" style={{ fontSize: 13, color: RUST, fontWeight: 600 }}>Open WordPress</a>
+          </div>
+        </form>
+      )}
+
+      {check && !["not_connected", "code_needed"].includes(check.state) && (
+        <div className="rounded-lg px-3 py-2 mt-3" style={{ background: "#FFF7ED", color: "#9A3412", fontSize: 13 }}>{check.message}</div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- one website's data ---------------- */
+function stageLines(d) {
+  const s = d.sources, rc = d.recommend;
+  const runs = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.runs || 0), 0);
+  const proposed = rc.items.filter((r) => r.status === "proposed").length;
+  return [
+    ["Analyze", s.gsc.status === "ok" && s.crawl.status === "ok" ? "ok" : d.inventory.total ? "warn" : "idle",
+      `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}${s.gsc.status === "ok" ? "Search Console in." : "Search Console not connected."}`],
+    ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
+      d.shortlist.keyword_set || d.shortlist.prompt_set ? `${d.shortlist.keyword_set?.items.length || 0} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
+    ["Target", runs ? "ok" : "idle", runs ? `${runs} prompt runs stored.` : "No baseline runs yet."],
+    ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
+    ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `${d.measure.weeks.length} weekly reports.` : "Starts after the baseline."],
+  ];
+}
+
+function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
+  const [res, setRes] = useState(null);
+  const [error, setError] = useState("");
+  const [tab, setTab] = useState("pages");
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setError(""); setRes(null);
+    try {
+      const r = await fetch(`/api/plugin-sites/${encodeURIComponent(siteId)}`, { cache: "no-store" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) setError(d.error || "Could not load this website."); else setRes(d);
+    } catch { setError("Network error."); }
+  }, [siteId]);
+  useEffect(() => { load(); }, [load]);
+
+  const act = async (payload) => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/plugin-sites/actions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || "Request failed.");
+      return d;
+    } finally { setBusy(false); }
+  };
+  const decide = async (id, decision) => {
+    if (decision === "approved" && !window.confirm("Approve this recommendation? It can then be applied from WordPress.")) return;
+    try { await act({ action: "decide", site_id: siteId, id, decision }); load(); } catch (e) { setError(e.message); }
+  };
+  const renew = async () => { try { await act({ action: "renew", site_id: siteId }); load(); } catch (e) { setError(e.message); } };
+  const unlink = async () => {
+    if (!window.confirm("Remove this website from your account? You can link it again with a new code from WordPress.")) return;
+    try { await act({ action: "unlink", site_id: siteId }); onUnlinked(); } catch (e) { setError(e.message); }
+  };
+
+  if (error) return <div className="rounded-xl px-4 py-3" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13.5 }}>{error} <button onClick={load} style={{ marginLeft: 8, fontWeight: 600, textDecoration: "underline" }}>Try again</button></div>;
+  if (!res) return <div style={{ color: "#6B7280", fontSize: 14, padding: 24 }}>Loading…</div>;
+
+  if (res.expired) {
+    return (
+      <div className="rounded-xl p-5" style={{ background: "#fff", border: "1px solid #FDBA74" }}>
+        <div style={{ fontWeight: 700, fontSize: 16, color: "#9A3412" }}>Access for {res.host} {res.key_state === "revoked" ? "has been stopped" : `ended on ${date(res.expires_at)}`}</div>
+        <div style={{ fontSize: 13.5, color: "#4B5563", marginTop: 6 }}>DoctorFizz is not collecting data or applying changes for this website. Ask for a renewal and your DoctorFizz admin will extend it; your website stays linked.</div>
+        <div className="flex gap-2 mt-4 flex-wrap items-center">
+          {res.renewal_requested
+            ? <Pill tone="warn">Renewal requested. Your admin has been told.</Pill>
+            : <button onClick={renew} disabled={busy} style={btn(true)}>{busy ? "Sending…" : "Request renewal"}</button>}
+          <button onClick={unlink} disabled={busy} style={btn(false)}>Remove from my account</button>
+        </div>
+      </div>
+    );
+  }
+
+  if (res.not_connected) {
+    return <NotConnectedGate onLinked={onLinked} offline={{ reason: res.offline_reason, host: res.host, last_seen_at: res.last_seen_at }} />;
+  }
+
+  const d = res.data;
+  const inv = d.inventory;
+  const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
+  const tabs = [["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+
+  return (
+    <div>
+      <div className="rounded-xl p-4 flex flex-wrap items-center gap-x-6 gap-y-2" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+        <div className="min-w-0" style={{ flex: "1 1 220px" }}>
+          <a href={d.site.site_url} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 700, fontSize: 17, color: "#111" }}>{d.site.host}</a>
+          <div style={{ fontSize: 12.5, color: "#6B7280" }}>{d.key?.client_name ? `${d.key.client_name}, ` : ""}WordPress {d.site.meta?.wp_version || "?"}, plugin {d.site.meta?.plugin_version || "?"}</div>
+        </div>
+        <div style={{ fontSize: 13, color: "#4B5563" }}>Plugin <Pill tone={d.live ? "ok" : "bad"}>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill></div>
+        <div style={{ fontSize: 13, color: "#4B5563" }}>Last seen <b style={{ color: "#111" }}>{when(d.site.last_seen_at)}</b></div>
+        <div style={{ fontSize: 13, color: "#4B5563" }}>Pages <b style={{ color: "#111" }}>{inv.total == null ? "not synced yet" : inv.total}</b>{inv.synced_at ? `, synced ${when(inv.synced_at)}` : ""}</div>
+        {d.key?.expires_at && <div style={{ fontSize: 13, color: "#4B5563" }}>Access until <b style={{ color: "#111" }}>{date(d.key.expires_at)}</b></div>}
+        <div className="flex gap-2">
+          <button onClick={load} style={btn(false)}>Refresh</button>
+          {!isAdmin && <button onClick={unlink} disabled={busy} style={btn(false)}>Remove</button>}
+        </div>
+      </div>
+
+      <div className="grid mt-3 rounded-xl overflow-hidden" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", border: "1px solid #ECECEF", background: "#fff" }}>
+        {stageLines(d).map(([t, tone, line], i) => (
+          <div key={t} className="px-4 py-3" style={{ borderLeft: i ? "1px solid #F1F1F4" : "none" }}>
+            <div className="flex items-center gap-2" style={{ fontSize: 11, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase", color: "#6B7280" }}>
+              <span style={{ width: 8, height: 8, borderRadius: 9, background: tone === "ok" ? "#16A34A" : tone === "warn" ? "#FFA615" : "#D1D5DB" }} />0{i + 1}
+            </div>
+            <div style={{ fontWeight: 600, fontSize: 15, color: "#111", margin: "4px 0 2px" }}>{t}</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280" }}>{line}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex gap-1 mt-4 flex-wrap" role="tablist">
+        {tabs.map(([k, l]) => (
+          <button key={k} role="tab" aria-selected={tab === k} onClick={() => setTab(k)} className="rounded-lg px-3 py-2"
+            style={{ fontSize: 13, fontWeight: 600, background: tab === k ? "#111" : "transparent", color: tab === k ? "#fff" : "#4B5563" }}>{l}</button>
+        ))}
+      </div>
+
+      {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (
+        <div className="mt-3">
+          <div className="flex items-center gap-3 mb-2 flex-wrap">
+            <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter by URL or title" aria-label="Filter pages" style={{ ...inputStyle, flex: "1 1 240px" }} />
+            <span style={{ fontSize: 12.5, color: "#6B7280" }}>{items.length} of {inv.total} pages, from your WordPress, {when(inv.synced_at)}. Lengths are measurements, not verdicts.</span>
+          </div>
+          <Table head={["Page", "Type", "SEO title", "Meta description", "Words", "Builder", "Noindex"]} rows={items.map((it) => (
+            <tr key={it.id || it.url} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td}><a href={it.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111", fontWeight: 600 }}>{it.title || it.url}</a><div style={{ fontSize: 11.5, color: "#9CA3AF", wordBreak: "break-all" }}>{it.url}</div></td>
+              <td className={td}>{it.type}</td>
+              <td className={td}><SeoCell it={it} v={it.seo_title} templated={it.seo_title_templated} /></td>
+              <td className={td} style={{ minWidth: 240 }}><SeoCell it={it} v={it.seo_description} templated={it.seo_description_templated} /></td>
+              <td className={td} style={{ textAlign: "right" }}>{it.word_count ?? ""}</td>
+              <td className={td}>{it.builder || ""}</td>
+              <td className={td}>{it.noindex ? <Pill tone="warn">noindex</Pill> : ""}</td>
+            </tr>
+          ))} />
+        </div>
+      ))}
+
+      {tab === "stages" && (
+        <div>
+          <H>Data sources</H>
+          <Table head={["Source", "Status", "Last pulled", "Rows", "Note"]} rows={Object.keys(SOURCE_NAMES).map((k) => {
+            const s = d.sources[k];
+            if (!s) return null;
+            return (
+              <tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td}>{SOURCE_NAMES[k]}</td>
+                <td className={td}><Pill tone={s.status === "ok" ? "ok" : s.status === "error" ? "bad" : s.status === "waiting" ? "warn" : "idle"}>{s.status === "ok" ? "Live data" : s.status === "error" ? "Failed or blocked" : s.status === "waiting" ? "Waiting for first pull" : "Not connected"}</Pill></td>
+                <td className={td}>{when(s.last_pulled_at)}</td>
+                <td className={td}>{s.rows ?? ""}</td>
+                <td className={td} style={{ color: "#6B7280" }}>{s.note || ""}</td>
+              </tr>
+            );
+          })} />
+          <H>AI engine baseline</H>
+          {d.target.note && <div className="mb-2"><Empty title="No prompt runs yet" why={d.target.note} /></div>}
+          <Table head={["Engine", "Runs", "Cited (linked)", "Mentioned (named)", "Last run"]} rows={Object.keys(ENGINE_NAMES).map((k) => {
+            const e = d.target.engines?.[k] || { runs: 0, cited: 0, mentioned: 0 };
+            return (
+              <tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td}>{ENGINE_NAMES[k]}</td>
+                <td className={td}>{e.runs}</td>
+                <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
+                <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
+                <td className={td}>{when(e.last_run_at)}</td>
+              </tr>
+            );
+          })} />
+          <H>Shortlist</H>
+          {d.shortlist.keyword_set || d.shortlist.prompt_set
+            ? <div style={{ fontSize: 13.5, color: "#374151" }}>{d.shortlist.keyword_set?.items.length || 0} keywords (set v{d.shortlist.keyword_set?.version ?? "?"}), {d.shortlist.prompts.length} prompts (set v{d.shortlist.prompt_set?.version ?? "?"}).</div>
+            : <Empty title="No shortlist yet" why={d.shortlist.note} />}
+          <H>Measure</H>
+          {d.measure.weeks.length
+            ? <Table head={["Week", "Citation rate", "Mention rate", "Share of voice", "Avg rank", "AI referral sessions"]} rows={d.measure.weeks.map((w, i) => (
+                <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
+                  <td className={td}>{date(w.week_start)}</td><td className={td}>{w.citation_rate ?? ""}</td><td className={td}>{w.mention_rate ?? ""}</td>
+                  <td className={td}>{w.share_of_voice ?? ""}</td><td className={td}>{w.avg_rank ?? ""}</td><td className={td}>{w.ai_referral_sessions ?? ""}</td>
+                </tr>
+              ))} />
+            : <Empty title="No weekly reports yet" why={d.measure.note} />}
+        </div>
+      )}
+
+      {tab === "recommend" && (
+        <div className="mt-3">
+          {!d.recommend.items.length ? <Empty title="No recommendations yet" why={d.recommend.note} /> : (
+            <>
+              <div className="flex items-center gap-3 flex-wrap" style={{ marginBottom: 8 }}>
+                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Ruleset {d.recommend.ruleset_version || "unknown"}.</div>
+                <button onClick={() => downloadChecklist(d.site.host, d.recommend.items)} style={btn(false)}>Download checklist (CSV)</button>
+              </div>
+              <Table head={["Priority", "Page", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]} rows={d.recommend.items.map((r) => (
+                <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}>
+                  <td className={td}>P{r.priority ?? "?"}</td>
+                  <td className={td}><a href={r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{r.url}</a></td>
+                  <td className={td}>{r.problem}</td>
+                  <td className={td} style={{ fontSize: 12.5, color: "#4B5563" }}>
+                    {r.evidence?.query && <div>Query: {r.evidence.query}</div>}
+                    {r.evidence?.prompt && <div>Prompt: {r.evidence.prompt}</div>}
+                    {r.evidence?.metrics && <div>{Object.entries(r.evidence.metrics).map(([k, v]) => `${k}: ${v}`).join(", ")}</div>}
+                    {r.evidence?.competitor_source && <div>Winning source: <a href={r.evidence.competitor_source} target="_blank" rel="noopener noreferrer">{r.evidence.competitor_source}</a></div>}
+                  </td>
+                  <td className={td}>{r.fix}</td>
+                  <td className={td} style={{ fontSize: 12.5 }}>{r.copy || ""}</td>
+                  <td className={td}>
+                    <Pill tone={r.status === "proposed" ? "warn" : r.status === "rejected" ? "idle" : "ok"}>{r.status}</Pill>
+                    {r.status === "proposed" && d.live && d.key_state === "active" && (
+                      <div className="flex gap-1.5 mt-2">
+                        <button disabled={busy} onClick={() => decide(r.id, "approved")} style={{ ...btn(true), padding: "4px 10px", fontSize: 12.5 }}>Approve</button>
+                        <button disabled={busy} onClick={() => decide(r.id, "rejected")} style={{ ...btn(false), padding: "4px 10px", fontSize: 12.5 }}>Reject</button>
+                      </div>
+                    )}
+                    {r.decided_by && <div style={{ fontSize: 11.5, color: "#6B7280", marginTop: 4 }}>by {String(r.decided_by).replace(/^(app|wordpress):/, "")}</div>}
+                  </td>
+                </tr>
+              ))} />
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "changes" && (
+        <div className="mt-3">
+          {d.changes.some((c) => c.action === "applied") && (() => {
+            const urls = [...new Set(d.changes.filter((c) => c.action === "applied" && c.url).map((c) => c.url))];
+            return (
+              <div className="rounded-xl p-3 mb-3" style={{ background: "#fff", border: "1px solid #ECECEF", fontSize: 13, color: "#374151" }}>
+                <b>Request indexing by hand:</b> Google has no public API for this on normal pages, so submit these {urls.length} changed URL{urls.length === 1 ? "" : "s"} in Search Console (URL Inspection, Request indexing).
+                <button onClick={() => navigator.clipboard.writeText(urls.join("\n")).catch(() => {})} style={{ ...btn(false), marginLeft: 10, padding: "5px 10px" }}>Copy all URLs</button>
+              </div>
+            );
+          })()}
+          {!d.changes.length ? <Empty title="No changes yet" why="Changes applied from WordPress appear here with the before and after, who made them and when." /> : (
+            <Table head={["When", "Action", "Page", "Field", "Before", "After", "Applied by", "Approved by"]} rows={d.changes.map((c, i) => (
+              <tr key={c.id || i} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td}>{date(c.at)}</td>
+                <td className={td}><Pill tone={c.action === "applied" ? "ok" : "idle"}>{c.action === "applied" ? "Applied" : "Rolled back"}</Pill></td>
+                <td className={td}><a href={c.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{c.url}</a></td>
+                <td className={td}>{c.field === "seo_title" ? "SEO title" : "Meta description"}</td>
+                <td className={td}>{c.before || "(empty)"}</td>
+                <td className={td}>{c.after || "(empty)"}</td>
+                <td className={td}>{String(c.by || "").replace(/^wordpress:/, "")}</td>
+                <td className={td}>{String(c.approved_by || "").replace(/^wordpress:/, "")}</td>
+              </tr>
+            ))} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------- not connected: blurred page + popup ---------------- */
+// The blurred background is shapes only (no numbers or text that could be
+// read as data), so nothing fake is ever shown.
+function BlurredBackdrop() {
+  const bar = (w, h = 10) => <div style={{ width: w, height: h, borderRadius: 6, background: "#E5E7EB" }} />;
+  return (
+    <div aria-hidden="true" style={{ filter: "blur(6px)", opacity: 0.7, pointerEvents: "none", userSelect: "none" }}>
+      <div className="rounded-xl p-4 flex gap-6 flex-wrap" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+        {bar(180, 16)}{bar(90)}{bar(120)}{bar(100)}{bar(140)}
+      </div>
+      <div className="grid mt-3 rounded-xl overflow-hidden" style={{ gridTemplateColumns: "repeat(5, 1fr)", border: "1px solid #ECECEF", background: "#fff" }}>
+        {[0, 1, 2, 3, 4].map((i) => (
+          <div key={i} className="px-4 py-4 flex flex-col gap-2" style={{ borderLeft: i ? "1px solid #F1F1F4" : "none" }}>{bar(40, 8)}{bar(90, 14)}{bar("80%", 8)}</div>
+        ))}
+      </div>
+      <div className="grid gap-3 mt-3" style={{ gridTemplateColumns: "repeat(4, 1fr)" }}>
+        {[0, 1, 2, 3].map((i) => <div key={i} className="rounded-xl p-4 flex flex-col gap-3" style={{ background: "#fff", border: "1px solid #ECECEF" }}>{bar(70, 8)}{bar(60, 22)}{bar("70%", 8)}</div>)}
+      </div>
+      <div className="rounded-xl mt-3 p-4 flex flex-col gap-3" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+        {Array.from({ length: 22 }, (_, i) => <div key={i} className="flex gap-4">{bar("30%")}{bar("12%")}{bar("25%")}{bar("18%")}</div>)}
+      </div>
+    </div>
+  );
+}
+
+// Why a linked website is not live (from siteLiveness on the server).
+function offlineText(reason, host, lastSeen) {
+  const h = host || "Your website";
+  if (reason === "deactivated") return `The DoctorFizz plugin was deactivated or removed on ${h}. Install and connect it again to see your data.`;
+  if (reason === "silent") return `The DoctorFizz plugin on ${h} has not checked in${lastSeen ? ` since ${when(lastSeen)}` : ""}. It may have been removed or the site may be down. Install and connect it again to see your data.`;
+  if (reason === "replaced") return `${h} was connected again with a new API key. Link the new connection with the code from WordPress.`;
+  return `The DoctorFizz plugin on ${h} was disconnected. Connect it again to see your data.`;
+}
+
+const OFFLINE_LABEL = { deactivated: "Plugin deactivated", silent: "Plugin not responding", replaced: "Replaced by a new connection", disconnected: "Disconnected" };
+
+function NotConnectedGate({ onLinked, offline = null }) {
+  const steps = [
+    ["Download the plugin", "Click Download plugin (.zip). Keep it as a .zip file, do not unzip it."],
+    ["Upload it to WordPress", "In your WordPress admin go to Plugins, then Add New Plugin, then Upload Plugin. Choose the .zip file and click Install Now."],
+    ["Activate it", "Click Activate Plugin. DoctorFizz appears in the WordPress menu."],
+    ["Connect with your API key", "Open DoctorFizz in the WordPress menu, paste the API key your DoctorFizz admin gave you, and click Connect to DoctorFizz. No key yet? Ask your DoctorFizz admin."],
+    ["Link it to this account", "Below, enter your website and click Check website. Then type the 6 digit code shown on the WordPress DoctorFizz screen (it changes every 30 seconds)."],
+  ];
+  return (
+    <div className="grid">
+      {/* Backdrop and popup share one grid cell, so the box is as tall as the popup. */}
+      <div style={{ gridArea: "1 / 1", overflow: "hidden" }}><BlurredBackdrop /></div>
+      <div className="flex items-start justify-center p-2 sm:p-6" style={{ gridArea: "1 / 1", position: "relative", zIndex: 1, background: "rgba(247,247,249,0.35)" }}>
+        <div role="region" aria-label="Connect your website" className="w-full max-w-[640px] rounded-2xl overflow-hidden" style={{ background: "#fff", boxShadow: "0 20px 60px rgba(0,0,0,0.22)", border: "1px solid #ECECEF" }}>
+          <div style={{ height: 4, background: "linear-gradient(90deg, #CA5223 0%, #E5741F 45%, #FA9D15 100%)" }} />
+          <div className="p-5 sm:p-6">
+            <div className="flex items-center gap-3">
+              <img src="/brand/doctorfizz-mark.png" alt="" width={40} height={40} style={{ borderRadius: 999 }} />
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 18, color: "#111" }}>{offline ? "Your website is not connected anymore" : "Your website is not connected yet"}</div>
+                <div style={{ fontSize: 13, color: "#6B7280" }}>{offline ? offlineText(offline.reason, offline.host, offline.last_seen_at) : "Install the DoctorFizz plugin on your WordPress website to see your pages, data and recommendations here."}</div>
+              </div>
+            </div>
+            <a href={PLUGIN_ZIP} download="doctorfizz-visibility.zip" className="inline-flex items-center gap-2 mt-4" style={{ ...btn(true), textDecoration: "none" }}>
+              <span aria-hidden>⬇</span> Download plugin (.zip)
+            </a>
+            <ol className="mt-5 flex flex-col gap-3">
+              {steps.map(([t, d], i) => (
+                <li key={t} className="flex gap-3">
+                  <span className="grid place-items-center shrink-0" style={{ width: 26, height: 26, borderRadius: 999, background: "#FFF4E5", color: RUST, fontWeight: 700, fontSize: 13 }}>{i + 1}</span>
+                  <div><div style={{ fontWeight: 600, fontSize: 14, color: "#111" }}>{t}</div><div style={{ fontSize: 13, color: "#4B5563" }}>{d}</div></div>
+                </li>
+              ))}
+            </ol>
+            <div className="mt-5"><AddWebsite onLinked={onLinked} inGate /></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------- panel ---------------- */
+export default function SitesPanel({ onClose, isAdmin, initialSiteId }) {
+  const [sites, setSites] = useState(null);
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState(initialSiteId || null);
+
+  const load = useCallback(async () => {
+    setError("");
+    try {
+      const r = await fetch("/api/plugin-sites", { cache: "no-store" });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { setError(d.error || "Could not load your websites."); return; }
+      // Connected websites first, then by most recent connection.
+      const ok = (x) => x.live || x.needs_renewal;
+      setSites([...d.sites].sort((x, y) => (ok(x) ? 0 : 1) - (ok(y) ? 0 : 1)));
+      setSelected((cur) => cur || d.sites.find(ok)?.site_id || d.sites[0]?.site_id || null);
+    } catch { setError("Network error."); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  // Live = connected AND checked in recently. A removed plugin brings the gate
+  // back. A site whose access ended stays reachable for the renewal screen, and
+  // the admin always sees the list.
+  const live = isAdmin || !!sites?.some((x) => x.live || x.needs_renewal);
+  const lastOffline = !live ? sites?.find((x) => x.linked_to_you) : null;
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-6 [&_button]:cursor-pointer [&_button:disabled]:cursor-not-allowed" style={{ background: "rgba(10,10,15,0.55)", fontFamily: FONT }} role="dialog" aria-modal="true" aria-label="My websites">
+      <div className="w-full max-w-[1180px] max-h-[92vh] rounded-2xl overflow-hidden flex flex-col" style={{ background: "#F7F7F9", boxShadow: "0 24px 80px rgba(0,0,0,0.4)" }}>
+        <div style={{ height: 4, background: "linear-gradient(90deg, #CA5223 0%, #E5741F 45%, #FA9D15 100%)" }} />
+        <div className="flex items-center justify-between px-6 py-4" style={{ background: "#fff", borderBottom: "1px solid #ECECEF" }}>
+          <div>
+            <div style={{ fontSize: 18, fontWeight: 700, color: "#111" }}>{isAdmin ? "Connected websites" : "My websites"}</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280" }}>{isAdmin ? "Every website with the DoctorFizz plugin, and what each one has sent" : "Websites linked to your account through the DoctorFizz WordPress plugin"}</div>
+          </div>
+          <button onClick={onClose} aria-label="Close" className="rounded-lg h-9 w-9 grid place-items-center hover:bg-[#F3F4F6]" style={{ border: "1px solid #E5E7EB", color: "#374151", fontSize: 18 }}>×</button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5">
+          {error && <div className="rounded-xl px-4 py-3 mb-4" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13.5 }}>{error}</div>}
+          {!sites && !error && <div style={{ color: "#6B7280", fontSize: 14, padding: 24 }}>Loading…</div>}
+
+          {sites && !live && <NotConnectedGate onLinked={(id) => { setSelected(id); load(); }} offline={lastOffline ? { reason: lastOffline.offline_reason, host: lastOffline.host, last_seen_at: lastOffline.last_seen_at } : null} />}
+
+          {sites && live && <AddWebsite onLinked={(id) => { setSelected(id); load(); }} />}
+
+          {sites && live && (
+            <div className="flex flex-col lg:flex-row gap-4 mt-4">
+              <div className="flex flex-col gap-2 lg:w-[260px] shrink-0">
+                {sites.map((s) => (
+                  <button key={s.site_id} onClick={() => setSelected(s.site_id)} className="text-left rounded-xl px-3 py-2.5"
+                    style={{ background: selected === s.site_id ? "#111" : "#fff", color: selected === s.site_id ? "#fff" : "#111", border: "1px solid #ECECEF" }}>
+                    <div style={{ fontWeight: 600, fontSize: 14 }}>{s.host}</div>
+                    <div style={{ fontSize: 12, opacity: 0.75 }}>
+                      {s.needs_renewal ? `Access ${s.key_state}` : !s.live ? OFFLINE_LABEL[s.offline_reason] || "Disconnected" : s.key_state !== "active" ? `Access ${s.key_state}` : `${s.pages == null ? "Pages not synced yet" : `${s.pages} pages`}, ${when(s.last_seen_at)}`}
+                    </div>
+                    {isAdmin && <div style={{ fontSize: 11.5, opacity: 0.7 }}>{[s.client_name, s.linked_email ? `linked: ${s.linked_email}` : "not linked"].filter(Boolean).join(", ")}</div>}
+                  </button>
+                ))}
+              </div>
+              <div className="flex-1 min-w-0">
+                {selected && <SiteDetail key={selected} siteId={selected} isAdmin={isAdmin} onUnlinked={() => { setSelected(null); load(); }} onLinked={(id) => { setSelected(id); load(); }} />}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

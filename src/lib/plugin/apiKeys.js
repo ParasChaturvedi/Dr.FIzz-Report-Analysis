@@ -90,7 +90,17 @@ export function keyState(doc, now = new Date()) {
   return "active";
 }
 
-export async function createApiKey({ clientName, clientEmail, website, host, amount, unit, createdBy }) {
+// Approved websites of a key. Keys made before multi-site support carry one
+// website/host pair; newer keys carry websites[] (website/host = the first).
+export function keyWebsites(doc) {
+  if (!doc) return [];
+  if (Array.isArray(doc.websites) && doc.websites.length) return doc.websites;
+  return doc.host ? [{ url: doc.website, host: doc.host }] : [];
+}
+export const keyHosts = (doc) => keyWebsites(doc).map((w) => w.host);
+export const MAX_KEY_WEBSITES = 25;
+
+export async function createApiKey({ clientName, clientEmail, websites, amount, unit, createdBy }) {
   await ensureKeyIndexes();
   const col = await keysCol();
   if (!col) throw new Error("DB unavailable");
@@ -104,8 +114,9 @@ export async function createApiKey({ clientName, clientEmail, website, host, amo
     prefix: key.slice(0, 12),
     client_name: String(clientName || "").trim().slice(0, 120),
     client_email: norm(clientEmail).slice(0, 200) || null,
-    website,
-    host: bareHost(host),
+    websites: websites.map((w) => ({ url: w.url, host: bareHost(w.host) })),
+    website: websites[0].url,
+    host: bareHost(websites[0].host),
     duration: { amount: parseInt(amount, 10), unit },
     starts_at: now,
     expires_at: expires,
@@ -158,6 +169,7 @@ export function publicKey(doc) {
     client_email: doc.client_email || null,
     website: doc.website,
     host: doc.host,
+    websites: keyWebsites(doc),
     duration: doc.duration || null,
     starts_at: doc.starts_at || doc.created_at,
     expires_at: doc.expires_at || null,

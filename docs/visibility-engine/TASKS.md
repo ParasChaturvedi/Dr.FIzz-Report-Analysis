@@ -294,17 +294,18 @@ Families (PDF p.6), each rule = id, check, threshold, evidence fields:
 
 | Task | Status |
 |---|---|
-| E1 Connect (API key, admin-only keys, website-bound, access period, signed requests) | ✅ local 38/38, not deployed (⛔ I11) |
-| E2 Inventory sync (posts/pages + Rank Math/Yoast meta, builder detection) | ✅ local |
-| E3 Dashboard + recommendations in WP admin (read-only first) | ⬜ |
-| E4 Approve / reject a recommendation from WP (and web app) → `recommendations.status` | ⬜ |
-| E5 Apply approved meta (title/description) through Rank Math or Yoast; save before value in `changes` | ⬜ |
-| E6 Roll back a change (restore before value, record who/when) | ⬜ |
-| E7 After apply: purge cache (WP Rocket/LiteSpeed/W3TC/SG hooks), ping IndexNow, submit to Bing, resubmit sitemap via GSC API (⛔ I7); then re-fetch the live URL and confirm the new title/description is served ("verified live") | ⬜ |
-| E7b "Mark as applied" with a go-live date for manual changes (body edits, non-WordPress sites), recorded in `changes` so Measure can annotate them | ⬜ |
-| E8 List changed URLs for a person to "Request indexing" manually (no public API; the Indexing API is only for job postings and livestreams) | ⬜ |
-| E9 Gutenberg + classic first; Elementor later (decision #5: large Elementor saves failed at the CDN edge on Acenteus, and tables can load from CSV files outside the editor) | ⬜ (detection ✅) |
+| E1 Connect (API key, admin-only keys, 1 to 25 approved websites per key, access period, signed requests, one website on one active key) | ✅ local tests pass |
+| E2 Inventory sync (posts/pages + Rank Math/Yoast/SEOPress/AIOSEO meta, template variables resolved or flagged, builder detection) | ✅ local |
+| E3 Dashboard + recommendations in WP admin (Overview + 5 stages + Changes, real data only, DoctorFizz logo menu icon) | ✅ v0.3.0 |
+| E4 Approve / reject a recommendation from WP and from the web app (My Website) | ✅ |
+| E5 Apply approved meta through Rank Math, Yoast, SEOPress or the plugin's own tags; server checks approval, field, exact text and page before the write; before value kept | ✅ (AIOSEO: apply by hand) |
+| E6 Roll back (newest live change only, never over a later hand edit; who/when recorded; failed records retried) | ✅ |
+| E7 After apply: purge cache + IndexNow ✅; Bing submit via IndexNow ✅; sitemap resubmit via GSC ⬜ (⛔ I7); "verified live" re-fetch ⬜ | 🟡 |
+| E7b "Mark as applied" with a go-live date for manual changes | ⬜ |
+| E8 List changed URLs for manual "Request indexing" (Copy all URLs in the app) | ✅ |
+| E9 Gutenberg + classic first; Elementor later | ⬜ (detection ✅) |
 | E10 Plugin stores only site key + job IDs | ✅ |
+| E12 Account link: My Website in the app, website-verified 6 digit code rotating every 30 s, one website on one account, blur + popup + plugin download when not connected (also after the plugin is deactivated, removed or silent for 3 days), renewal requests, admin CRUD | ✅ local tests pass |
 | E11 Install + test on test.itzfizz.com (⛔ I11, I12) | ⬜ |
 
 ---
