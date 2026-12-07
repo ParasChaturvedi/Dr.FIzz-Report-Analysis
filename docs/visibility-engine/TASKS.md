@@ -443,3 +443,18 @@ any time after approval.
 | 8 | Elementor reason (CDN edge saves, CSV tables) | E9, D1 Brand |
 | 8 | DataForSEO LLM Scraper API (decision #1 option B) | C3 |
 | 5 | Pilot capture lesson (4 of 6 sources seen) | C5 |
+
+---
+
+## Status update 2026-12-07 (engine v1 + Connect Google LIVE)
+- A1/A2 ✅ Python engine on the VPS (`engine/`, systemd `dfve-engine`), `ve_jobs` queue with lease/heartbeat/retry (tests in `engine/tests`).
+- A6 ✅ DataForSEO monthly limit per website ($10 default, admin-editable, real cost ledger).
+- A4 ✅ (read scopes) Connect Google per website in My Website: encrypted refresh token on `ve_connections`, property picker, pulls in the app, weekly trigger from the engine via a Mongo-held shared secret. Write scope for sitemap resubmit (I7) still not requested.
+- B1 ✅ (HTTP fetch; JS pages flagged `needs_render`, Playwright render not yet) whole-site crawl from robots/sitemaps/RSS.
+- B2 🟡 GSC query+page pull with regex cuts (Questions, Comparison, Commercial, Local, Non-branded, long zero-click); country/date dims not yet split.
+- B5 🟡 GA4 landing pages + AI referral sources.
+- B7 🟡 DataForSEO ranked keywords (cap-checked). Keyword ideas / SERP features not yet.
+- B8 ✅ technical issues from the crawl. D1 ✅ rules v1 (24 deterministic rules, evidence on every finding). D3 🟡 Claude writes suggested titles/metas only.
+- E ✅ recommendations reach the plugin with 1-click apply (title/meta on WordPress posts/pages).
+- Auto: analysis queues on plugin connect, and the engine queues first + weekly runs.
+- Still open: B3 URL Inspection, B4/B6 CSV + Bing, B9 shortlist scoring, B10 prompt sets from GSC, C (prompt runs), F (weekly measure report).
