@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect, useState } from "react";
+
 import {
   BarChart2,
   PlusSquare,
@@ -62,6 +64,13 @@ export default function Sidebar({
 }) {
   const auth = useAuthUser();
   const user = auth?.user;
+  // My Website is open (full page in the main area): its item shows as active.
+  const [myWebsiteOpen, setMyWebsiteOpen] = useState(false);
+  useEffect(() => {
+    const on = (e) => setMyWebsiteOpen(!!e?.detail?.open);
+    window.addEventListener("app:my-website-state", on);
+    return () => window.removeEventListener("app:my-website-state", on);
+  }, []);
   const displayName = user?.name || "Profile";
   const avatarUrl = user?.avatar || null;
   const initials = (() => {
@@ -80,7 +89,7 @@ export default function Sidebar({
       <button
         type="button"
         onClick={onClick}
-        className={`w-full mb-6 flex flex-col items-center gap-1 outline-none text-[#191A1A] transition-opacity duration-200 ${active ? "opacity-100" : "opacity-45 hover:opacity-100"}`}
+        className={`w-full mb-6 flex flex-col items-center gap-1 outline-none transition-opacity duration-200 ${active ? "text-black opacity-100" : "text-[#191A1A] opacity-45 hover:opacity-100"}`}
       >
         <span className="grid place-items-center h-9 w-9 md:h-10 md:w-10">
           <Icon className="h-[20px] w-[20px] md:h-[22px] md:w-[22px] lg:h-[26px] lg:w-[26px]" />
@@ -107,7 +116,7 @@ export default function Sidebar({
           {railItem(History, "History", false, () => {})}
           <div className="my-2 w-8 border-t border-[#191A1A]/20" />
           {railItem(Grid, "Others", false, () => {})}
-          {railItem(Globe, "My Website", false, () => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} })}
+          {railItem(Globe, "My Website", myWebsiteOpen, () => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} })}
         </nav>
 
         <div className="flex-1" />
@@ -229,6 +238,7 @@ export default function Sidebar({
             <NavItem
               label="My Website"
               Icon={Globe}
+              active={myWebsiteOpen}
               onClick={() => { try { window.dispatchEvent(new Event("app:open-my-websites")); } catch {} }}
             />
           </>

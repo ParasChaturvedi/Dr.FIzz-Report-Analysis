@@ -139,6 +139,10 @@ export default function Home() {
   // null | { siteId }. Leaving it returns to whatever step was showing.
   const auth = useAuthUser();
   const [myWebsite, setMyWebsite] = useState(null);
+  // Tell the sidebar whether My Website is open (its item turns active).
+  useEffect(() => {
+    try { window.dispatchEvent(new CustomEvent("app:my-website-state", { detail: { open: !!myWebsite } })); } catch {}
+  }, [myWebsite]);
   useEffect(() => {
     const open = (e) => setMyWebsite({ siteId: e?.detail?.siteId || null, at: Date.now() });
     window.addEventListener("app:open-my-websites", open);

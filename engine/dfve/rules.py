@@ -34,7 +34,8 @@ RULE_NAMES = {
 
 
 def ruleset_version() -> str:
-    src = open(__file__, "rb").read()
+    import os
+    src = open(__file__, "rb").read() + open(os.path.join(os.path.dirname(__file__), "signals.py"), "rb").read()
     return f"{RULESET}+{hashlib.sha256(src).hexdigest()[:10]}"
 
 
@@ -182,9 +183,11 @@ def stable_key(f: dict) -> str:
 
 def summary(findings: list[dict]) -> list[dict]:
     """Issue counts per rule for the Analyze view."""
+    from .signals import SIGNAL_NAMES
+    names = {**RULE_NAMES, **SIGNAL_NAMES}
     agg = {}
     for f in findings:
-        a = agg.setdefault(f["rule_id"], {"rule_id": f["rule_id"], "family": f["family"], "priority": f["priority"], "problem": RULE_NAMES.get(f["rule_id"], f["rule_id"]), "count": 0, "urls": []})
+        a = agg.setdefault(f["rule_id"], {"rule_id": f["rule_id"], "family": f["family"], "priority": f["priority"], "problem": names.get(f["rule_id"], f["rule_id"]), "count": 0, "urls": []})
         a["count"] += 1
         if len(a["urls"]) < 5:
             a["urls"].append(f["url"])

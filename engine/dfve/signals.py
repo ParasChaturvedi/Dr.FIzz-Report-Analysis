@@ -1,0 +1,173 @@
+"""Recommendations from the site's own data, next to the crawl rules:
+Search Console (what Google shows and what people click), GA4 (what visitors
+do after they land) and the WordPress inventory (what the site really has).
+
+Every finding names its numbers. Nothing is estimated: a signal that needs data
+the site does not have is simply not raised. Thresholds scale with the site, so
+small sites still get findings and big sites are not flooded."""
+from __future__ import annotations
+
+import re
+from urllib.parse import urlsplit
+
+from .rules import _f
+
+# Typical click-through rate by Google position (organic, desktop+mobile mix).
+# Used only to say "this page gets far fewer clicks than its position should".
+EXPECTED_CTR = {1: 0.28, 2: 0.15, 3: 0.10, 4: 0.07, 5: 0.05, 6: 0.04, 7: 0.03, 8: 0.03, 9: 0.025, 10: 0.02}
+QUESTION = re.compile(r"^(how|what|why|when|which|who|where|can|do|does|is|are|should|best|top|vs\b)|\bvs\b|\?$", re.I)
+SKIP_TYPES = {"elementor_library", "wp_block", "wp_template", "wp_template_part", "wp_navigation", "attachment"}
+
+SIGNAL_NAMES = {
+    "gsc.low_ctr": "Shown on Google but rarely clicked (title and description need work)",
+    "gsc.striking_distance": "Close to page 1 on Google for a real search (positions 4 to 20)",
+    "gsc.question_gap": "People ask this on Google and the page does not answer it well",
+    "gsc.competing_pages": "Two or more pages compete for the same search",
+    "gsc.no_impressions": "Indexable page that Google never showed in 28 days",
+    "ga4.low_engagement": "Visitors land here and leave without engaging",
+    "ga4.no_key_events": "Busy page that never leads to a key event (enquiry, signup)",
+    "ga4.no_ai_referrals": "No visits from AI assistants (ChatGPT, Perplexity, Gemini, Claude, Copilot)",
+    "wp.not_crawlable": "Published in WordPress but not reachable from the sitemap or links",
+}
+
+
+def _path(u: str) -> str:
+    s = urlsplit(u or "")
+    return (s.path or "/").rstrip("/") or "/"
+
+
+def _norm(u: str) -> str:
+    return re.sub(r"^https?://(www\.)?", "", (u or "").split("#")[0].split("?")[0]).rstrip("/").lower()
+
+
+def _floor(values, frac=0.2, minimum=5):
+    """A threshold relative to the site's own traffic: the top pages count, the long tail does not."""
+    vals = sorted([v for v in values if v], reverse=True)
+    if not vals:
+        return minimum
+    return max(minimum, vals[0] * frac if len(vals) > 5 else minimum)
+
+
+def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[dict] | None) -> list[dict]:
+    out = []
+    pages = crawl.get("pages") or []
+    by_norm = {}
+    for p in pages:
+        for u in (p.get("url"), p.get("final_url")):
+            if u:
+                by_norm[_norm(u)] = p
+    base = crawl.get("base")
+
+    # ── Search Console ──
+    if gsc and gsc.get("status") == "ok":
+        tp = gsc.get("top_pages") or []
+        tq = gsc.get("top_queries") or []
+        window = gsc.get("window") or "the last 28 days"
+        imp_floor = _floor([p.get("impressions") for p in tp], 0.15, 20)
+
+        # Low CTR for the position it holds.
+        for p in tp:
+            pos, imp, clicks = p.get("position"), p.get("impressions") or 0, p.get("clicks") or 0
+            if not pos or pos > 10 or imp < imp_floor:
+                continue
+            exp = EXPECTED_CTR.get(max(1, round(pos)), 0.02)
+            ctr = clicks / imp if imp else 0
+            if ctr < exp * 0.5:
+                top_q = next((q["query"] for q in tq if q.get("page") == p["page"]), None)
+                out.append(_f("gsc.low_ctr", "Search Console", 1, p["page"],
+                              f"Google showed this page {imp} times at position {pos} in {window}, but it got {clicks} clicks ({ctr:.1%}). Pages at this position usually get about {exp:.0%}.",
+                              "Rewrite the title and meta description so they promise exactly what the searcher wants (use the main search term, a clear benefit and a reason to click).",
+                              {"impressions": imp, "clicks": clicks, "ctr": round(ctr, 4), "position": pos, "expected_ctr": exp, "keyword": top_q, "window": window},
+                              apply_field="seo_title"))
+
+        # Striking distance and question gaps, per query.
+        q_floor = _floor([q.get("impressions") for q in tq], 0.1, 3)
+        seen_sd = set()
+        for q in tq:
+            pos, imp, page = q.get("position"), q.get("impressions") or 0, q.get("page")
+            if not pos or not page or imp < q_floor:
+                continue
+            if 4 <= pos <= 20 and (page, "sd") not in seen_sd and len(seen_sd) < 40:
+                seen_sd.add((page, "sd"))
+                out.append(_f("gsc.striking_distance", "Search Console", 1 if pos <= 10 else 2, page,
+                              f'"{q["query"]}": position {pos}, {imp} impressions, {q.get("clicks") or 0} clicks in {window}. A small push can move it onto page 1 or into the top 3.',
+                              f'Use "{q["query"]}" in the title, H1 and first paragraph, add a section that answers it fully, and link to this page from 2 or 3 related pages with that wording.',
+                              {"keyword": q["query"], "position": pos, "impressions": imp, "clicks": q.get("clicks") or 0, "window": window}))
+            if QUESTION.search(q["query"]) and pos > 8:
+                out.append(_f("gsc.question_gap", "GEO", 2, page,
+                              f'People search "{q["query"]}" ({imp} impressions) and Google ranks this page at {pos}. AI answers pick pages that answer the question directly.',
+                              f'Add a short heading with the question "{q["query"]}" and a 40 to 60 word direct answer under it, then the detail. Add it to an FAQ block with FAQPage schema.',
+                              {"keyword": q["query"], "position": pos, "impressions": imp, "window": window}))
+            # Pages competing for the same search.
+            competing = [x for x in (q.get("pages") or []) if (x.get("impressions") or 0) >= max(2, imp * 0.2)]
+            if len(competing) >= 2:
+                urls = [x["page"] for x in competing]
+                out.append(_f("gsc.competing_pages", "Search Console", 2, urls[0],
+                              f'Google splits "{q["query"]}" between {len(urls)} pages: ' + ", ".join(f'{x["page"]} (position {x.get("position")}, {x.get("impressions")} impressions)' for x in competing) + ".",
+                              "Pick one page to own this search. Merge the other page into it and redirect it, or change the other page so it targets a different search, and link from it to the main page.",
+                              {"keyword": q["query"], "pages": urls, "window": window}))
+
+        # Indexable pages Google never showed (only when the property has real data).
+        if (gsc.get("totals") or {}).get("impressions"):
+            shown = {_norm(p["page"]) for p in tp}
+            for p in pages:
+                if p.get("status") == 200 and not p.get("noindex") and "word_count" in p and p.get("in_sitemap"):
+                    if _norm(p.get("final_url") or p["url"]) not in shown and _norm(p["url"]) not in shown:
+                        out.append(_f("gsc.no_impressions", "Indexing", 2, p["url"],
+                                      f"This page is in the sitemap and indexable, but Google did not show it once in {window}.",
+                                      "Check it in Search Console (URL Inspection) to see if it is indexed. If it is not, request indexing; if it is, give it a clear search target in the title and H1 and link to it from related pages.",
+                                      {"impressions": 0, "window": window}))
+
+    # ── GA4 ──
+    if ga4 and ga4.get("status") == "ok":
+        lp = ga4.get("landing_pages") or []
+        window = ga4.get("window") or "the last 28 days"
+        s_floor = _floor([p.get("sessions") for p in lp], 0.1, 10)
+        any_events = any((p.get("key_events") or 0) > 0 for p in lp)
+        host = (urlsplit(base).netloc if base else "") or ""
+        for p in lp:
+            sess, eng = p.get("sessions") or 0, p.get("engaged") or 0
+            if sess < s_floor or p["page"].startswith("(not set)"):
+                continue
+            path = p["page"].split("?")[0] or "/"
+            url = f"https://{host}{path}" if host else path
+            rate = eng / sess if sess else 0
+            if rate < 0.45:
+                out.append(_f("ga4.low_engagement", "Engagement", 2, url,
+                              f"{sess} visits landed on this page in {window}; only {eng} ({rate:.0%}) engaged. Most visitors leave within seconds.",
+                              "Make the first screen answer why the visitor came: a clear heading that matches the search, the key point or offer above the fold, faster loading, and one obvious next step.",
+                              {"sessions": sess, "engaged": eng, "engagement_rate": round(rate, 3), "window": window}))
+            if any_events and not (p.get("key_events") or 0) and sess >= s_floor * 2:
+                out.append(_f("ga4.no_key_events", "Conversion", 2, url,
+                              f"{sess} visits in {window} and no key events from this page, while other pages do get them.",
+                              "Add a clear call to action on this page (contact, quote, signup) that matches what the visitor came for, and link to the page that converts best.",
+                              {"sessions": sess, "key_events": 0, "window": window}))
+        total = (ga4.get("totals") or {}).get("sessions") or 0
+        if total >= 100 and not ga4.get("ai_referrals"):
+            out.append(_f("ga4.no_ai_referrals", "GEO", 2, base or "",
+                          f"{total} visits in {window} and none from AI assistants. GA4 undercounts these, but zero usually means AI answers do not cite the site yet.",
+                          "Work the GEO recommendations: answer real questions directly on the page, add FAQ and Organization schema, publish an llms.txt, and get listed on the sources AI engines already cite for your topics.",
+                          {"sessions": total, "ai_sessions": 0, "window": window}))
+
+    # ── WordPress inventory vs crawl ──
+    if inventory:
+        for it in inventory:
+            if it.get("status") != "publish" or it.get("type") in SKIP_TYPES or not it.get("url"):
+                continue
+            if "?" in it["url"]:
+                continue
+            seo = it.get("seo") or {}
+            if seo.get("noindex"):
+                continue
+            if _norm(it["url"]) not in by_norm:
+                out.append(_f("wp.not_crawlable", "Indexing", 2, it["url"],
+                              f'"{it.get("title") or it["url"]}" ({it.get("type")}) is published in WordPress, but it is not in the sitemap and no crawled page links to it.',
+                              "Add it to the XML sitemap (check your SEO plugin settings for this post type) and link to it from at least one related page or the menu. If it should not be public, set it to noindex or draft.",
+                              {"post_id": it.get("id"), "type": it.get("type")}))
+    seen, uniq = set(), []
+    for f in out:
+        k = (f["rule_id"], f["url"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(f)
+    return uniq

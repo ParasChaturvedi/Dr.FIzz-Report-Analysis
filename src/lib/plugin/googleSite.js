@@ -87,6 +87,50 @@ export async function disconnectGoogle(siteId) {
   return { ok: true };
 }
 
+// GA4 property for the website: the only one, or the only one whose name has
+// the site's name in it. Otherwise null (the user picks it on the Google card).
+export function guessGa4(list, host) {
+  if (!list?.length) return null;
+  if (list.length === 1) return list[0];
+  const brand = bareHost(host || "").split(".")[0].toLowerCase();
+  const hits = brand.length >= 3 ? list.filter((p) => p.name.toLowerCase().replace(/[^a-z0-9]/g, "").includes(brand.replace(/[^a-z0-9]/g, ""))) : [];
+  return hits.length === 1 ? hits[0] : null;
+}
+
+// After tokens are saved for a site: pick the matching properties when they are
+// obvious, then pull once so the data is there right away. Never guesses
+// between two plausible properties (the card then asks the user).
+export async function autoConnectSite(site) {
+  const conn = await getGoogleConn(site.site_id);
+  if (!conn) return { gsc: null, ga4: null };
+  let props;
+  try { props = await listGoogleProperties(conn); } catch { return { gsc: null, ga4: null }; }
+  const gsc = guessGsc(props.gsc, site.host);
+  const ga4 = guessGa4(props.ga4, site.host);
+  if (!gsc && !ga4) return { gsc: null, ga4: null };
+  await selectGoogleProperties(site.site_id, { gsc_property: gsc, ga4_property: ga4?.id || null, ga4_name: ga4?.name || null });
+  try { await pullGoogle(site, await getGoogleConn(site.site_id)); } catch {}
+  return { gsc, ga4: ga4?.id || null };
+}
+
+// "Connect Google" on the main dashboard also connects the user's linked
+// websites that have no Google connection yet, so My Website and the weekly
+// analysis get the same data without a second sign-in.
+export async function connectUserSites(userId, tokens, email) {
+  if (!userId || !tokens?.refresh_token) return [];
+  const sc = await getCollection("plugin_sites");
+  if (!sc) return [];
+  const sites = await sc.find({ linked_user_id: String(userId), status: "connected" }).limit(10).toArray();
+  const done = [];
+  for (const s of sites) {
+    if (await getGoogleConn(s.site_id)) continue;
+    const saved = await saveGoogleTokens(s.site_id, tokens, email, String(userId));
+    if (!saved.ok) continue;
+    done.push({ site_id: s.site_id, ...(await autoConnectSite(s)) });
+  }
+  return done;
+}
+
 // ── regex cuts over the pulled query rows (same idea as GSC includingRegex) ──
 function brandTerms(host) {
   const label = bareHost(host || "").split(".")[0] || "";
@@ -143,19 +187,23 @@ export async function pullGoogle(site, conn) {
       }
       const byQuery = {};
       for (const r of rows) {
-        const q = (byQuery[r.query] ||= { query: r.query, clicks: 0, impressions: 0, pw: 0, page: r.page, best: 0 });
+        const q = (byQuery[r.query] ||= { query: r.query, clicks: 0, impressions: 0, pw: 0, page: r.page, best: 0, pages: [] });
         q.clicks += r.clicks; q.impressions += r.impressions; q.pw += r.position * r.impressions;
+        q.pages.push({ page: r.page, clicks: r.clicks, impressions: r.impressions, position: Math.round(r.position * 10) / 10 });
         if (r.impressions > q.best) { q.best = r.impressions; q.page = r.page; }
       }
-      const queries = Object.values(byQuery).map((q) => ({ query: q.query, page: q.page, clicks: q.clicks, impressions: q.impressions, position: q.impressions ? Math.round((q.pw / q.impressions) * 10) / 10 : null }))
+      // pages: every URL Google showed for the query (more than one = pages competing).
+      const queries = Object.values(byQuery).map((q) => ({ query: q.query, page: q.page, clicks: q.clicks, impressions: q.impressions, position: q.impressions ? Math.round((q.pw / q.impressions) * 10) / 10 : null,
+        pages: q.pages.length > 1 ? q.pages.sort((a, b) => b.impressions - a.impressions).slice(0, 5) : undefined }))
         .sort((a, b) => b.impressions - a.impressions);
       const byPage = {};
-      for (const r of rows) { const p = (byPage[r.page] ||= { page: r.page, clicks: 0, impressions: 0 }); p.clicks += r.clicks; p.impressions += r.impressions; }
+      for (const r of rows) { const p = (byPage[r.page] ||= { page: r.page, clicks: 0, impressions: 0, pw: 0, queries: 0 }); p.clicks += r.clicks; p.impressions += r.impressions; p.pw += r.position * r.impressions; p.queries += 1; }
+      for (const p of Object.values(byPage)) { p.position = p.impressions ? Math.round((p.pw / p.impressions) * 10) / 10 : null; delete p.pw; }
       Object.assign(doc, {
         status: "ok", error: null, row_count: rows.length,
         totals: { clicks: rows.reduce((n, r) => n + r.clicks, 0), impressions: rows.reduce((n, r) => n + r.impressions, 0), queries: queries.length },
-        cuts: buildCuts(rows, site.host), top_queries: queries.slice(0, 300),
-        top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 150),
+        cuts: buildCuts(rows, site.host), top_queries: queries.slice(0, 2000),
+        top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 1000),
       });
     } catch (e) {
       Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });
@@ -171,7 +219,7 @@ export async function pullGoogle(site, conn) {
       const ga = google.analyticsdata({ version: "v1beta", auth });
       const property = `properties/${conn.ga4_property}`;
       const dateRanges = [{ startDate: ymd(start), endDate: ymd(end) }];
-      const lp = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "landingPagePlusQueryString" }], metrics: [{ name: "sessions" }, { name: "engagedSessions" }, { name: "keyEvents" }], limit: 200, orderBys: [{ metric: { metricName: "sessions" }, desc: true }] } });
+      const lp = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "landingPagePlusQueryString" }], metrics: [{ name: "sessions" }, { name: "engagedSessions" }, { name: "keyEvents" }], limit: 1000, orderBys: [{ metric: { metricName: "sessions" }, desc: true }] } });
       const src = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "sessionSource" }], metrics: [{ name: "sessions" }], limit: 500 } });
       const num = (v) => Number(v || 0);
       const pages = (lp.data.rows || []).map((r) => ({ page: r.dimensionValues[0].value, sessions: num(r.metricValues[0].value), engaged: num(r.metricValues[1].value), key_events: num(r.metricValues[2].value) }));

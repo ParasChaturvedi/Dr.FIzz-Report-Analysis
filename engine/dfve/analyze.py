@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 
 from bson import ObjectId
 
-from . import budget, config, copywriter, crawl, dataforseo, google_pull, rules
+from datetime import timedelta
+
+from . import budget, config, copywriter, crawl, dataforseo, google_pull, rules, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -53,6 +55,19 @@ def inventory_map(site: dict) -> dict:
             if it.get("url"):
                 out[_norm(it["url"])] = it
     return out
+
+
+def inventory_items(site: dict) -> list:
+    sync = (site.get("last_inventory") or {}).get("sync_id")
+    if not sync:
+        return []
+    return [it for b in col("plugin_inventory").find({"site_id": site["site_id"], "sync_id": sync}, {"items": 1}) for it in (b.get("items") or [])]
+
+
+def latest_snapshot(name: str, site_id: str) -> dict | None:
+    """Newest successful Google snapshot from the last 8 days (older data is not used)."""
+    since = datetime.now(timezone.utc) - timedelta(days=8)
+    return col(name).find_one({"site_id": site_id, "status": "ok", "created_at": {"$gte": since}}, sort=[("created_at", -1)])
 
 
 def _now():
@@ -123,6 +138,13 @@ def run(job: dict, lease) -> dict:
     # 3. rules
     lease.progress("rules", "checking every page")
     findings = rules.evaluate(c, keywords) if c["status"] == "ok" else []
+    # 3b. Search Console, GA4 and WordPress inventory signals
+    gsc_snap, ga4_snap, inv_items = latest_snapshot("ve_gsc_snapshots", site_id), latest_snapshot("ve_ga4_snapshots", site_id), inventory_items(site)
+    checked = set()
+    if c["status"] == "ok":
+        lease.progress("signals", "Search Console, GA4 and WordPress data")
+        findings += signals.evaluate(c, gsc_snap, ga4_snap, inv_items)
+        checked = {"gsc." if gsc_snap else None, "ga4." if ga4_snap else None, "wp." if inv_items else None} - {None}
     t = _now()
     if findings:
         col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
@@ -142,6 +164,9 @@ def run(job: dict, lease) -> dict:
     resolved = 0
     if c["status"] == "ok":
         for key, r in existing.items():
+            data_rule = r["rule_id"].split(".")[0] + "." in {"gsc.", "ga4.", "wp."}
+            if data_rule and r["rule_id"].split(".")[0] + "." not in checked:
+                continue  # that data did not come in this run, so it says nothing about the fix
             if r["status"] == "proposed" and key not in fired:
                 rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id)}})
                 resolved += 1
@@ -179,4 +204,4 @@ def run(job: dict, lease) -> dict:
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
-            "dataforseo": dfs, "google": gres, "notes": notes, "ruleset_version": rv}
+            "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv}
