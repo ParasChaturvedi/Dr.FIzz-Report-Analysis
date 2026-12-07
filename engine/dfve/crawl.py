@@ -205,6 +205,10 @@ def head_status(c: httpx.Client, url: str):
 
 
 # ── whole site ───────────────────────────────────────────────────────────────
+# Crawlers the AI answer engines use (search/retrieval and training).
+AI_BOTS = ["GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-SearchBot", "PerplexityBot", "Google-Extended", "Bingbot", "Applebot-Extended"]
+
+
 def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) -> dict:
     base = norm_url(site_url if site_url.startswith("http") else f"https://{site_url}")
     host = urlparse(base).netloc
@@ -219,6 +223,10 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
                     "started_at": started, "finished_at": datetime.now(timezone.utc)}
         disc = discover(c, base, host)
         rp = disc.pop("_robots")
+        # GEO: can the AI engines' crawlers read the site, and is there an llms.txt?
+        disc["ai_bots"] = {b: bool(rp.can_fetch(b, base)) for b in AI_BOTS}
+        lt = _get(c, urljoin(base, "/llms.txt"))
+        disc["llms_txt"] = "found" if (lt is not None and lt.status_code == 200 and "html" not in (lt.headers.get("content-type") or "")) else "missing"
         candidates = [base] + disc["sitemap_urls"] + disc["feed_urls"]
         seen, queue = set(), []
         for u in candidates:

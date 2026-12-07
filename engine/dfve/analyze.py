@@ -202,6 +202,11 @@ def run(job: dict, lease) -> dict:
     if docs:
         rc.insert_many(docs)
 
+    # GEO and the weekly measure run next as their own job (they take longer).
+    if c["status"] == "ok":
+        from . import jobs
+        jobs.enqueue("geo", site_id, host, requested_by="engine", reason=f"after analyze {job['_id']}")
+
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv}

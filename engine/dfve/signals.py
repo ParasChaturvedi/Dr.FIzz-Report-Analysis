@@ -28,6 +28,10 @@ SIGNAL_NAMES = {
     "ga4.low_engagement": "Visitors land here and leave without engaging",
     "ga4.no_key_events": "Busy page that never leads to a key event (enquiry, signup)",
     "ga4.no_ai_referrals": "No visits from AI assistants (ChatGPT, Perplexity, Gemini, Claude, Copilot)",
+    "geo.ai_bots_blocked": "robots.txt blocks AI engine crawlers",
+    "geo.llms_txt_missing": "No llms.txt for AI engines",
+    "geo.org_schema_missing": "No Organization or LocalBusiness schema (AI engines cannot identify the business)",
+    "geo.faq_schema_missing": "Question content without FAQ schema",
     "wp.not_crawlable": "Published in WordPress but not reachable from the sitemap or links",
 }
 
@@ -58,6 +62,35 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
             if u:
                 by_norm[_norm(u)] = p
     base = crawl.get("base")
+    disc = crawl.get("discovery") or {}
+
+    # ── GEO: can AI engines read, identify and quote the site ──
+    bots = disc.get("ai_bots") or {}
+    blocked = [b for b, ok in bots.items() if not ok]
+    if blocked and base:
+        out.append(_f("geo.ai_bots_blocked", "GEO", 1, base,
+                      f"robots.txt blocks these AI crawlers: {', '.join(blocked)}. Pages they cannot read are not cited in their answers.",
+                      "Edit robots.txt and allow these user agents (remove their Disallow lines), unless blocking them is a deliberate choice.",
+                      {"blocked": blocked}))
+    if disc.get("llms_txt") == "missing" and base:
+        out.append(_f("geo.llms_txt_missing", "GEO", 3, base,
+                      "There is no /llms.txt. It gives AI engines a short, clean map of the site and its key pages.",
+                      "Publish /llms.txt: one line on what the business does, then links to the main service, product and about pages with one line each.",
+                      {}))
+    ok_pages = [p for p in pages if p.get("status") == 200 and "word_count" in p]
+    types = {t for p in ok_pages for t in (p.get("schema_types") or [])}
+    if ok_pages and base and not types & {"Organization", "LocalBusiness", "ProfessionalService", "Corporation", "Person", "Store", "Restaurant", "MedicalBusiness", "LegalService"}:
+        out.append(_f("geo.org_schema_missing", "GEO", 1, base,
+                      "No page has Organization, LocalBusiness or Person schema. AI engines use it to know who the business is, where it is and what it does.",
+                      "Add Organization (or LocalBusiness) JSON-LD on the home page: name, logo, url, sameAs links to your social and directory profiles, address and contact if local.",
+                      {"schema_types_found": sorted(types)[:20]}))
+    for p in ok_pages:
+        qs = [h for h in (p.get("h2") or []) + (p.get("h3") or []) if QUESTION.search(h.strip())]
+        if len(qs) >= 2 and "FAQPage" not in (p.get("schema_types") or []):
+            out.append(_f("geo.faq_schema_missing", "GEO", 2, p["url"],
+                          f"The page has {len(qs)} question headings (for example \"{qs[0][:80]}\") but no FAQPage schema.",
+                          "Add FAQPage JSON-LD with each question and its short answer, and keep the answer in the first 1 or 2 sentences under each heading.",
+                          {"questions": qs[:8]}))
 
     # ── Search Console ──
     if gsc and gsc.get("status") == "ok":

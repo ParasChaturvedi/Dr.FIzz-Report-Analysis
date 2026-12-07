@@ -263,7 +263,7 @@ export async function buildDashboard(site, key) {
       latest_week: latestWeek,
       prompt_rates: Object.values(promptRates),
       runs: runLog,
-      note: runs.length ? null : "No prompt runs yet. Baseline runs start once the prompt set is approved.",
+      note: runs.length ? null : "No AI answers checked yet. They run on their own after the first analysis builds the shortlist and prompt set, then every week.",
     },
     recommend: {
       ruleset_version: recs[0]?.ruleset_version || null,
@@ -272,7 +272,7 @@ export async function buildDashboard(site, key) {
     },
     measure: {
       weeks: weeks.map(strip),
-      note: weeks.length ? null : "Weekly reports start after the baseline. A change is judged on at least 4 weekly runs.",
+      note: weeks.length ? null : "The weekly report and the SEO and GEO scores are worked out after the first analysis, then every week.",
     },
     changes: changes.map(strip),
   };

@@ -27,6 +27,7 @@ DATAFORSEO_LOGIN = os.environ.get("DATAFORSEO_LOGIN", "")
 DATAFORSEO_PASSWORD = os.environ.get("DATAFORSEO_PASSWORD", "")
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 COPY_MODEL = os.environ.get("DFVE_COPY_MODEL", "claude-opus-5-5")
+EXTRACT_MODEL = os.environ.get("DFVE_EXTRACT_MODEL", "claude-haiku-5-5")
 DATA_DIR = Path(os.environ.get("DFVE_DATA_DIR", "/var/lib/dfve"))
 
 # Must match src/lib/plugin/budget.js (DEFAULT_CAP_USD).

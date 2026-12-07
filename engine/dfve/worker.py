@@ -13,11 +13,11 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, config, jobs
+from . import analyze, config, geo, jobs
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
-HANDLERS = {"analyze": analyze.run}
+HANDLERS = {"analyze": analyze.run, "geo": geo.run}
 SCHEDULE_EVERY = 300
 
 

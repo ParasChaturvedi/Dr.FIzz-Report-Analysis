@@ -1,0 +1,127 @@
+"""F: the weekly report and the two scores (SEO and GEO, 0 to 100).
+
+Every number comes from stored data of that week: AI answer runs, the latest
+crawl findings, Search Console, GA4 and the keyword shortlist. A part of a
+score with no data is left out (and named in `missing`), never guessed; the
+other parts are re-weighted so the score stays on 0 to 100.
+
+SEO score (how close the site is to fully optimised for Google):
+  technical 35%   share of crawled pages with no technical or indexing issue
+  on_page   35%   share of pages with no title, meta, heading or content issue
+  rankings  30%   share of shortlisted keywords ranking in Google's top 10
+
+GEO score (how close the site is to being cited by AI answers):
+  citations 35%   share of AI answers (4 engines) that cite the site
+  mentions  25%   share of AI answers that name the business
+  readiness 40%   AI crawlers allowed, llms.txt, Organization schema, FAQ schema
+                  where pages ask questions, question searches answered"""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+
+from .db import col
+from .llm_runs import week_start
+
+TECH = {"Technical", "Indexing", "Links"}
+ONPAGE = {"Titles", "Meta descriptions", "Content", "Structured data", "Accessibility"}
+SEO_W = {"technical": 0.35, "on_page": 0.35, "rankings": 0.30}
+GEO_W = {"citations": 0.35, "mentions": 0.25, "readiness": 0.40}
+
+
+def _score(parts: dict, weights: dict) -> int | None:
+    have = {k: v for k, v in parts.items() if v is not None}
+    if not have:
+        return None
+    w = sum(weights[k] for k in have)
+    return round(sum(have[k] * weights[k] for k in have) / w)
+
+
+def build(site: dict) -> dict:
+    site_id = site["site_id"]
+    ws = week_start()
+    now = datetime.now(timezone.utc)
+    missing = []
+
+    # AI answers this week (current prompt set).
+    ps = col("ve_prompt_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+    runs = list(col("ve_platform_runs").find({"site_id": site_id, "prompt_set_version": ps["version"], "week_start": ws},
+                                             {"answer": 0})) if ps else []
+    per_engine = {}
+    for r in runs:
+        e = per_engine.setdefault(r["engine"], {"runs": 0, "cited": 0, "mentioned": 0})
+        e["runs"] += 1
+        e["cited"] += bool(r.get("cited"))
+        e["mentioned"] += bool(r.get("mentioned"))
+    n = len(runs)
+    cit = sum(bool(r.get("cited")) for r in runs) / n if n else None
+    men = sum(bool(r.get("mentioned")) for r in runs) / n if n else None
+    brands = Counter(b.lower() for r in runs for b in set(r.get("brands_named") or []))
+    ours = sum(1 for r in runs if r.get("mentioned"))
+    sov = ours / (ours + sum(c for b, c in brands.items() if not _is_us(b, site))) if (ours or brands) else None
+    top_brands = [{"brand": b, "answers": c} for b, c in brands.most_common(15)]
+    if not n:
+        missing.append("AI answers (no runs this week)")
+
+    # Latest crawl findings.
+    crawl = col("ve_crawls").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    tech = onpage = readiness = None
+    if crawl:
+        f = list(col("ve_findings").find({"crawl_id": crawl["_id"]}, {"rule_id": 1, "family": 1, "url": 1}))
+        pages = max(1, crawl.get("page_count") or 1)
+        bad_tech = {x["url"] for x in f if x["family"] in TECH and not x["rule_id"].startswith(("gsc.", "wp."))}
+        bad_on = {x["url"] for x in f if x["family"] in ONPAGE}
+        tech = max(0.0, 1 - len(bad_tech) / pages) * 100
+        onpage = max(0.0, 1 - len(bad_on) / pages) * 100
+        ids = Counter(x["rule_id"] for x in f)
+        disc = crawl.get("discovery") or {}
+        checks = [
+            not ids.get("geo.ai_bots_blocked") if "ai_bots" in disc else None,
+            not ids.get("geo.llms_txt_missing") if "llms_txt" in disc else None,
+            not ids.get("geo.org_schema_missing"),
+            1 - min(1.0, ids.get("geo.faq_schema_missing", 0) / pages),
+            1 - min(1.0, ids.get("gsc.question_gap", 0) / 10),
+        ]
+        vals = [float(c) for c in checks if c is not None]
+        readiness = sum(vals) / len(vals) * 100 if vals else None
+    else:
+        missing.append("site crawl")
+
+    # Rankings of the shortlist (Search Console first, DataForSEO otherwise).
+    kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+    gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    ga4 = col("ve_ga4_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    rankings, avg_rank, ranked = None, None, []
+    if kw and kw.get("items"):
+        gpos = {q["query"].lower(): q.get("position") for q in (gsc or {}).get("top_queries") or []}
+        for it in kw["items"]:
+            p = gpos.get(it["keyword"]) or it.get("position")
+            if p:
+                ranked.append(p)
+        rankings = sum(1 for p in ranked if p <= 10) / len(kw["items"]) * 100
+        avg_rank = round(sum(ranked) / len(ranked), 1) if ranked else None
+    else:
+        missing.append("keyword shortlist")
+
+    seo_parts = {"technical": tech, "on_page": onpage, "rankings": rankings}
+    geo_parts = {"citations": cit * 100 if cit is not None else None, "mentions": men * 100 if men is not None else None, "readiness": readiness}
+    doc = {
+        "site_id": site_id, "week_start": ws, "created_at": now, "prompt_set_version": ps["version"] if ps else None,
+        "runs": n, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
+        "share_of_voice": round(sov, 4) if sov is not None else None, "engines": per_engine, "top_brands": top_brands,
+        "avg_rank": avg_rank, "keywords_ranked": len(ranked), "keywords_total": len((kw or {}).get("items") or []),
+        "gsc_clicks": ((gsc or {}).get("totals") or {}).get("clicks"), "gsc_impressions": ((gsc or {}).get("totals") or {}).get("impressions"),
+        "ai_referral_sessions": sum(a.get("sessions") or 0 for a in (ga4 or {}).get("ai_referrals") or []) if ga4 else None,
+        "ga4_sessions": ((ga4 or {}).get("totals") or {}).get("sessions") if ga4 else None,
+        "seo_score": _score(seo_parts, SEO_W), "geo_score": _score(geo_parts, GEO_W),
+        "seo_parts": {k: round(v) if v is not None else None for k, v in seo_parts.items()},
+        "geo_parts": {k: round(v) if v is not None else None for k, v in geo_parts.items()},
+        "missing": missing, "source": "engine",
+    }
+    col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": ws}, {"$set": doc}, upsert=True)
+    return {k: doc[k] for k in ("seo_score", "geo_score", "runs", "citation_rate", "mention_rate", "share_of_voice", "missing")}
+
+
+def _is_us(brand: str, site: dict) -> bool:
+    from .llm_runs import brand_terms
+    return any(t.lower() in brand for t in brand_terms(site))

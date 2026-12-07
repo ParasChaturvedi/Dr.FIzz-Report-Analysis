@@ -176,9 +176,9 @@ function stageLines(d) {
         : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${d.shortlist.keyword_set?.items.length || 0} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
-    ["Target", runs ? "ok" : "idle", runs ? `${runs} prompt runs stored.` : "No baseline runs yet."],
+    ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.` : "AI answer checks start after the shortlist."],
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
-    ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `${d.measure.weeks.length} weekly reports.` : "Starts after the baseline."],
+    ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${d.measure.weeks[0].seo_score ?? "no data"}/100, GEO ${d.measure.weeks[0].geo_score ?? "no data"}/100 this week.` : "Starts after the first analysis."],
   ];
 }
 
@@ -280,6 +280,98 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
 
 /* ---------------- analysis (engine job, crawl, keywords) ---------------- */
 const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", google: "Pulling Search Console and GA4", rules: "Checking every page", copy: "Writing suggested text" };
+/* ---------------- SEO & GEO: scores, AI answers, shortlist, weekly ---------------- */
+const MEASURED = ["chatgpt", "claude", "gemini", "perplexity"];
+const pct = (v) => (v == null ? "" : `${Math.round(v * 100)}%`);
+const PART_NAMES = { technical: "Technical", on_page: "On page", rankings: "Rankings (top 10)", citations: "Cited by AI", mentions: "Named by AI", readiness: "AI readiness" };
+
+function ScoreCard({ title, score, parts, what }) {
+  const tone = score == null ? "#9CA3AF" : score >= 80 ? "#047857" : score >= 50 ? "#B45309" : "#B91C1C";
+  return (
+    <div className="rounded-xl p-4 flex-1" style={{ background: "#fff", border: "1px solid #ECECEF", minWidth: 260 }}>
+      <div style={{ fontSize: 13, color: "#6B7280", fontWeight: 600 }}>{title}</div>
+      <div style={{ fontSize: 34, fontWeight: 800, color: tone, lineHeight: 1.1 }}>{score == null ? "No data" : <>{score}<span style={{ fontSize: 16, color: "#9CA3AF" }}> / 100</span></>}</div>
+      <div style={{ fontSize: 12, color: "#6B7280", margin: "4px 0 8px" }}>{what}</div>
+      {Object.entries(parts || {}).map(([k, v]) => (
+        <div key={k} className="flex items-center gap-2" style={{ fontSize: 12.5, color: "#374151", marginTop: 4 }}>
+          <span style={{ width: 130 }}>{PART_NAMES[k] || k}</span>
+          <span className="flex-1 rounded-full overflow-hidden" style={{ height: 6, background: "#F1F1F4" }}><span style={{ display: "block", height: 6, width: `${v ?? 0}%`, background: v == null ? "transparent" : RUST }} /></span>
+          <span style={{ width: 52, textAlign: "right", color: v == null ? "#9CA3AF" : "#111" }}>{v == null ? "no data" : `${v}`}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function GeoTab({ d }) {
+  const w = d.measure.weeks[0] || null;
+  const t = d.target;
+  const kw = d.shortlist.keyword_set;
+  const mark = (e) => (!e || !e.runs ? <span style={{ color: "#9CA3AF" }}>not run</span> : e.cited ? <Pill tone="ok">Cited</Pill> : e.mentioned ? <Pill tone="warn">Named</Pill> : <span style={{ color: "#6B7280" }}>No</span>);
+  return (
+    <div>
+      <div className="flex flex-wrap gap-3 mt-3">
+        <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} what="How close the site is to fully optimised for Google." />
+        <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} what="How close the site is to being cited and named by AI answers." />
+      </div>
+      {w ? <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 8 }}>Week of {date(w.week_start)}, updated {when(w.created_at)}.{w.missing?.length ? ` Not in the score yet: ${w.missing.join(", ")}.` : ""} Every recommendation is aimed at taking both scores to 100.</div>
+        : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis and AI answer check. They update every week on their own." /></div>}
+
+      <H>AI answers this week</H>
+      <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={MEASURED.map((k) => {
+        const e = t.engines_latest?.[k] || { runs: 0, cited: 0, mentioned: 0 };
+        return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k]}</td><td className={td}>{e.runs}</td>
+          <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
+          <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td></tr>);
+      })} />
+      {w && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.</div>}
+
+      {t.prompt_rates?.length > 0 && (<>
+        <H>Prompt by prompt</H>
+        <Table head={["Prompt", ...MEASURED.map((k) => ENGINE_NAMES[k])]} rows={t.prompt_rates.map((r, i) => (
+          <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ maxWidth: 420 }}>{r.prompt}</td>
+            {MEASURED.map((k) => <td key={k} className={td}>{mark(r.engines?.[k])}</td>)}</tr>
+        ))} />
+      </>)}
+
+      {w?.top_brands?.length > 0 && (<>
+        <H>Who AI answers name instead</H>
+        <Table head={["Brand", "Answers naming it"]} rows={w.top_brands.map((b, i) => (<tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{b.brand}</td><td className={td}>{b.answers}</td></tr>))} />
+      </>)}
+
+      <H>Keyword shortlist</H>
+      {kw ? <Table head={["Keyword", "Position", "Demand", "Score", "Page"]} rows={kw.items.map((k, i) => (
+        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{k.keyword}</td><td className={td}>{k.position ?? "not ranking"}</td>
+          <td className={td}>{k.volume != null ? `${k.volume}/month` : k.impressions != null ? `${k.impressions} impressions` : ""}</td><td className={td}>{k.score}</td>
+          <td className={td} style={{ maxWidth: 280, wordBreak: "break-all" }}>{k.url || ""}</td></tr>
+      ))} /> : <Empty title="No shortlist yet" why={d.shortlist.note} />}
+
+      <H>Prompt set</H>
+      {d.shortlist.prompts.length ? <Table head={["Code", "Campaign", "Prompt", "Based on"]} rows={d.shortlist.prompts.map((p, i) => (
+        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td><td className={td}>{p.source_query || ""}</td></tr>
+      ))} /> : <Empty title="No prompt set yet" why="It is written from the keyword shortlist and real Search Console questions after the first analysis." />}
+
+      {t.runs?.length > 0 && (<>
+        <H>Latest AI answers</H>
+        <Table head={["When", "Engine", "Prompt", "Result", "Sources cited"]} rows={t.runs.slice(0, 40).map((r) => (
+          <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{when(r.captured_at)}</td><td className={td}>{ENGINE_NAMES[r.engine] || r.engine}</td>
+            <td className={td} style={{ maxWidth: 320 }}>{r.prompt}</td><td className={td}>{r.cited ? <Pill tone="ok">Cited</Pill> : r.mentioned ? <Pill tone="warn">Named</Pill> : "Not cited"}</td>
+            <td className={td} style={{ maxWidth: 320, wordBreak: "break-all", color: "#6B7280" }}>{(r.cited_urls || []).slice(0, 4).join(", ")}</td></tr>
+        ))} />
+      </>)}
+
+      {d.measure.weeks.length > 0 && (<>
+        <H>Week by week</H>
+        <Table head={["Week", "SEO", "GEO", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"]} rows={d.measure.weeks.map((x, i) => (
+          <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{date(x.week_start)}</td><td className={td}>{x.seo_score ?? ""}</td><td className={td}>{x.geo_score ?? ""}</td>
+            <td className={td}>{pct(x.citation_rate)}</td><td className={td}>{pct(x.mention_rate)}</td><td className={td}>{pct(x.share_of_voice)}</td>
+            <td className={td}>{x.avg_rank ?? ""}</td><td className={td}>{x.gsc_clicks ?? ""}</td><td className={td}>{x.ai_referral_sessions ?? ""}</td></tr>
+        ))} />
+      </>)}
+    </div>
+  );
+}
+
 function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
   const [country, setCountry] = useState("");
   const job = d.engine?.job;
@@ -432,7 +524,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const d = res.data;
   const inv = d.inventory;
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
-  const tabs = [["analysis", "Analysis"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  const tabs = [["analysis", "Analysis"], ["geo", "SEO & GEO"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
@@ -470,6 +562,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         ))}
       </div>
 
+      {tab === "geo" && <GeoTab d={d} />}
       {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 
       {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (

@@ -152,3 +152,25 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
     finally:
         for c in ("plugin_sites", "plugin_inventory", "ve_crawls", "ve_crawl_pages", "ve_findings", "ve_recommendations", "ve_dfs_snapshots"):
             col(c).delete_many({"site_id": sid})
+
+
+def test_signals_from_google_wp_and_geo():
+    from dfve import signals
+    crawl = {"base": "https://ex.com/", "discovery": {"ai_bots": {"GPTBot": False, "ClaudeBot": True}, "llms_txt": "missing"},
+             "pages": [{"url": "https://ex.com/", "status": 200, "word_count": 500, "in_sitemap": True, "schema_types": [],
+                        "h2": ["How much does it cost?", "What is included?"], "h3": []},
+                       {"url": "https://ex.com/a/", "status": 200, "word_count": 400, "in_sitemap": True, "schema_types": []}]}
+    gsc = {"status": "ok", "window": "w", "totals": {"impressions": 500},
+           "top_pages": [{"page": "https://ex.com/", "clicks": 1, "impressions": 400, "position": 3.0}],
+           "top_queries": [{"query": "widget price", "page": "https://ex.com/", "clicks": 1, "impressions": 300, "position": 7.0,
+                            "pages": [{"page": "https://ex.com/", "impressions": 200, "position": 7}, {"page": "https://ex.com/b/", "impressions": 100, "position": 30}]}]}
+    ga4 = {"status": "ok", "window": "w", "totals": {"sessions": 300}, "ai_referrals": [],
+           "landing_pages": [{"page": "/", "sessions": 200, "engaged": 40, "key_events": 0}]}
+    inv = [{"id": 9, "type": "page", "status": "publish", "url": "https://ex.com/orphan/", "title": "Orphan", "seo": {}},
+           {"id": 10, "type": "page", "status": "publish", "url": "https://ex.com/thank-you/", "title": "Thanks", "seo": {}}]
+    ids = {f["rule_id"] for f in signals.evaluate(crawl, gsc, ga4, inv)}
+    for r in ["gsc.low_ctr", "gsc.striking_distance", "gsc.competing_pages", "gsc.no_impressions", "ga4.low_engagement",
+              "ga4.no_ai_referrals", "wp.not_crawlable", "geo.ai_bots_blocked", "geo.llms_txt_missing", "geo.org_schema_missing", "geo.faq_schema_missing"]:
+        assert r in ids, r
+    urls = [f["url"] for f in signals.evaluate(crawl, gsc, ga4, inv) if f["rule_id"] == "wp.not_crawlable"]
+    assert urls == ["https://ex.com/orphan/"]
