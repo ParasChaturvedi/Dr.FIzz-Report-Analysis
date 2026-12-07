@@ -10,3 +10,6 @@
 node_modules/
 .next/
 .git/
+
+# Python engine runs on the VPS, not Vercel
+engine/

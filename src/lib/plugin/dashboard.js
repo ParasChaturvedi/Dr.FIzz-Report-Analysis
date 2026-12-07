@@ -170,6 +170,12 @@ export async function buildDashboard(site, key) {
       last_seen_at: iso(site.last_seen_at), meta: site.meta || {},
     },
     key: key ? { prefix: key.prefix, client_name: key.client_name, expires_at: iso(key.expires_at) } : null,
+    // Is this site linked to a DoctorFizz account? The plugin hides its link code once it is.
+    account: {
+      linked: !!site.linked_email,
+      linked_at: iso(site.linked_at),
+      email_masked: site.linked_email ? String(site.linked_email).replace(/^(.)[^@]*(@.*)$/, "$1***$2") : null,
+    },
     sources,
     // What exists today. The UI only offers or promises what is true here.
     capabilities: {
