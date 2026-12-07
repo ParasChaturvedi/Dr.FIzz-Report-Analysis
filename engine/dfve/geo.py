@@ -21,6 +21,7 @@ def run(job: dict, lease) -> dict:
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     items = shortlist.build_keywords(site, (dfs or {}).get("items") or [], gsc, brand)
+    items = shortlist.apply_overrides(site_id, items, gsc)
     kw = shortlist.save_keyword_set(site_id, items, (dfs or {}).get("location_name")) if items else None
     if not kw:
         notes.append("No keyword shortlist: there is no ranking data yet (DataForSEO found no keywords and Search Console is not connected or empty).")

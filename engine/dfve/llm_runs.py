@@ -164,8 +164,9 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     if not dataforseo.configured():
         return {"status": "skipped", "note": "DataForSEO is not set up on the engine."}
     ws = week_start()
-    done = {(r["prompt_id"], r["engine"]) for r in col("ve_platform_runs").find(
-        {"site_id": site_id, "prompt_set_version": prompt_set_version, "week_start": ws}, {"prompt_id": 1, "engine": 1})}
+    # Matched by prompt text, so a prompt kept through a hand edit is not asked twice in one week.
+    done = {((r.get("prompt") or "").lower(), r["engine"]) for r in col("ve_platform_runs").find(
+        {"site_id": site_id, "week_start": ws}, {"prompt": 1, "engine": 1})}
     n, note = prompts_this_week(site, len(prompts))
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "location_name": {"$ne": None}}, sort=[("created_at", -1)])
     serp_loc = (dfs or {}).get("location_name")
@@ -173,7 +174,7 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     engines = list(ENGINES) + (list(SERP_ENGINES) if serp_loc else [])
     if not serp_loc:
         note = " ".join(x for x in [note, "Google AI Overviews and AI Mode were skipped: no search location is known for this site yet."] if x)
-    todo = [(p, e) for p in prompts[:n] for e in engines if (p["_id"], e) not in done]
+    todo = [(p, e) for p in prompts[:n] for e in engines if (p["prompt"].lower(), e) not in done]
     if not todo:
         return {"status": "ok", "runs": 0, "note": note or "This week's runs are already done."}
     terms = brand_terms(site)

@@ -74,6 +74,21 @@ def build_keywords(site: dict, dfs_items: list, gsc: dict | None, brand: list[st
     return out[:50]
 
 
+def apply_overrides(site_id: str, items: list, gsc: dict | None) -> list:
+    """Hand edits from DoctorFizz: removed keywords stay out, added ones stay in."""
+    ov = col("ve_shortlist_overrides").find_one({"site_id": site_id}) or {}
+    removed = set(ov.get("removed") or [])
+    out = [i for i in items if i["keyword"].lower() not in removed]
+    have = {i["keyword"].lower() for i in out}
+    gq = {(q.get("query") or "").lower(): q for q in (gsc or {}).get("top_queries") or []}
+    for k in ov.get("added") or []:
+        if k not in have:
+            q = gq.get(k) or {}
+            out.append({"keyword": k, "source": "manual", "position": q.get("position"), "impressions": q.get("impressions"),
+                        "clicks": q.get("clicks"), "url": q.get("page"), "score": None})
+    return out
+
+
 def save_keyword_set(site_id: str, items: list, location: str | None) -> dict | None:
     if len(items) < 1:
         return None

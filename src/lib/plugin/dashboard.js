@@ -123,7 +123,10 @@ export async function buildDashboard(site, key) {
       : { status: "missing", last_pulled_at: null, rows: null, note: "The DoctorFizz crawl has not run for this site yet." },
   };
 
-  const [kwSet, prSet] = await Promise.all([latest(VE.keywordSets, siteId, { version: -1 }), latest(VE.promptSets, siteId, { version: -1 })]);
+  const [kwSet, prSet] = await Promise.all([latest(VE.keywordSets, siteId, { version: -1 }), (async () => {
+    const c = await veCol(VE.promptSets);
+    return c ? (await c.findOne({ site_id: siteId, status: "active" }, { sort: { version: -1 } })) || (await c.findOne({ site_id: siteId }, { sort: { version: -1 } })) : null;
+  })()]);
   const prompts = prSet ? await list(VE.prompts, { site_id: siteId, prompt_set_version: prSet.version }, { campaign: 1, code: 1 }) : [];
   const targets = await list(VE.targets, { site_id: siteId }, { kind: 1, label: 1 });
   // Runs of the current prompt-set version only, so weeks compare like with like.
@@ -215,7 +218,7 @@ export async function buildDashboard(site, key) {
       google_connect: true,
       sitemap_resubmit: false,
       csv_upload: false,
-      shortlist_editing: false,
+      shortlist_editing: true,
       manual_change_log: false,
       checklist_export: true,
     },

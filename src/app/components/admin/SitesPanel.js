@@ -303,7 +303,19 @@ function ScoreCard({ title, score, parts, what }) {
   );
 }
 
-function GeoTab({ d }) {
+function GeoTab({ d, siteId, act, reload }) {
+  const [newKw, setNewKw] = useState("");
+  const [newPrompt, setNewPrompt] = useState("");
+  const [campaign, setCampaign] = useState("Citation Commercial");
+  const [working, setWorking] = useState(false);
+  const [msg, setMsg] = useState("");
+  const edit = async (payload, done) => {
+    setWorking(true); setMsg("");
+    try { const r = await act({ site_id: siteId, ...payload }); setMsg(done(r)); reload(); } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const editable = d.capabilities?.shortlist_editing;
+  const small = { fontSize: 12, fontWeight: 600, color: "#B91C1C", textDecoration: "underline" };
   const w = d.measure.weeks[0] || null;
   const t = d.target;
   const kw = d.shortlist.keyword_set;
@@ -340,16 +352,34 @@ function GeoTab({ d }) {
       </>)}
 
       <H>Keyword shortlist</H>
-      {kw ? <Table head={["Keyword", "Position", "Demand", "Score", "Page"]} rows={kw.items.map((k, i) => (
-        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{k.keyword}</td><td className={td}>{k.position ?? "not ranking"}</td>
-          <td className={td}>{k.volume != null ? `${k.volume}/month` : k.impressions != null ? `${k.impressions} impressions` : ""}</td><td className={td}>{k.score}</td>
-          <td className={td} style={{ maxWidth: 280, wordBreak: "break-all" }}>{k.url || ""}</td></tr>
+      {msg && <div style={{ fontSize: 12.5, color: "#374151", margin: "6px 0" }}>{msg}</div>}
+      {kw ? <Table head={["Keyword", "Position", "Demand", "Score", "Page", ...(editable ? [""] : [])]} rows={kw.items.map((k, i) => (
+        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{k.keyword}{k.source === "manual" ? <span style={{ color: "#9CA3AF" }}> (added by hand)</span> : null}</td><td className={td}>{k.position ?? "not ranking"}</td>
+          <td className={td}>{k.volume != null ? `${k.volume}/month` : k.impressions != null ? `${k.impressions} impressions` : ""}</td><td className={td}>{k.score ?? ""}</td>
+          <td className={td} style={{ maxWidth: 280, wordBreak: "break-all" }}>{k.url || ""}</td>
+          {editable && <td className={td}><button disabled={working} style={small} onClick={() => edit({ action: "shortlist_edit", remove: [k.keyword] }, () => `Removed "${k.keyword}". It stays out of future shortlists.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No shortlist yet" why={d.shortlist.note} />}
+      {editable && kw && (
+        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); const add = newKw.split(/[,\n]/).map((x) => x.trim()).filter(Boolean); if (add.length) edit({ action: "shortlist_edit", add }, (r) => { setNewKw(""); return `Shortlist saved: ${r.count} keywords. Added keywords stay in future shortlists.`; }); }}>
+          <input value={newKw} onChange={(e) => setNewKw(e.target.value)} maxLength={2000} placeholder="Add keywords, separated by commas" style={{ ...inputStyle, minWidth: 320 }} />
+          <button type="submit" disabled={working || !newKw.trim()} style={btn(true)}>{working ? "Saving…" : "Add keywords"}</button>
+        </form>
+      )}
 
       <H>Prompt set</H>
-      {d.shortlist.prompts.length ? <Table head={["Code", "Campaign", "Prompt", "Based on"]} rows={d.shortlist.prompts.map((p, i) => (
-        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td><td className={td}>{p.source_query || ""}</td></tr>
+      {d.shortlist.prompts.length ? <Table head={["Code", "Campaign", "Prompt", "Based on", ...(editable ? [""] : [])]} rows={d.shortlist.prompts.map((p, i) => (
+        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td><td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
+          {editable && <td className={td}><button disabled={working} style={small} onClick={() => edit({ action: "prompts_edit", remove_ids: [p.id] }, (r) => `Prompt ${p.code} removed. The set now has ${r.count} prompts.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No prompt set yet" why="It is written from the keyword shortlist and real Search Console questions after the first analysis." />}
+      {editable && d.shortlist.prompts.length > 0 && (
+        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next weekly check.`; }); }}>
+          <input value={newPrompt} onChange={(e) => setNewPrompt(e.target.value)} minLength={10} maxLength={400} placeholder="Add a prompt, as a buyer would ask an AI assistant" style={{ ...inputStyle, minWidth: 380, flex: 1 }} />
+          <select value={campaign} onChange={(e) => setCampaign(e.target.value)} style={inputStyle}>
+            {["Citation Commercial", "Mentions", "Citation Information"].map((c) => <option key={c}>{c}</option>)}
+          </select>
+          <button type="submit" disabled={working || newPrompt.trim().length < 10} style={btn(true)}>{working ? "Saving…" : "Add prompt"}</button>
+        </form>
+      )}
 
       {t.runs?.length > 0 && (<>
         <H>Latest AI answers</H>
@@ -579,7 +609,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         ))}
       </div>
 
-      {tab === "geo" && <GeoTab d={d} />}
+      {tab === "geo" && <GeoTab d={d} siteId={siteId} act={act} reload={() => load(true)} />}
       {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 
       {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (

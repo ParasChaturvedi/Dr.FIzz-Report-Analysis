@@ -7,6 +7,8 @@
 //                                        → approve or reject a proposed recommendation
 //                                          (linked account or admin; site live, key active)
 //   { action: "analyze", site_id, location_name? } → queue a full analysis now
+//   { action: "shortlist_edit", site_id, remove: [kw], add: [kw] }        → hand edits to the keyword shortlist
+//   { action: "prompts_edit", site_id, remove_ids: [id], add: [{prompt, campaign}] } → new prompt set version
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
@@ -14,6 +16,7 @@ import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser,
 import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
 export const runtime = "nodejs";
@@ -66,6 +69,17 @@ export async function POST(req) {
     if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
+  }
+  if (action === "shortlist_edit" || action === "prompts_edit") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    const by = `app:${String(user.email || "").toLowerCase()}`;
+    const arr = (x) => (Array.isArray(x) ? x.slice(0, 100) : []);
+    const r = action === "shortlist_edit"
+      ? await editKeywords(found.site, { remove: arr(body.remove), add: arr(body.add) }, by)
+      : await editPrompts(found.site, { remove_ids: arr(body.remove_ids), add: arr(body.add) }, by);
+    return r.ok ? json(r) : json({ error: r.error }, 400);
   }
   if (action.startsWith("google_")) {
     const found = await getVisibleSite(user, String(body.site_id || ""));

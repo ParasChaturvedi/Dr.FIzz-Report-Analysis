@@ -45,9 +45,14 @@ def build(site: dict) -> dict:
     missing = []
 
     # AI answers this week (current prompt set).
-    ps = col("ve_prompt_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
-    runs = list(col("ve_platform_runs").find({"site_id": site_id, "prompt_set_version": ps["version"], "week_start": ws},
-                                             {"answer": 0})) if ps else []
+    ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
+    texts = [p["prompt"] for p in col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"prompt": 1})] if ps else []
+    runs, seen = [], set()
+    for r in col("ve_platform_runs").find({"site_id": site_id, "week_start": ws, "prompt": {"$in": texts}}, {"answer": 0}).sort("captured_at", -1):
+        k = (r["prompt"].lower(), r["engine"])
+        if k not in seen:  # one answer per prompt and engine this week
+            seen.add(k)
+            runs.append(r)
     per_engine = {}
     for r in runs:
         e = per_engine.setdefault(r["engine"], {"runs": 0, "cited": 0, "mentioned": 0, "no_answer": 0})
