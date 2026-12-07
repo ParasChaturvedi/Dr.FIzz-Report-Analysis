@@ -9,6 +9,7 @@ money left this month, so the weekly runs fit inside the limit."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,8 @@ from urllib.parse import urlsplit
 
 from . import budget, config, dataforseo
 from .db import col
+
+log = logging.getLogger("dfve")
 
 # DoctorFizz engine id -> (DataForSEO engine, model). Measured cost per call (Dec 2026).
 ENGINES = {
@@ -82,25 +85,26 @@ def ask(engine: str, prompt: str, *, host: str, site_id: str, job_id) -> dict:
 
 
 def extract_brands(answers: list[str]) -> list[list[str]]:
-    """Business and brand names each answer recommends, in order (Claude, one batched call)."""
+    """Business and brand names each answer recommends, in order (Claude, in batches of 15)."""
+    out = [[] for _ in answers]
     if not config.ANTHROPIC_API_KEY or not answers:
-        return [[] for _ in answers]
-    import anthropic
-    payload = [{"i": i, "answer": a[:2500]} for i, a in enumerate(answers)]
-    prompt = ("For each AI answer below, list the business, product, agency or person names it recommends or names as options, "
-              "in the order they appear. Exclude publishers that are only cited as sources, and generic words. "
-              'Answer with JSON only: [{"i":0,"brands":["..."]}]\n\n' + json.dumps(payload, ensure_ascii=False))
-    try:
-        msg = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY).messages.create(model=config.EXTRACT_MODEL, max_tokens=8000, messages=[{"role": "user", "content": prompt}])
-        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-        data = json.loads(re.search(r"\[.*\]", text, re.S).group(0))
-        out = [[] for _ in answers]
-        for d in data:
-            if isinstance(d.get("i"), int) and 0 <= d["i"] < len(out):
-                out[d["i"]] = [str(b)[:80] for b in (d.get("brands") or [])][:25]
         return out
-    except Exception:  # noqa: BLE001 - brands stay empty; cited/mentioned do not depend on them
-        return [[] for _ in answers]
+    import anthropic
+    client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY)
+    for start in range(0, len(answers), 15):
+        payload = [{"i": i, "answer": answers[i][:2000]} for i in range(start, min(len(answers), start + 15))]
+        prompt = ("For each AI answer below, list the business, product, agency, platform or person names it recommends or names as options, "
+                  "in the order they appear. Exclude publishers that are only cited as sources, and generic words. "
+                  'Answer with JSON only: [{"i":0,"brands":["..."]}]\n\n' + json.dumps(payload, ensure_ascii=False))
+        try:
+            msg = client.messages.create(model=config.EXTRACT_MODEL, max_tokens=6000, messages=[{"role": "user", "content": prompt}])
+            text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+            for d in json.loads(re.search(r"\[.*\]", text, re.S).group(0)):
+                if isinstance(d.get("i"), int) and 0 <= d["i"] < len(out):
+                    out[d["i"]] = [str(b)[:80] for b in (d.get("brands") or [])][:25]
+        except Exception as e:  # noqa: BLE001 - that batch keeps empty brands; cited/mentioned do not depend on them
+            log.warning("brand extraction batch %s failed: %s", start, type(e).__name__)
+    return out
 
 
 def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:

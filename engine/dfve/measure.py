@@ -69,9 +69,10 @@ def build(site: dict) -> dict:
     if crawl:
         f = list(col("ve_findings").find({"crawl_id": crawl["_id"]}, {"rule_id": 1, "family": 1, "url": 1}))
         pages = max(1, crawl.get("page_count") or 1)
+        fetched = max(pages, crawl.get("fetched") or pages)  # pages that error count against the site
         bad_tech = {x["url"] for x in f if x["family"] in TECH and not x["rule_id"].startswith(("gsc.", "wp."))}
         bad_on = {x["url"] for x in f if x["family"] in ONPAGE}
-        tech = max(0.0, 1 - len(bad_tech) / pages) * 100
+        tech = max(0.0, 1 - len(bad_tech) / fetched) * 100
         onpage = max(0.0, 1 - len(bad_on) / pages) * 100
         ids = Counter(x["rule_id"] for x in f)
         disc = crawl.get("discovery") or {}
