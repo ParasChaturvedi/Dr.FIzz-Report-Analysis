@@ -68,7 +68,7 @@ function Table({ head, rows }) {
 function SeoCell({ it, v, templated }) {
   const muted = { color: "#9CA3AF" };
   if (it.seo_read === false) return <span style={muted}>not readable from the SEO plugin</span>;
-  if (!v) return <span style={muted}>not set (SEO plugin default used)</span>;
+  if (!v) return <span style={muted}>not set ({!it.seo_plugin || it.seo_plugin === "none" ? "WordPress" : "SEO plugin"} default used)</span>;
   if (templated) return <>{v} <span style={muted}>(template, length not measured)</span></>;
   return <>{v} <span style={muted}>({v.length})</span></>;
 }
