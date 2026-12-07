@@ -432,6 +432,23 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
         )}
       </div>
 
+      {(a.index_status?.length > 0 || a.index_summary) && (
+        <div>
+          <H>Google index status</H>
+          {a.index_summary && <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>
+            Search Console URL Inspection: {a.index_summary.inspected} of {a.index_summary.candidates} pages checked, {a.index_summary.indexed} indexed, {a.index_summary.not_indexed} not indexed{a.index_summary.failed ? `, ${a.index_summary.failed} could not be checked (${a.index_summary.error})` : ""}.
+          </div>}
+          {a.index_status?.length > 0 && <Table head={["Page", "Google says", "Last crawled", "Sitemap"]} rows={[...a.index_status].sort((x, y) => (x.verdict === "PASS") - (y.verdict === "PASS")).map((r) => (
+            <tr key={r.url} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}><a href={r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#374151" }}>{r.url}</a></td>
+              <td className={td}>{r.verdict === "PASS" ? <Pill tone="ok">{r.coverage || "Indexed"}</Pill> : <Pill tone="bad">{r.coverage || "Not indexed"}</Pill>}</td>
+              <td className={td}>{r.last_crawl ? date(r.last_crawl) : <span style={{ color: "#9CA3AF" }}>never</span>}</td>
+              <td className={td}>{r.in_sitemap ? "yes" : "no"}</td>
+            </tr>
+          ))} />}
+        </div>
+      )}
+
       <div>
         <H>Keywords you rank for</H>
         {!kw ? <Empty title="No keyword data yet" why={a.keywords_note} /> : (

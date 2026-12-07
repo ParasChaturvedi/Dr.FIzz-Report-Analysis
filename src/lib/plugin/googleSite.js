@@ -208,6 +208,13 @@ export async function pullGoogle(site, conn) {
     } catch (e) {
       Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });
     }
+    if (doc.status === "ok") {
+      try {
+        Object.assign(doc, await inspectUrls(google.searchconsole({ version: "v1", auth }), conn.gsc_property, site, doc.top_pages || []));
+      } catch (e) {
+        doc.index_error = `URL Inspection: ${e?.message || "request failed"}`.slice(0, 300);
+      }
+    }
     doc.created_at = new Date();
     await (await getCollection("ve_gsc_snapshots")).insertOne(doc);
     out.gsc = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null };
@@ -239,6 +246,52 @@ export async function pullGoogle(site, conn) {
   }
   await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_pull_at: new Date(), last_pull: out } });
   return out;
+}
+
+// Search Console URL Inspection: Google's own index verdict for each real page.
+// Quota is 2,000 inspections a day per property; one pull uses at most INSPECT_MAX.
+const INSPECT_MAX = 100;
+const PUBLIC_TYPES = new Set(["page", "post", "product", "project", "portfolio", "service", "landing"]);
+const UTILITY = /(thank-?you|cart|checkout|my-account|privacy|terms|cookie|login|wp-admin|\?)/i;
+
+async function inspectUrls(sc, siteUrl, site, topPages) {
+  const inv = await getCollection("plugin_inventory");
+  const sync = site.last_inventory?.sync_id;
+  const items = sync && inv ? (await inv.find({ site_id: site.site_id, sync_id: sync }, { projection: { items: 1 } }).toArray()).flatMap((b) => b.items || []) : [];
+  const urls = [];
+  const add = (u) => { if (u && !UTILITY.test(u) && !urls.includes(u)) urls.push(u); };
+  items.filter((i) => i.status === "publish" && (PUBLIC_TYPES.has(i.type) || !String(i.type || "").includes("_")))
+    .sort((a, b) => String(b.modified_gmt || "").localeCompare(String(a.modified_gmt || ""))).forEach((i) => add(i.url));
+  topPages.forEach((p) => add(p.page));
+  const list = urls.slice(0, INSPECT_MAX);
+  const results = [];
+  let failed = 0, lastError = null;
+  const started = Date.now();
+  for (let i = 0; i < list.length; i += 5) {
+    if (Date.now() - started > 60000) break; // keep the pull inside the request time limit
+    await Promise.all(list.slice(i, i + 5).map(async (url) => {
+      try {
+        const r = await sc.urlInspection.index.inspect({ requestBody: { inspectionUrl: url, siteUrl } });
+        const x = r.data.inspectionResult || {};
+        const ix = x.indexStatusResult || {};
+        results.push({
+          url, verdict: ix.verdict || null, coverage: ix.coverageState || null, indexing_state: ix.indexingState || null,
+          robots_txt: ix.robotsTxtState || null, page_fetch: ix.pageFetchState || null, last_crawl: ix.lastCrawlTime || null,
+          google_canonical: ix.googleCanonical || null, user_canonical: ix.userCanonical || null, crawled_as: ix.crawledAs || null,
+          in_sitemap: (ix.sitemap || []).length > 0, mobile: x.mobileUsabilityResult?.verdict || null,
+          rich_results: (x.richResultsResult?.detectedItems || []).map((d) => d.richResultType).filter(Boolean),
+        });
+      } catch (e) {
+        failed += 1; lastError = e?.message || "request failed";
+      }
+    }));
+  }
+  const count = (f) => results.filter(f).length;
+  return {
+    index_status: results,
+    index_summary: { inspected: results.length, candidates: urls.length, indexed: count((r) => r.verdict === "PASS"),
+      not_indexed: count((r) => r.verdict && r.verdict !== "PASS"), failed, error: failed ? String(lastError).slice(0, 200) : null },
+  };
 }
 
 // Shared secret between the engine (VPS) and this app, kept in Mongo so no

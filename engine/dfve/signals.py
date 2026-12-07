@@ -25,6 +25,8 @@ SIGNAL_NAMES = {
     "gsc.question_gap": "People ask this on Google and the page does not answer it well",
     "gsc.competing_pages": "Two or more pages compete for the same search",
     "gsc.no_impressions": "Indexable page that Google never showed in 28 days",
+    "gsc.not_indexed": "Google has not indexed this page (URL Inspection)",
+    "gsc.canonical_mismatch": "Google picked a different canonical URL than the page declares",
     "ga4.low_engagement": "Visitors land here and leave without engaging",
     "ga4.no_key_events": "Busy page that never leads to a key event (enquiry, signup)",
     "ga4.no_ai_referrals": "No visits from AI assistants (ChatGPT, Perplexity, Gemini, Claude, Copilot)",
@@ -43,6 +45,29 @@ def _path(u: str) -> str:
 
 def _norm(u: str) -> str:
     return re.sub(r"^https?://(www\.)?", "", (u or "").split("#")[0].split("?")[0]).rstrip("/").lower()
+
+
+def _index_fix(coverage: str) -> str:
+    c = (coverage or "").lower()
+    if "noindex" in c:
+        return "The page carries a noindex tag. If it should rank, remove noindex (SEO plugin setting for this page), then request indexing in Search Console."
+    if "robots" in c:
+        return "robots.txt blocks Googlebot from this page. If it should rank, remove the Disallow rule that matches it, then request indexing."
+    if "redirect" in c:
+        return "This URL redirects. Link to and list the final URL in the sitemap instead of this one."
+    if "soft 404" in c:
+        return "Google treats the page as empty. Add real content that answers the search it targets, or redirect it if it has no purpose."
+    if "404" in c or "not found" in c:
+        return "The page returns not found. Restore it, or redirect it to the closest live page and remove it from the sitemap."
+    if "duplicate" in c or "canonical" in c:
+        return "Google sees this as a duplicate of another URL. Make the content clearly different, or set the canonical to the main URL and link to that one."
+    if "crawled" in c:
+        return "Google read the page and chose not to index it, usually because it adds too little. Expand it with specific, first-hand content and answers, link to it from strong related pages, then request indexing."
+    if "discovered" in c:
+        return "Google knows the URL but has not crawled it yet. Link to it from the home page or a busy page, keep it in the sitemap, then request indexing in Search Console."
+    if "unknown" in c:
+        return "Google has never seen this URL. Add it to the sitemap, link to it from related pages, then request indexing in Search Console."
+    return "Open the URL in Search Console URL Inspection, fix the reason it shows, then request indexing."
 
 
 def _floor(values, frac=0.2, minimum=5):
@@ -141,11 +166,33 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
                               "Pick one page to own this search. Merge the other page into it and redirect it, or change the other page so it targets a different search, and link from it to the main page.",
                               {"keyword": q["query"], "pages": urls, "window": window}))
 
+        # Google's own index verdict per page (URL Inspection).
+        not_indexed = set()
+        for r in gsc.get("index_status") or []:
+            if UTILITY.search(r.get("url") or ""):
+                continue
+            cov = r.get("coverage") or "Not indexed"
+            if r.get("verdict") and r["verdict"] != "PASS":
+                not_indexed.add(_norm(r["url"]))
+                out.append(_f("gsc.not_indexed", "Indexing", 1, r["url"],
+                              f'Search Console says: "{cov}". Last crawled: {r.get("last_crawl") or "never"}. In a submitted sitemap: {"yes" if r.get("in_sitemap") else "no"}.',
+                              _index_fix(cov),
+                              {"coverage": cov, "verdict": r["verdict"], "last_crawl": r.get("last_crawl"), "robots_txt": r.get("robots_txt"),
+                               "page_fetch": r.get("page_fetch"), "in_sitemap": r.get("in_sitemap")}))
+            gc, uc = r.get("google_canonical"), r.get("user_canonical")
+            if gc and uc and _norm(gc) != _norm(uc):
+                out.append(_f("gsc.canonical_mismatch", "Indexing", 2, r["url"],
+                              f"The page declares {uc} as its canonical, but Google chose {gc}.",
+                              "Decide which URL should rank. Point the canonical tag, internal links and the sitemap at that one URL, and redirect or noindex the other if it is a duplicate.",
+                              {"user_canonical": uc, "google_canonical": gc}))
+
         # Indexable pages Google never showed (only when the property has real data).
         if (gsc.get("totals") or {}).get("impressions"):
             shown = {_norm(p["page"]) for p in tp}
             for p in pages:
                 if p.get("status") == 200 and not p.get("noindex") and "word_count" in p and p.get("in_sitemap"):
+                    if _norm(p["url"]) in not_indexed or _norm(p.get("final_url") or "") in not_indexed:
+                        continue  # already reported with Google's own reason
                     if _norm(p.get("final_url") or p["url"]) not in shown and _norm(p["url"]) not in shown:
                         out.append(_f("gsc.no_impressions", "Indexing", 2, p["url"],
                                       f"This page is in the sitemap and indexable, but Google did not show it once in {window}.",

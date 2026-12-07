@@ -235,6 +235,7 @@ export async function buildDashboard(site, key) {
       cuts_note: gsc ? null : "Regex cuts need Search Console data. They appear after the first Search Console pull.",
       window: gsc?.window || null,
       index_status: gsc?.index_status || [],
+      index_summary: gsc?.index_summary || (gsc?.index_error ? { inspected: 0, candidates: 0, indexed: 0, not_indexed: 0, failed: 1, error: gsc.index_error } : null),
       technical_issues: findings.map((f) => ({
         issue: f.problem, url: f.url, priority: f.priority, family: f.family, rule_id: f.rule_id,
         evidence: Object.entries(f.evidence?.metrics || {}).filter(([, v]) => v != null && typeof v !== "object").map(([k, v]) => `${k}: ${v}`).join(", "),
