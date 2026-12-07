@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from bson import ObjectId
 
-from . import budget, config, copywriter, crawl, dataforseo, rules
+from . import budget, config, copywriter, crawl, dataforseo, google_pull, rules
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -112,6 +112,14 @@ def run(job: dict, lease) -> dict:
         col("ve_dfs_snapshots").insert_one(snap)
         dfs = {k: snap.get(k) for k in ("status", "error", "row_count", "location_name", "cost_usd")}
 
+    # 2b. Search Console + GA4 (pulled by the app; only when Google is connected)
+    gres = None
+    if google_pull.connected(site_id):
+        lease.progress("google", "Search Console and GA4")
+        gres = google_pull.pull(site_id)
+        if gres.get("status") == "error":
+            notes.append(gres["note"])
+
     # 3. rules
     lease.progress("rules", "checking every page")
     findings = rules.evaluate(c, keywords) if c["status"] == "ok" else []
@@ -171,4 +179,4 @@ def run(job: dict, lease) -> dict:
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
-            "dataforseo": dfs, "notes": notes, "ruleset_version": rv}
+            "dataforseo": dfs, "google": gres, "notes": notes, "ruleset_version": rv}

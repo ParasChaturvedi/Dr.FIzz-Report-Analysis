@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { google } from "googleapis";
 import { getOAuthClient } from "@/lib/googleOAuth";
 import { setTokensCookie } from "@/lib/tokenStore";
+import { saveGoogleTokens } from "@/lib/plugin/googleSite";
 
 export const runtime = "nodejs";
 
@@ -37,6 +38,11 @@ export async function GET(req) {
   const err = searchParams.get("error");
 
   if (err) {
+    let sf = null;
+    try { sf = JSON.parse(req.cookies.get("df_site_google")?.value || "null"); } catch {}
+    if (sf?.site_id && sf.state === state) {
+      return NextResponse.redirect(`${process.env.APP_URL}/?mywebsite=${encodeURIComponent(sf.site_id)}&google_error=${encodeURIComponent("Google connection was cancelled.")}`);
+    }
     return NextResponse.redirect(
       `${process.env.APP_URL}/settings/analytics?error=${encodeURIComponent(err)}#dashboard`
     );
@@ -61,6 +67,17 @@ export async function GET(req) {
     const me = await oauth2.userinfo.get();
     profile = me.data || null;
   } catch {}
+
+  // "Connect Google" for one website (My Website): store the token on the site, not in a cookie.
+  let siteFlow = null;
+  try { siteFlow = JSON.parse(req.cookies.get("df_site_google")?.value || "null"); } catch {}
+  if (siteFlow && siteFlow.state === state && siteFlow.site_id) {
+    const saved = await saveGoogleTokens(siteFlow.site_id, tokens, profile?.email || null, siteFlow.by || null);
+    const q = saved.ok ? "google=connected" : `google_error=${encodeURIComponent(saved.error)}`;
+    const r = NextResponse.redirect(`${process.env.APP_URL}/?mywebsite=${encodeURIComponent(siteFlow.site_id)}&${q}`);
+    for (const n of ["df_site_google", STATE_COOKIE]) r.cookies.set(n, "", { httpOnly: true, secure: process.env.APP_URL?.startsWith("https://"), sameSite: "lax", path: "/", maxAge: 0 });
+    return r;
+  }
 
   const payloadToStore = {
     refresh_token: tokens.refresh_token || null,

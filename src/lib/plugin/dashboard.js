@@ -10,6 +10,7 @@ import { inventoryCol } from "@/lib/plugin/sites";
 import { bareHost } from "@/lib/plugin/apiKeys";
 import { getBudget } from "@/lib/plugin/budget";
 import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
+import { getGoogleConn } from "@/lib/plugin/googleSite";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -105,6 +106,7 @@ export async function buildDashboard(site, key) {
     latest(VE.dfs, siteId), (async () => { const c = await veCol(VE.dfs); return c ? c.findOne({ site_id: siteId, status: "ok" }, { sort: { created_at: -1 } }) : null; })(),
     latestAnalyze(siteId),
   ]);
+  const gconn = await getGoogleConn(siteId);
   // Crawl findings of the latest crawl, flattened for the issues table.
   const findings = crawl?._id ? await list(VE.findings, { site_id: siteId, crawl_id: crawl._id }, { priority: 1, rule_id: 1, url: 1 }, 1000) : [];
 
@@ -195,10 +197,20 @@ export async function buildDashboard(site, key) {
     sources,
     // The analysis job (crawl, DataForSEO, rules, suggested text) runs on the engine.
     engine: { job, countries: ANALYZE_COUNTRIES },
+    // Connect Google for this website (never the token itself).
+    google: gconn ? {
+      status: gconn.status, email: gconn.google_email || null, gsc_property: gconn.gsc_property || null,
+      ga4_property: gconn.ga4_property || null, ga4_name: gconn.ga4_name || null,
+      last_pull_at: iso(gconn.last_pull_at), last_pull: gconn.last_pull || null,
+    } : { status: "not_connected" },
+    google_data: {
+      gsc: gsc && gsc.status === "ok" ? { window: gsc.window, property: gsc.property, totals: gsc.totals, top_queries: (gsc.top_queries || []).slice(0, 150), top_pages: (gsc.top_pages || []).slice(0, 60) } : null,
+      ga4: ga4 && ga4.status === "ok" ? { window: ga4.window, property: ga4.property, totals: ga4.totals, ai_referrals: ga4.ai_referrals || [], ai_note: ga4.ai_note || null, landing_pages: (ga4.landing_pages || []).slice(0, 60) } : null,
+    },
     // What exists today. The UI only offers or promises what is true here.
     capabilities: {
       analysis: true,
-      google_connect: false,
+      google_connect: true,
       sitemap_resubmit: false,
       csv_upload: false,
       shortlist_editing: false,

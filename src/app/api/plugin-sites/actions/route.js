@@ -7,12 +7,14 @@
 //                                        → approve or reject a proposed recommendation
 //                                          (linked account or admin; site live, key active)
 //   { action: "analyze", site_id, location_name? } → queue a full analysis now
+//   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
 import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,6 +66,38 @@ export async function POST(req) {
     if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
+  }
+  if (action.startsWith("google_")) {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const sid = found.site.site_id;
+    if (action === "google_disconnect") return json(await disconnectGoogle(sid));
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    const conn = await getGoogleConn(sid);
+    if (!conn) return json({ error: "Connect Google first." }, 409);
+    try {
+      if (action === "google_properties") {
+        const p = await listGoogleProperties(conn);
+        return json({ ...p, suggested_gsc: guessGsc(p.gsc, found.site.host) });
+      }
+      if (action === "google_select") {
+        const p = await listGoogleProperties(conn);
+        const gsc = body.gsc_property ? String(body.gsc_property) : null;
+        const ga4 = body.ga4_property ? String(body.ga4_property) : null;
+        if (gsc && !(p.gsc || []).some((x) => x.id === gsc)) return json({ error: "That Search Console property is not in this Google account." }, 400);
+        const ga = ga4 ? (p.ga4 || []).find((x) => x.id === ga4) : null;
+        if (ga4 && !ga) return json({ error: "That GA4 property is not in this Google account." }, 400);
+        const r = await selectGoogleProperties(sid, { gsc_property: gsc, ga4_property: ga4, ga4_name: ga?.name || null });
+        if (r.error) return json({ error: r.error }, 400);
+        return json({ ok: true, pull: await pullGoogle(found.site, await getGoogleConn(sid)) });
+      }
+      if (action === "google_pull") {
+        if (conn.status !== "connected") return json({ error: "Choose the Search Console and GA4 properties first." }, 409);
+        return json({ ok: true, pull: await pullGoogle(found.site, conn) });
+      }
+    } catch (e) {
+      return json({ error: `Google: ${String(e?.message || e).slice(0, 200)}` }, 502);
+    }
   }
   return json({ error: "Unsupported request." }, 400);
 }

@@ -144,7 +144,24 @@ export default function Home() {
     window.addEventListener("app:open-my-websites", open);
     return () => window.removeEventListener("app:open-my-websites", open);
   }, []);
-  useEffect(() => { setMyWebsite(null); }, [currentStep]);
+  const stepRef = useRef(currentStep);
+  useEffect(() => {
+    if (stepRef.current !== currentStep) setMyWebsite(null);
+    stepRef.current = currentStep;
+  }, [currentStep]);
+  // Back from Google ("Connect Google" for a website): /?mywebsite=<site>&google=connected|google_error=…
+  useEffect(() => {
+    try {
+      const u = new URL(window.location.href);
+      const sid = u.searchParams.get("mywebsite");
+      if (!sid) return;
+      const err = u.searchParams.get("google_error");
+      const notice = err ? { tone: "bad", text: err } : u.searchParams.get("google") === "connected" ? { tone: "ok", text: "Google is connected. Choose the Search Console and GA4 properties for this website below." } : null;
+      ["mywebsite", "google", "google_error"].forEach((k) => u.searchParams.delete(k));
+      window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+      setMyWebsite({ siteId: sid, notice, at: Date.now() });
+    } catch {}
+  }, []);
   useEffect(() => { if (myWebsite) scrollContainerRef.current?.scrollTo?.(0, 0); }, [myWebsite]);
 
   const infoRef = useRef(null);
@@ -557,7 +574,7 @@ export default function Home() {
             } overflow-y-scroll overscroll-contain no-scrollbar`}
           >
             {myWebsite
-              ? <SitesPanel key={myWebsite.at} variant="page" isAdmin={!!auth?.user?.pluginKeyAdmin} initialSiteId={myWebsite.siteId} onClose={() => setMyWebsite(null)} />
+              ? <SitesPanel key={myWebsite.at} variant="page" isAdmin={!!auth?.user?.pluginKeyAdmin} initialSiteId={myWebsite.siteId} notice={myWebsite.notice || null} onClose={() => setMyWebsite(null)} />
               : renderCurrentStep()}
           </div>
         </div>

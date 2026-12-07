@@ -1,0 +1,205 @@
+// src/lib/plugin/googleSite.js
+// "Connect Google" for one website (My Website). The refresh token is stored
+// encrypted on ve_connections (never in a browser cookie), so data can be pulled
+// every week with nobody logged in. Pulls run here, on the server that holds the
+// Google client secret; the engine triggers the weekly pull (engine secret).
+//
+// Scopes are the ones the app already asks for (read only): Search Console +
+// Analytics. Nothing here writes to Google.
+import { google } from "googleapis";
+import { getOAuthClient } from "@/lib/googleOAuth";
+import { encryptJson, decryptJson } from "@/lib/tokenStore";
+import { getCollection } from "@/lib/cache/mongo";
+import { bareHost } from "@/lib/plugin/apiKeys";
+
+export const GOOGLE_SCOPES = [
+  "https://www.googleapis.com/auth/analytics.readonly",
+  "https://www.googleapis.com/auth/webmasters.readonly",
+  "openid", "email", "profile",
+];
+const connCol = () => getCollection("ve_connections");
+const AI_SOURCES = ["chatgpt.com", "chat.openai.com", "perplexity.ai", "gemini.google.com", "copilot.microsoft.com", "claude.ai"];
+
+export async function getGoogleConn(siteId) {
+  const c = await connCol();
+  return c ? c.findOne({ site_id: siteId, provider: "google", status: { $in: ["choose_property", "connected"] } }, { sort: { updated_at: -1 } }) : null;
+}
+
+export async function saveGoogleTokens(siteId, tokens, email, by) {
+  if (!tokens?.refresh_token) return { error: "Google did not return offline access. Remove DoctorFizz in your Google account permissions and connect again." };
+  const c = await connCol();
+  if (!c) return { error: "DB unavailable" };
+  const now = new Date();
+  await c.updateMany({ site_id: siteId, provider: "google", status: { $in: ["choose_property", "connected"] } }, { $set: { status: "replaced", updated_at: now } });
+  await c.insertOne({
+    site_id: siteId, provider: "google", status: "choose_property",
+    token_enc: encryptJson({ refresh_token: tokens.refresh_token }), scope: tokens.scope || null,
+    google_email: email || null, gsc_property: null, ga4_property: null, ga4_name: null,
+    connected_by: by || null, created_at: now, updated_at: now,
+  });
+  return { ok: true };
+}
+
+function authFor(conn) {
+  const client = getOAuthClient();
+  const { refresh_token } = decryptJson(conn.token_enc);
+  client.setCredentials({ refresh_token });
+  return client;
+}
+
+export async function listGoogleProperties(conn) {
+  const auth = authFor(conn);
+  const [sc, ga] = await Promise.allSettled([
+    google.searchconsole({ version: "v1", auth }).sites.list(),
+    google.analyticsadmin({ version: "v1beta", auth }).accountSummaries.list({ pageSize: 200 }),
+  ]);
+  const gsc = sc.status === "fulfilled"
+    ? (sc.value.data.siteEntry || []).filter((s) => s.permissionLevel !== "siteUnverifiedUser").map((s) => ({ id: s.siteUrl, permission: s.permissionLevel }))
+    : null;
+  const ga4 = ga.status === "fulfilled"
+    ? (ga.value.data.accountSummaries || []).flatMap((a) => (a.propertySummaries || []).map((p) => ({ id: p.property.replace("properties/", ""), name: `${p.displayName} (${a.displayName})` })))
+    : null;
+  return {
+    gsc, ga4,
+    errors: [sc.status === "rejected" ? `Search Console: ${sc.reason?.message || "failed"}` : null, ga.status === "rejected" ? `GA4: ${ga.reason?.message || "failed"}` : null].filter(Boolean),
+  };
+}
+
+// Pick the property that matches the website, if there is exactly one obvious match.
+export function guessGsc(list, host) {
+  const h = bareHost(host || "");
+  return (list || []).find((s) => s.id === `sc-domain:${h}`)?.id
+    || (list || []).find((s) => bareHost(s.id.replace(/^sc-domain:/, "")) === h)?.id || null;
+}
+
+export async function selectGoogleProperties(siteId, { gsc_property, ga4_property, ga4_name }) {
+  const c = await connCol();
+  const conn = await getGoogleConn(siteId);
+  if (!conn) return { error: "Connect Google first." };
+  if (!gsc_property && !ga4_property) return { error: "Choose a Search Console property or a GA4 property." };
+  await c.updateOne({ _id: conn._id }, { $set: { gsc_property: gsc_property || null, ga4_property: ga4_property || null, ga4_name: ga4_name || null, status: "connected", updated_at: new Date() } });
+  return { ok: true };
+}
+
+export async function disconnectGoogle(siteId) {
+  const c = await connCol();
+  await c.updateMany({ site_id: siteId, provider: "google", status: { $in: ["choose_property", "connected"] } }, { $set: { status: "disconnected", token_enc: null, updated_at: new Date() } });
+  return { ok: true };
+}
+
+// ── regex cuts over the pulled query rows (same idea as GSC includingRegex) ──
+function brandTerms(host) {
+  const label = bareHost(host || "").split(".")[0] || "";
+  return label.length >= 3 ? [label] : [];
+}
+export function buildCuts(rows, host) {
+  const brand = brandTerms(host);
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const defs = [
+    { name: "Questions", regex: "^(how|what|why|when|which|who|where|can|do|does|is|are|should)\\b", mode: "include" },
+    { name: "Comparison", regex: "\\b(best|top|vs|versus|compare|comparison|alternative|alternatives|review|reviews)\\b", mode: "include" },
+    { name: "Commercial", regex: "\\b(cost|price|pricing|prices|fee|fees|charges|cheap|affordable|buy|hire|quote)\\b|[₹$£€]", mode: "include" },
+    { name: "Local", regex: "\\b(near me|nearby|in [a-z]+)\\b", mode: "include" },
+  ];
+  if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude" });
+  const agg = (list) => {
+    const imp = list.reduce((n, r) => n + r.impressions, 0);
+    return {
+      queries: new Set(list.map((r) => r.query)).size, impressions: imp, clicks: list.reduce((n, r) => n + r.clicks, 0),
+      avg_position: imp ? Math.round((list.reduce((n, r) => n + r.position * r.impressions, 0) / imp) * 10) / 10 : null,
+    };
+  };
+  const cuts = defs.map((d) => {
+    const re = new RegExp(d.regex, "i");
+    const hit = rows.filter((r) => (d.mode === "include" ? re.test(r.query) : !re.test(r.query)));
+    return { ...d, ...agg(hit) };
+  });
+  // Long queries where the page already sits in the top 5 but gets no clicks (AI-answer style).
+  const longZero = rows.filter((r) => r.query.split(/\s+/).length >= 6 && r.position <= 5 && r.clicks === 0);
+  cuts.push({ name: "Long queries, top 5, no clicks", regex: "6+ words, position 1 to 5, 0 clicks", mode: "computed", ...agg(longZero) });
+  return cuts;
+}
+
+const ymd = (d) => d.toISOString().slice(0, 10);
+
+// Pull Search Console + GA4 for one site and store weekly snapshots (insert only).
+export async function pullGoogle(site, conn) {
+  const auth = authFor(conn);
+  const end = new Date(Date.now() - 3 * 86400000);
+  const start = new Date(end.getTime() - 27 * 86400000);
+  const window = `${ymd(start)} to ${ymd(end)}`;
+  const out = { gsc: null, ga4: null };
+
+  if (conn.gsc_property) {
+    const doc = { site_id: site.site_id, host: site.host, property: conn.gsc_property, window, created_at: null };
+    try {
+      const sc = google.searchconsole({ version: "v1", auth });
+      const rows = [];
+      for (let startRow = 0; startRow < 100000; startRow += 25000) {
+        const r = await sc.searchanalytics.query({ siteUrl: conn.gsc_property, requestBody: { startDate: ymd(start), endDate: ymd(end), dimensions: ["query", "page"], rowLimit: 25000, startRow, dataState: "final" } });
+        const batch = r.data.rows || [];
+        for (const x of batch) rows.push({ query: x.keys[0], page: x.keys[1], clicks: x.clicks || 0, impressions: x.impressions || 0, position: x.position || 0 });
+        if (batch.length < 25000) break;
+      }
+      const byQuery = {};
+      for (const r of rows) {
+        const q = (byQuery[r.query] ||= { query: r.query, clicks: 0, impressions: 0, pw: 0, page: r.page, best: 0 });
+        q.clicks += r.clicks; q.impressions += r.impressions; q.pw += r.position * r.impressions;
+        if (r.impressions > q.best) { q.best = r.impressions; q.page = r.page; }
+      }
+      const queries = Object.values(byQuery).map((q) => ({ query: q.query, page: q.page, clicks: q.clicks, impressions: q.impressions, position: q.impressions ? Math.round((q.pw / q.impressions) * 10) / 10 : null }))
+        .sort((a, b) => b.impressions - a.impressions);
+      const byPage = {};
+      for (const r of rows) { const p = (byPage[r.page] ||= { page: r.page, clicks: 0, impressions: 0 }); p.clicks += r.clicks; p.impressions += r.impressions; }
+      Object.assign(doc, {
+        status: "ok", error: null, row_count: rows.length,
+        totals: { clicks: rows.reduce((n, r) => n + r.clicks, 0), impressions: rows.reduce((n, r) => n + r.impressions, 0), queries: queries.length },
+        cuts: buildCuts(rows, site.host), top_queries: queries.slice(0, 300),
+        top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 150),
+      });
+    } catch (e) {
+      Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });
+    }
+    doc.created_at = new Date();
+    await (await getCollection("ve_gsc_snapshots")).insertOne(doc);
+    out.gsc = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null };
+  }
+
+  if (conn.ga4_property) {
+    const doc = { site_id: site.site_id, host: site.host, property: conn.ga4_property, window, created_at: null };
+    try {
+      const ga = google.analyticsdata({ version: "v1beta", auth });
+      const property = `properties/${conn.ga4_property}`;
+      const dateRanges = [{ startDate: ymd(start), endDate: ymd(end) }];
+      const lp = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "landingPagePlusQueryString" }], metrics: [{ name: "sessions" }, { name: "engagedSessions" }, { name: "keyEvents" }], limit: 200, orderBys: [{ metric: { metricName: "sessions" }, desc: true }] } });
+      const src = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "sessionSource" }], metrics: [{ name: "sessions" }], limit: 500 } });
+      const num = (v) => Number(v || 0);
+      const pages = (lp.data.rows || []).map((r) => ({ page: r.dimensionValues[0].value, sessions: num(r.metricValues[0].value), engaged: num(r.metricValues[1].value), key_events: num(r.metricValues[2].value) }));
+      const sources = (src.data.rows || []).map((r) => ({ source: r.dimensionValues[0].value, sessions: num(r.metricValues[0].value) }));
+      const ai = sources.filter((s) => AI_SOURCES.some((a) => s.source.toLowerCase().includes(a)));
+      Object.assign(doc, {
+        status: "ok", error: null, row_count: pages.length, landing_pages: pages,
+        totals: { sessions: sources.reduce((n, s) => n + s.sessions, 0) },
+        ai_referrals: ai, ai_note: "AI referrals undercount: many AI clicks arrive with no referrer.",
+      });
+    } catch (e) {
+      Object.assign(doc, { status: "error", error: `GA4: ${e?.message || "request failed"}`.slice(0, 300) });
+    }
+    doc.created_at = new Date();
+    await (await getCollection("ve_ga4_snapshots")).insertOne(doc);
+    out.ga4 = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null };
+  }
+  await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_pull_at: new Date(), last_pull: out } });
+  return out;
+}
+
+// Shared secret between the engine (VPS) and this app, kept in Mongo so no
+// new env var is needed on either side. The engine creates it on first use.
+export async function engineSecretOk(given) {
+  if (!given || given.length < 32) return false;
+  const c = await getCollection("ve_engine_config");
+  const doc = c ? await c.findOne({ _id: "engine_secret" }) : null;
+  if (!doc?.value) return false;
+  const a = Buffer.from(String(given)), b = Buffer.from(String(doc.value));
+  return a.length === b.length && (await import("crypto")).timingSafeEqual(a, b);
+}

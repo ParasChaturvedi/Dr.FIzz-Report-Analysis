@@ -7,7 +7,7 @@
 // Real data only: an empty section says why it is empty.
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 const FONT = "var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif";
 const RUST = "#C35328";
@@ -182,9 +182,105 @@ function stageLines(d) {
   ];
 }
 
+/* ---------------- Connect Google (Search Console + GA4) for one website ---------------- */
+function GoogleCard({ d, siteId, act, reload, canRun }) {
+  const g = d.google || { status: "not_connected" };
+  const [props, setProps] = useState(null);
+  const [pick, setPick] = useState({ gsc: "", ga4: "" });
+  const [msg, setMsg] = useState("");
+  const [working, setWorking] = useState(false);
+  const choosing = g.status === "choose_property" || props;
+  const asked = useRef(false);
+  useEffect(() => {
+    if (g.status !== "choose_property" || props || asked.current) return;
+    asked.current = true;
+    act({ action: "google_properties", site_id: siteId }).then((p) => {
+      setProps(p); setPick({ gsc: p.suggested_gsc || "", ga4: p.ga4?.length === 1 ? p.ga4[0].id : "" });
+    }).catch((e) => setMsg(e.message));
+  }, [g.status, props, act, siteId]);
+  const run = async (payload, done) => {
+    setWorking(true); setMsg("");
+    try { const r = await act(payload); setMsg(done(r)); setProps(null); reload(); } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const pullText = (r) => [r.pull?.gsc && (r.pull.gsc.status === "ok" ? `Search Console: ${r.pull.gsc.rows} rows.` : r.pull.gsc.error), r.pull?.ga4 && (r.pull.ga4.status === "ok" ? `GA4: ${r.pull.ga4.rows} landing pages.` : r.pull.ga4.error)].filter(Boolean).join(" ") || "Saved.";
+  const gd = d.google_data || {};
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div className="flex flex-wrap items-center gap-3 justify-between">
+        <div className="min-w-0">
+          <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Google Search Console and GA4</div>
+          <div style={{ fontSize: 12.5, color: "#6B7280" }}>
+            {g.status === "not_connected" ? "Connect the Google account that has this website in Search Console and GA4. DoctorFizz only reads data, and pulls it again every week." :
+              g.status === "choose_property" ? `Connected as ${g.email || "your Google account"}. Choose this website's properties.` :
+              `Connected as ${g.email || "Google"}. Search Console: ${g.gsc_property || "not chosen"}. GA4: ${g.ga4_name || g.ga4_property || "not chosen"}. Last pull ${when(g.last_pull_at)}.`}
+          </div>
+        </div>
+        {canRun && (
+          <div className="flex gap-2 flex-wrap">
+            {g.status === "not_connected" && <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={{ ...btn(true), textDecoration: "none" }}>Connect Google</a>}
+            {g.status === "connected" && !props && <>
+              <button disabled={working} onClick={() => run({ action: "google_pull", site_id: siteId }, pullText)} style={btn(true)}>{working ? "Pulling…" : "Pull data now"}</button>
+              <button disabled={working} onClick={() => act({ action: "google_properties", site_id: siteId }).then((p) => { setProps(p); setPick({ gsc: g.gsc_property || "", ga4: g.ga4_property || "" }); }).catch((e) => setMsg(e.message))} style={btn(false)}>Change properties</button>
+            </>}
+            {g.status !== "not_connected" && <button disabled={working} onClick={() => window.confirm("Disconnect Google from this website? Stored Google data stays; new pulls stop.") && run({ action: "google_disconnect", site_id: siteId }, () => "Google disconnected.")} style={btn(false)}>Disconnect</button>}
+          </div>
+        )}
+      </div>
+      {choosing && canRun && (
+        <div className="mt-3 flex flex-wrap gap-2 items-end">
+          {!props ? <span style={{ fontSize: 13, color: "#6B7280" }}>Loading your properties…</span> : <>
+            <label style={{ fontSize: 12.5, color: "#374151" }}>Search Console<br />
+              <select value={pick.gsc} onChange={(e) => setPick({ ...pick, gsc: e.target.value })} style={{ ...inputStyle, minWidth: 240 }}>
+                <option value="">{props.gsc ? "Not this account" : "Could not load"}</option>
+                {(props.gsc || []).map((s) => <option key={s.id} value={s.id}>{s.id}</option>)}
+              </select></label>
+            <label style={{ fontSize: 12.5, color: "#374151" }}>GA4<br />
+              <select value={pick.ga4} onChange={(e) => setPick({ ...pick, ga4: e.target.value })} style={{ ...inputStyle, minWidth: 240 }}>
+                <option value="">{props.ga4 ? "Not this account" : "Could not load"}</option>
+                {(props.ga4 || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select></label>
+            <button disabled={working || (!pick.gsc && !pick.ga4)} onClick={() => run({ action: "google_select", site_id: siteId, gsc_property: pick.gsc || null, ga4_property: pick.ga4 || null }, pullText)} style={btn(true)}>{working ? "Saving and pulling…" : "Save and pull data"}</button>
+            {(props.errors || []).map((e, i) => <div key={i} style={{ fontSize: 12, color: "#9A3412", width: "100%" }}>{e}</div>)}
+          </>}
+        </div>
+      )}
+      {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
+      {g.last_pull && !msg && [g.last_pull.gsc, g.last_pull.ga4].filter((x) => x && x.status !== "ok").map((x, i) => <div key={i} className="mt-2" style={{ fontSize: 12.5, color: "#9A3412" }}>{x.error}</div>)}
+
+      {gd.gsc && (
+        <div className="mt-4">
+          <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 6 }}>Search Console, {gd.gsc.window}: {gd.gsc.totals?.clicks ?? 0} clicks, {gd.gsc.totals?.impressions ?? 0} impressions, {gd.gsc.totals?.queries ?? 0} queries.</div>
+          {d.analyze.cuts.length > 0 && <Table head={["Cut", "Rule", "Queries", "Impressions", "Clicks", "Avg position"]} rows={d.analyze.cuts.map((c) => (
+            <tr key={c.name} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td}>{c.name}</td><td className={td} style={{ fontSize: 12 }}><code>{c.regex}</code>{c.mode === "exclude" ? " (excluded)" : ""}</td>
+              <td className={td} style={{ textAlign: "right" }}>{c.queries}</td><td className={td} style={{ textAlign: "right" }}>{c.impressions}</td>
+              <td className={td} style={{ textAlign: "right" }}>{c.clicks}</td><td className={td} style={{ textAlign: "right" }}>{c.avg_position ?? ""}</td>
+            </tr>))} />}
+          {gd.gsc.top_queries?.length > 0 && <div className="mt-3"><Table head={["Query", "Impressions", "Clicks", "Position", "Page"]} rows={gd.gsc.top_queries.slice(0, 50).map((q, i) => (
+            <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td}>{q.query}</td><td className={td} style={{ textAlign: "right" }}>{q.impressions}</td><td className={td} style={{ textAlign: "right" }}>{q.clicks}</td>
+              <td className={td} style={{ textAlign: "right" }}>{q.position ?? ""}</td><td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{q.page}</td>
+            </tr>))} /></div>}
+        </div>
+      )}
+      {gd.ga4 && (
+        <div className="mt-4">
+          <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 6 }}>GA4, {gd.ga4.window}: {gd.ga4.totals?.sessions ?? 0} sessions. AI referrals: {gd.ga4.ai_referrals.length ? gd.ga4.ai_referrals.map((a) => `${a.source} ${a.sessions}`).join(", ") : "none recorded"}. {gd.ga4.ai_note}</div>
+          {gd.ga4.landing_pages.length > 0 && <Table head={["Landing page", "Sessions", "Engaged", "Key events"]} rows={gd.ga4.landing_pages.slice(0, 25).map((p, i) => (
+            <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{p.page}</td><td className={td} style={{ textAlign: "right" }}>{p.sessions}</td>
+              <td className={td} style={{ textAlign: "right" }}>{p.engaged}</td><td className={td} style={{ textAlign: "right" }}>{p.key_events}</td>
+            </tr>))} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------------- analysis (engine job, crawl, keywords) ---------------- */
-const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", rules: "Checking every page", copy: "Writing suggested text" };
-function AnalysisTab({ d, busy, onRun, canRun, onGo }) {
+const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", google: "Pulling Search Console and GA4", rules: "Checking every page", copy: "Writing suggested text" };
+function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
   const [country, setCountry] = useState("");
   const job = d.engine?.job;
   const a = d.analyze;
@@ -218,6 +314,8 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo }) {
           {job?.result?.dataforseo?.error && <div style={{ fontSize: 12.5, color: "#9A3412", marginTop: 4 }}>{job.result.dataforseo.error}</div>}
         </div>
       </div>
+
+      <GoogleCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
 
       <div>
         <H>What the crawl found</H>
@@ -372,7 +470,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         ))}
       </div>
 
-      {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} />}
+      {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 
       {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (
         <div className="mt-3">
@@ -588,7 +686,7 @@ function NotConnectedGate({ onLinked, offline = null }) {
 }
 
 /* ---------------- panel ---------------- */
-export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = "modal" }) {
+export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = "modal", notice = null }) {
   const asPage = variant === "page";
   const [sites, setSites] = useState(null);
   const [error, setError] = useState("");
@@ -641,6 +739,7 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = 
         </div>
 
         <div className={asPage ? "flex-1 p-4 sm:p-6" : "flex-1 overflow-y-auto p-5"}>
+          {notice && <div className="rounded-xl px-4 py-3 mb-4" style={{ background: notice.tone === "ok" ? "#ECFDF5" : "#FEF2F2", color: notice.tone === "ok" ? "#065F46" : "#B91C1C", fontSize: 13.5 }}>{notice.text}</div>}
           {error && <div className="rounded-xl px-4 py-3 mb-4" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13.5 }}>{error}</div>}
           {!sites && !error && <div style={{ color: "#6B7280", fontSize: 14, padding: 24 }}>Loading…</div>}
 
