@@ -1,0 +1,8 @@
+{
+  "version": "0.4.0",
+  "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
+  "requires": "5.8",
+  "requires_php": "7.4",
+  "tested": "6.8",
+  "changelog": "<p>0.4.0: the plugin now updates itself. 0.3.1: the account link code is hidden once the site is linked.</p>"
+}
