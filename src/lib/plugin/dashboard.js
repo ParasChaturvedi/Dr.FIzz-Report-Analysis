@@ -9,6 +9,7 @@ import { getCollection } from "@/lib/cache/mongo";
 import { inventoryCol } from "@/lib/plugin/sites";
 import { bareHost } from "@/lib/plugin/apiKeys";
 import { getBudget } from "@/lib/plugin/budget";
+import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -22,6 +23,7 @@ export const VE = {
   ga4: "ve_ga4_snapshots",
   bing: "ve_bing_snapshots",
   crawls: "ve_crawls",
+  dfs: "ve_dfs_snapshots",
   targets: "ve_targets",
   weekly: "ve_weekly_reports",
   connections: "ve_connections",
@@ -50,6 +52,14 @@ async function list(colName, query, sort, limit = MAX_ROWS) {
   return c ? c.find(query).sort(sort).limit(limit).toArray() : [];
 }
 const strip = ({ _id, ...rest }) => ({ id: String(_id), ...rest });
+
+// DataForSEO pulls happen inside the analysis job; show the last one honestly.
+function dfsSource(snap) {
+  if (!snap) return { status: "missing", last_pulled_at: null, rows: null, note: "Keyword volumes, difficulty and ranking pages appear after the first analysis. A monthly cost cap applies." };
+  if (snap.status === "ok") return { status: "ok", last_pulled_at: iso(snap.created_at), rows: snap.row_count ?? null, note: `Ranked keywords in ${snap.location_name}.` };
+  if (snap.status === "skipped") return { status: "missing", last_pulled_at: iso(snap.created_at), rows: null, note: snap.error };
+  return { status: "error", last_pulled_at: iso(snap.created_at), rows: null, note: snap.error || "The last DataForSEO pull failed." };
+}
 
 function sourceStatus(conn, snap, label, unlock) {
   if (snap && (snap.status === "error" || snap.status === "blocked")) {
@@ -90,14 +100,20 @@ export async function buildDashboard(site, key) {
 
   const conns = await list(VE.connections, { site_id: siteId, status: "connected" }, { created_at: -1 }, 20);
   const conn = (p) => conns.find((c) => c.provider === p) || null;
-  const [gsc, ga4, bing, crawl] = await Promise.all([latest(VE.gsc, siteId), latest(VE.ga4, siteId), latest(VE.bing, siteId), latest(VE.crawls, siteId)]);
+  const [gsc, ga4, bing, crawl, dfsSnap, dfsOk, job] = await Promise.all([
+    latest(VE.gsc, siteId), latest(VE.ga4, siteId), latest(VE.bing, siteId), latest(VE.crawls, siteId),
+    latest(VE.dfs, siteId), (async () => { const c = await veCol(VE.dfs); return c ? c.findOne({ site_id: siteId, status: "ok" }, { sort: { created_at: -1 } }) : null; })(),
+    latestAnalyze(siteId),
+  ]);
+  // Crawl findings of the latest crawl, flattened for the issues table.
+  const findings = crawl?._id ? await list(VE.findings, { site_id: siteId, crawl_id: crawl._id }, { priority: 1, rule_id: 1, url: 1 }, 1000) : [];
 
   const sources = {
     wordpress: { status: inventory.status === "ok" ? "ok" : "missing", last_pulled_at: inventory.synced_at || null, rows: inventory.total || null, note: inventory.note },
     gsc: sourceStatus(conn("google"), gsc, "Google Search Console", "Not connected for this site, so no Search Console data is shown."),
     ga4: sourceStatus(conn("google"), ga4, "GA4", "Not connected for this site, so no GA4 data is shown."),
     bing: sourceStatus(conn("bing"), bing, "Bing Webmaster Tools", "Not connected for this site, so no Bing data is shown."),
-    dataforseo: sourceStatus(conn("dataforseo"), await latest(VE.keywordSets, siteId), "DataForSEO", "Keyword volumes, difficulty and SERP data appear here after the first DataForSEO pull. A monthly cost cap applies."),
+    dataforseo: dfsSource(dfsSnap),
     crawl: crawl && (crawl.status === "error" || crawl.status === "blocked")
       ? { status: "error", last_pulled_at: iso(crawl.created_at), rows: null, note: `The crawl ${crawl.status === "blocked" ? "was blocked" : "failed"}: ${crawl.error || "no detail"}. Its results are not used.` }
       : crawl
@@ -113,7 +129,7 @@ export async function buildDashboard(site, key) {
   const runsCol = runQuery ? await veCol(VE.runs) : null;
   const runs = runsCol ? await runsCol.find(runQuery, { projection: { answer: 0 } }).sort({ captured_at: -1 }).limit(20000).toArray() : [];
   const recentRuns = runsCol ? await runsCol.find(runQuery).sort({ captured_at: -1 }).limit(100).toArray() : [];
-  const recs = await list(VE.recommendations, { site_id: siteId }, { priority: 1, created_at: -1 });
+  const recs = await list(VE.recommendations, { site_id: siteId, status: { $ne: "resolved" } }, { priority: 1, created_at: -1 }, 1000);
   const changes = await list(VE.changes, { site_id: siteId }, { at: -1 }, 200);
   const weeks = await list(VE.weekly, { site_id: siteId }, { week_start: -1 }, 26);
 
@@ -177,8 +193,11 @@ export async function buildDashboard(site, key) {
       email_masked: site.linked_email ? String(site.linked_email).replace(/^(.)[^@]*(@.*)$/, "$1***$2") : null,
     },
     sources,
+    // The analysis job (crawl, DataForSEO, rules, suggested text) runs on the engine.
+    engine: { job, countries: ANALYZE_COUNTRIES },
     // What exists today. The UI only offers or promises what is true here.
     capabilities: {
+      analysis: true,
       google_connect: false,
       sitemap_resubmit: false,
       csv_upload: false,
@@ -202,7 +221,20 @@ export async function buildDashboard(site, key) {
       cuts_note: gsc ? null : "Regex cuts need Search Console data. They appear after the first Search Console pull.",
       window: gsc?.window || null,
       index_status: gsc?.index_status || [],
-      technical_issues: crawl?.issues || [],
+      technical_issues: findings.map((f) => ({
+        issue: f.problem, url: f.url, priority: f.priority, family: f.family, rule_id: f.rule_id,
+        evidence: Object.entries(f.evidence?.metrics || {}).filter(([, v]) => v != null && typeof v !== "object").map(([k, v]) => `${k}: ${v}`).join(", "),
+      })),
+      crawl: crawl ? {
+        status: crawl.status, error: crawl.error || null, created_at: iso(crawl.created_at), pages: crawl.page_count ?? null,
+        fetched: crawl.fetched ?? null, failed: crawl.failed ?? null, discovery: crawl.discovery || {}, summary: crawl.issues || [],
+        ruleset_version: crawl.ruleset_version || null,
+      } : null,
+      keywords: dfsOk ? {
+        created_at: iso(dfsOk.created_at), location_name: dfsOk.location_name, location_source: dfsOk.location_source || null,
+        total_count: dfsOk.total_count ?? null, items: (dfsOk.items || []).slice(0, 300),
+      } : null,
+      keywords_note: dfsOk ? null : (dfsSnap?.error || "Keyword data appears after the first analysis pulls it from DataForSEO."),
     },
     shortlist: {
       keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at), weights: kwSet.weights || null, locations: kwSet.locations || [], items: kwSet.items || [] } : null,
@@ -224,7 +256,7 @@ export async function buildDashboard(site, key) {
     recommend: {
       ruleset_version: recs[0]?.ruleset_version || null,
       items: recs.map(strip),
-      note: recs.length ? null : "No recommendations yet. The rules engine runs after the crawl and the baseline.",
+      note: recs.length ? null : crawl?.status === "ok" ? "The last analysis found nothing to fix." : "No recommendations yet. They appear when the first analysis of the whole site finishes.",
     },
     measure: {
       weeks: weeks.map(strip),

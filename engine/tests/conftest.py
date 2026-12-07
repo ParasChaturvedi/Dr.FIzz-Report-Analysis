@@ -1,0 +1,64 @@
+import os
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+# Tests only ever touch the test database.
+os.environ["MONGODB_DB"] = "drfizz_paritytest"
+os.environ["ANTHROPIC_API_KEY"] = ""
+os.environ["DATAFORSEO_LOGIN"] = ""
+os.environ["DFVE_ENV_FILE"] = "/nonexistent"
+env = Path("/Users/paraschaturvedi/dev/drfizz/.env.local")
+if env.is_file() and "MONGODB_URI" not in os.environ:
+    for line in env.read_text().splitlines():
+        if line.startswith("MONGODB_URI="):
+            os.environ["MONGODB_URI"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+
+LONG = "word " * 400
+SITE = {
+    "/robots.txt": ("text/plain", "User-agent: *\nDisallow: /private/\nSitemap: http://127.0.0.1:{port}/sitemap.xml\n"),
+    "/sitemap.xml": ("application/xml", """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>http://127.0.0.1:{port}/</loc></url><url><loc>http://127.0.0.1:{port}/a/</loc></url>
+<url><loc>http://127.0.0.1:{port}/b/</loc></url><url><loc>http://127.0.0.1:{port}/gone/</loc></url>
+<url><loc>http://127.0.0.1:{port}/private/x/</loc></url><url><loc>http://127.0.0.1:{port}/hidden/</loc></url></urlset>"""),
+    "/": ("text/html", '<html lang="en"><head><title>Acme Widgets: handmade widgets for every workshop</title><meta name="viewport" content="width=device-width">'
+          '<meta name="description" content="Acme makes handmade widgets for workshops and studios, built to last and repaired for free when they break.">'
+          '<script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","name":"Acme"}</script></head>'
+          '<body><h1>Acme Widgets</h1><a href="/a/">A</a><a href="/b/">B</a><a href="/broken-link/">x</a><img src="x.png">' + LONG + "</body></html>"),
+    "/a/": ("text/html", "<html><head><title>Same</title></head><body><h1>A</h1><h1>A2</h1>short page</body></html>"),
+    "/b/": ("text/html", "<html><head><title>Same</title></head><body>no heading " + LONG + "</body></html>"),
+    "/hidden/": ("text/html", '<html><head><title>Hidden page title here ok fine</title><meta name="robots" content="noindex"></head><body><h1>H</h1>' + LONG + "</body></html>"),
+}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_HEAD(self):
+        self.do_GET(head=True)
+
+    def do_GET(self, head=False):
+        port = self.server.server_address[1]
+        path = self.path.split("?")[0]
+        if path not in SITE:
+            self.send_response(404); self.end_headers(); return
+        ctype, body = SITE[path]
+        data = body.replace("{port}", str(port)).encode()
+        self.send_response(200)
+        self.send_header("content-type", ctype + "; charset=utf-8")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+
+@pytest.fixture(scope="session")
+def fake_site():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()

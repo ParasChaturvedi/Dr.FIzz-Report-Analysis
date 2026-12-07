@@ -1,0 +1,96 @@
+"""Engine worker: claims analyze jobs and runs them; also queues the first
+analysis for every newly connected site and a weekly re-run.
+
+    python -m dfve.worker            # run forever
+    python -m dfve.worker --once     # one scheduler pass + at most one job (tests)"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import socket
+import time
+import traceback
+from datetime import datetime, timedelta, timezone
+
+from . import analyze, config, jobs
+from .db import col, ensure_indexes
+
+log = logging.getLogger("dfve")
+HANDLERS = {"analyze": analyze.run}
+SCHEDULE_EVERY = 300
+
+
+def live_sites():
+    cutoff = datetime.now(timezone.utc) - timedelta(days=3)
+    keys = {k["key_id"]: k for k in col("plugin_api_keys").find({}, {"key_id": 1, "status": 1, "expires_at": 1})}
+    now = datetime.now(timezone.utc)
+    for s in col("plugin_sites").find({"status": "connected", "last_seen_at": {"$gte": cutoff}}):
+        k = keys.get(s.get("key_id"))
+        if not k or k.get("status") != "active":
+            continue
+        exp = k.get("expires_at")
+        if exp and (exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)) <= now:
+            continue
+        yield s
+
+
+def schedule() -> int:
+    """First analysis for new sites, then every REANALYZE_DAYS."""
+    n = 0
+    due = datetime.now(timezone.utc) - timedelta(days=config.REANALYZE_DAYS)
+    for s in live_sites():
+        last = col("ve_jobs").find_one({"type": "analyze", "site_id": s["site_id"]}, sort=[("created_at", -1)])
+        if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
+            continue
+        jobs.enqueue("analyze", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
+        n += 1
+    return n
+
+
+def work_one(worker_id: str) -> bool:
+    job = jobs.claim(worker_id, list(HANDLERS))
+    if not job:
+        return False
+    log.info("job %s %s site=%s attempt=%s", job["_id"], job["type"], job["site_id"], job["attempts"])
+    with jobs.Lease(job, worker_id) as lease:
+        try:
+            result = HANDLERS[job["type"]](job, lease)
+        except Exception as e:  # noqa: BLE001 - recorded on the job, then retried
+            log.error("job %s failed: %s", job["_id"], traceback.format_exc())
+            jobs.fail(job, worker_id, f"{type(e).__name__}: {e}", retry=True)
+            return True
+    jobs.finish(job, worker_id, result)
+    log.info("job %s done %s", job["_id"], result)
+    return True
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-schedule", action="store_true")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    worker_id = f"{socket.gethostname()}:{os.getpid()}"
+    ensure_indexes()
+    last_sched = 0.0
+    while True:
+        if not a.no_schedule and time.time() - last_sched > SCHEDULE_EVERY:
+            try:
+                jobs.reap()
+                q = schedule()
+                if q:
+                    log.info("queued %s analysis job(s)", q)
+            except Exception:  # noqa: BLE001
+                log.error("scheduler: %s", traceback.format_exc())
+            last_sched = time.time()
+        did = work_one(worker_id)
+        if a.once:
+            return
+        if not did:
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

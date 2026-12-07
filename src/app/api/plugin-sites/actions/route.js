@@ -6,11 +6,13 @@
 //   { action: "decide", site_id, id, decision: "approved"|"rejected" }
 //                                        → approve or reject a proposed recommendation
 //                                          (linked account or admin; site live, key active)
+//   { action: "analyze", site_id, location_name? } → queue a full analysis now
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
 import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
+import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -52,6 +54,16 @@ export async function POST(req) {
     );
     if (!r.matchedCount) return json({ error: "Recommendation not found or already decided." }, 404);
     return json({ ok: true });
+  }
+  if (action === "analyze") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    if (!siteLiveness(found.site).live) return json({ error: "The plugin on this website is not connected." }, 409);
+    const loc = body.location_name ? String(body.location_name) : null;
+    if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
+    const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
+    return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
   }
   return json({ error: "Unsupported request." }, 400);
 }

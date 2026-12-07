@@ -7,6 +7,7 @@
 import { NextResponse } from "next/server";
 import { bareHost, findKey, keyHosts, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
 import { hostOf, issueSiteCredentials, normalizeSiteUrl, verifyPluginHoldsCode } from "@/lib/plugin/sites";
+import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -43,6 +44,8 @@ export async function POST(req) {
 
   const { site_id, secret } = await issueSiteCredentials({ keyId: key.key_id, siteUrl, meta: body.meta || {} });
   await markKeyUsed(key.key_id);
+  // First full analysis starts on its own (the engine also catches any site it missed).
+  try { await enqueueAnalyze({ site_id, host: bareHost(host) }, { by: "plugin_connect", reason: "first" }); } catch {}
   return NextResponse.json(
     { ok: true, site_id, secret, site_url: siteUrl, key_prefix: key.prefix, expires_at: key.expires_at },
     { headers: { "cache-control": "no-store" } }

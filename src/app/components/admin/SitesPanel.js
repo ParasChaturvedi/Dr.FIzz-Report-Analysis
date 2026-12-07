@@ -170,8 +170,10 @@ function stageLines(d) {
   const runs = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.runs || 0), 0);
   const proposed = rc.items.filter((r) => r.status === "proposed").length;
   return [
-    ["Analyze", s.gsc.status === "ok" && s.crawl.status === "ok" ? "ok" : d.inventory.total ? "warn" : "idle",
-      `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}${s.gsc.status === "ok" ? "Search Console in." : "Search Console not connected."}`],
+    ["Analyze", s.crawl.status === "ok" ? "ok" : ["queued", "running"].includes(d.engine?.job?.status) ? "warn" : d.inventory.total ? "warn" : "idle",
+      s.crawl.status === "ok"
+        ? `${d.analyze.crawl?.pages ?? s.crawl.rows ?? 0} pages crawled, ${d.analyze.technical_issues.length} issues. ${s.gsc.status === "ok" ? "Search Console in." : "Search Console not connected."}`
+        : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${d.shortlist.keyword_set?.items.length || 0} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
     ["Target", runs ? "ok" : "idle", runs ? `${runs} prompt runs stored.` : "No baseline runs yet."],
@@ -180,15 +182,97 @@ function stageLines(d) {
   ];
 }
 
+/* ---------------- analysis (engine job, crawl, keywords) ---------------- */
+const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", rules: "Checking every page", copy: "Writing suggested text" };
+function AnalysisTab({ d, busy, onRun, canRun, onGo }) {
+  const [country, setCountry] = useState("");
+  const job = d.engine?.job;
+  const a = d.analyze;
+  const running = job && ["queued", "running"].includes(job.status);
+  const kw = a.keywords;
+  return (
+    <div className="mt-3 flex flex-col gap-4">
+      <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+        <div className="flex flex-wrap items-center gap-3 justify-between">
+          <div className="min-w-0">
+            <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Full site analysis</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280" }}>Crawls every page from your sitemap, pulls the keywords you rank for, checks every page against fixed rules and turns what it finds into recommendations. It runs on its own when a site connects and then every week.</div>
+          </div>
+          {canRun && (
+            <div className="flex items-center gap-2 flex-wrap">
+              <select value={country} onChange={(e) => setCountry(e.target.value)} aria-label="Target country for keyword data" style={{ ...inputStyle, width: "auto", padding: "8px 10px" }}>
+                <option value="">Country from WordPress settings</option>
+                {(d.engine?.countries || []).map((c) => <option key={c} value={c}>{c}</option>)}
+              </select>
+              <button onClick={() => onRun(country)} disabled={busy || running} style={btn(true)}>{running ? "Analysis running" : busy ? "Starting…" : "Run analysis now"}</button>
+            </div>
+          )}
+        </div>
+        <div className="mt-3" style={{ fontSize: 13.5, color: "#374151" }}>
+          {!job && <span>No analysis has run yet. The engine picks up new sites within a few minutes.</span>}
+          {job?.status === "queued" && <span><Pill tone="warn">Queued</Pill> Waiting for the engine, {when(job.created_at)}.</span>}
+          {job?.status === "running" && <span><Pill tone="warn">Running</Pill> {STEP_LABEL[job.progress?.step] || "Working"}{job.progress?.detail ? `: ${job.progress.detail}` : ""}. This page updates by itself.</span>}
+          {job?.status === "done" && <span><Pill tone="ok">Done</Pill> {when(job.finished_at)}: {job.result?.pages ?? 0} pages checked, {job.result?.findings ?? 0} issues found, {job.result?.new_recommendations ?? 0} new recommendations{job.result?.resolved ? `, ${job.result.resolved} fixed since last time` : ""}.</span>}
+          {job?.status === "failed" && <span><Pill tone="bad">Failed</Pill> {job.error}</span>}
+          {(job?.result?.notes || []).map((n, i) => <div key={i} style={{ fontSize: 12.5, color: "#9A3412", marginTop: 4 }}>{n}</div>)}
+          {job?.result?.dataforseo?.error && <div style={{ fontSize: 12.5, color: "#9A3412", marginTop: 4 }}>{job.result.dataforseo.error}</div>}
+        </div>
+      </div>
+
+      <div>
+        <H>What the crawl found</H>
+        {!a.crawl ? <Empty title="No crawl yet" why={d.sources.crawl.note} /> : a.crawl.status !== "ok" ? <Empty title="The crawl could not run" why={a.crawl.error} /> : (
+          <>
+            <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>
+              {a.crawl.pages} pages read, {a.crawl.failed} failed, {a.crawl.discovery?.sitemaps ?? 0} sitemap file(s), {when(a.crawl.created_at)}. Rules {a.crawl.ruleset_version}.
+              {" "}<button onClick={() => onGo("recommend")} style={{ textDecoration: "underline", color: "#111", fontWeight: 600 }}>See the recommendations</button>
+            </div>
+            {a.crawl.summary.length
+              ? <Table head={["Priority", "Area", "Issue", "Pages", "Examples"]} rows={a.crawl.summary.map((r) => (
+                  <tr key={r.rule_id} style={{ borderTop: "1px solid #F1F1F4" }}>
+                    <td className={td}><Pill tone={r.priority === 1 ? "bad" : r.priority === 2 ? "warn" : "idle"}>P{r.priority}</Pill></td>
+                    <td className={td}>{r.family}</td>
+                    <td className={td}>{r.problem}</td>
+                    <td className={td} style={{ textAlign: "right" }}>{r.count}</td>
+                    <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{r.urls.slice(0, 3).map((u) => <div key={u}><a href={u} target="_blank" rel="noopener noreferrer" style={{ color: "#374151" }}>{u}</a></div>)}</td>
+                  </tr>
+                ))} />
+              : <Empty title="No issues found" why="Every page passed the checks in this ruleset." />}
+          </>
+        )}
+      </div>
+
+      <div>
+        <H>Keywords you rank for</H>
+        {!kw ? <Empty title="No keyword data yet" why={a.keywords_note} /> : (
+          <>
+            <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>Google, {kw.location_name} ({kw.location_source}), from DataForSEO, {when(kw.created_at)}. {kw.total_count != null ? `${kw.total_count} keywords in total, top ${kw.items.length} by volume shown.` : ""}</div>
+            {kw.items.length ? <Table head={["Keyword", "Volume", "Difficulty", "Intent", "Position", "Page"]} rows={kw.items.map((k, i) => (
+              <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td}>{k.keyword}</td>
+                <td className={td} style={{ textAlign: "right" }}>{k.volume ?? ""}</td>
+                <td className={td} style={{ textAlign: "right" }}>{k.difficulty ?? ""}</td>
+                <td className={td}>{k.intent || ""}</td>
+                <td className={td} style={{ textAlign: "right" }}>{k.position ?? ""}</td>
+                <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{k.url ? <a href={k.url} target="_blank" rel="noopener noreferrer" style={{ color: "#374151" }}>{k.url}</a> : ""}</td>
+              </tr>
+            ))} /> : <Empty title="No ranked keywords" why={`DataForSEO has no Google rankings for this site in ${kw.location_name} yet. That is common for new or small sites.`} />}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const [res, setRes] = useState(null);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState("pages");
+  const [tab, setTab] = useState("analysis");
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    setError(""); setRes(null);
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) { setError(""); setRes(null); }
     try {
       const r = await fetch(`/api/plugin-sites/${encodeURIComponent(siteId)}`, { cache: "no-store" });
       const d = await r.json().catch(() => ({}));
@@ -209,6 +293,15 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const decide = async (id, decision) => {
     if (decision === "approved" && !window.confirm("Approve this recommendation? It can then be applied from WordPress.")) return;
     try { await act({ action: "decide", site_id: siteId, id, decision }); load(); } catch (e) { setError(e.message); }
+  };
+  const jobOpen = ["queued", "running"].includes(res?.data?.engine?.job?.status);
+  useEffect(() => {
+    if (!jobOpen) return undefined;
+    const t = setTimeout(() => load(true), 8000);
+    return () => clearTimeout(t);
+  }, [jobOpen, res, load]);
+  const analyze = async (location_name) => {
+    try { await act({ action: "analyze", site_id: siteId, location_name: location_name || undefined }); load(true); } catch (e) { setError(e.message); }
   };
   const renew = async () => { try { await act({ action: "renew", site_id: siteId }); load(); } catch (e) { setError(e.message); } };
   const unlink = async () => {
@@ -241,7 +334,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const d = res.data;
   const inv = d.inventory;
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
-  const tabs = [["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  const tabs = [["analysis", "Analysis"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
@@ -278,6 +371,8 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
             style={{ fontSize: 13, fontWeight: 600, background: tab === k ? "#111" : "transparent", color: tab === k ? "#fff" : "#4B5563" }}>{l}</button>
         ))}
       </div>
+
+      {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} />}
 
       {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (
         <div className="mt-3">
