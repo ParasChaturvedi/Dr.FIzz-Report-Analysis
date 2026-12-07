@@ -89,7 +89,9 @@ export async function GET(req) {
   if (section === "overview") {
     const day = new Date(Date.now() - 86400000), week = new Date(Date.now() - 7 * 86400000);
     const [users, admins, newWeek, active1, active7, events7, sites] = await Promise.all([
-      uc.countDocuments({}), uc.countDocuments({ role: "admin" }), uc.countDocuments({ createdAt: { $gte: week } }),
+      uc.countDocuments({}),
+      uc.find({}, { projection: { email: 1, role: 1 } }).toArray().then((all) => all.filter((u) => u.role === "admin" || isKeyAdmin(u)).length),
+      uc.countDocuments({ createdAt: { $gte: week } }),
       ac.distinct("userId", { at: { $gte: day }, userId: { $ne: null } }), ac.distinct("userId", { at: { $gte: week }, userId: { $ne: null } }),
       ac.countDocuments({ at: { $gte: week } }), siteRows(),
     ]);
@@ -112,8 +114,8 @@ export async function GET(req) {
     const users = await uc.find(filter, { projection: { passwordHash: 0, passwordSalt: 0 } }).sort({ createdAt: -1 }).limit(1000).toArray();
     const counts = Object.fromEntries((await ac.aggregate([{ $group: { _id: "$userId", n: { $sum: 1 }, last: { $max: "$at" } } }]).toArray()).map((r) => [String(r._id), r]));
     const sites = await (await getCollection("plugin_sites")).find({ linked_user_id: { $ne: null } }, { projection: { linked_user_id: 1, host: 1 } }).toArray();
-    return json({ ok: true, users: users.map((u) => ({
-      ...publicUser(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled, created_by: u.created_by || null,
+    return json({ ok: true, me: String(a.user._id), users: users.map((u) => ({
+      ...publicUser(u), key_admin: isKeyAdmin(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled, created_by: u.created_by || null,
       events: counts[String(u._id)]?.n || 0, last_active: counts[String(u._id)]?.last || null,
       sites: sites.filter((s) => s.linked_user_id === String(u._id)).map((s) => s.host),
     })) });

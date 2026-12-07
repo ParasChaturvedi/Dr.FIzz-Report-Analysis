@@ -143,12 +143,13 @@ function UserDetail({ id, back, onOpenSite }) {
 
 function Users({ onOpenSite, openUser, setOpenUser }) {
   const [list, setList] = useState(null);
+  const [me, setMe] = useState(null);
   const [q, setQ] = useState("");
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState(null); // create: { email, name, role, credits }
   const [edit, setEdit] = useState(null); // { id, name, role, credits }
-  const load = useCallback(() => call("GET", { section: "users", q }).then((d) => setList(d.users)).catch((e) => setMsg(e.message)), [q]);
+  const load = useCallback(() => call("GET", { section: "users", q }).then((d) => { setList(d.users); setMe(d.me); }).catch((e) => setMsg(e.message)), [q]);
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t); }, [load]);
   const run = async (payload, done) => {
     setBusy(true); setMsg("");
@@ -183,7 +184,7 @@ function Users({ onOpenSite, openUser, setOpenUser }) {
                 <td className={td}><select value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value })} style={inputStyle}><option value="user">user</option><option value="admin">admin</option></select></td>
                 <td className={td}><input type="number" min="0" value={edit.credits} onChange={(e) => setEdit({ ...edit, credits: e.target.value })} style={{ ...inputStyle, width: 90 }} /></td>
               </> : <>
-                <td className={td}><Pill tone={u.role === "admin" ? "info" : "idle"}>{u.role}</Pill></td>
+                <td className={td}><Pill tone={u.role === "admin" || u.key_admin ? "info" : "idle"}>{u.role === "admin" ? "admin" : u.key_admin ? "key admin" : "user"}</Pill>{u.id === me && <div style={{ fontSize: 11.5, color: "#6B7280", marginTop: 2 }}>you</div>}</td>
                 <td className={td}>{u.role === "admin" ? "unlimited" : u.credits}</td>
               </>}
               <td className={td}>{u.provider}</td>
@@ -199,8 +200,8 @@ function Users({ onOpenSite, openUser, setOpenUser }) {
                     <button onClick={() => setEdit(null)} style={btn(false)}>Cancel</button>
                   </> : <>
                     <button onClick={() => setEdit({ id: u.id, role: u.role, credits: String(u.credits ?? ""), name: u.name })} style={btn(false)}>Edit</button>
-                    <button disabled={busy} onClick={() => run({ op: "user_update", id: u.id, disabled: !u.disabled }, () => `${u.email} ${u.disabled ? "enabled" : "disabled and signed out"}.`)} style={btn(false)}>{u.disabled ? "Enable" : "Disable"}</button>
-                    <button disabled={busy} onClick={() => window.confirm(`Delete the account ${u.email}? Their sessions end and their websites are unlinked. Their activity log is kept. This cannot be undone.`) && run({ op: "user_delete", id: u.id }, (r) => `${u.email} deleted, ${r.unlinked} website(s) unlinked.`)} style={btn(false, true)}>Delete</button>
+                    {u.id !== me && <><button disabled={busy} onClick={() => run({ op: "user_update", id: u.id, disabled: !u.disabled }, () => `${u.email} ${u.disabled ? "enabled" : "disabled and signed out"}.`)} style={btn(false)}>{u.disabled ? "Enable" : "Disable"}</button>
+                    <button disabled={busy} onClick={() => window.confirm(`Delete the account ${u.email}? Their sessions end and their websites are unlinked. Their activity log is kept. This cannot be undone.`) && run({ op: "user_delete", id: u.id }, (r) => `${u.email} deleted, ${r.unlinked} website(s) unlinked.`)} style={btn(false, true)}>Delete</button></>}
                   </>}
                 </div>
               </td>
