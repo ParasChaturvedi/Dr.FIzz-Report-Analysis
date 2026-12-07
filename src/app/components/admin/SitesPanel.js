@@ -211,7 +211,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
         <div className="min-w-0">
           <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Google Search Console and GA4</div>
           <div style={{ fontSize: 12.5, color: "#6B7280" }}>
-            {g.status === "not_connected" ? "Connect the Google account that has this website in Search Console and GA4. DoctorFizz only reads data, and pulls it again every week." :
+            {g.status === "not_connected" ? "Connect the Google account that has this website in Search Console and GA4. DoctorFizz reads the data every week, and resubmits your sitemap to Google when pages change." :
               g.status === "choose_property" ? `Connected as ${g.email || "your Google account"}. Choose this website's properties.` :
               `Connected as ${g.email || "Google"}. Search Console: ${g.gsc_property || "not chosen"}. GA4: ${g.ga4_name || g.ga4_property || "not chosen"}. Last pull ${when(g.last_pull_at)}.`}
           </div>
@@ -221,6 +221,9 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
             {g.status === "not_connected" && <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={{ ...btn(true), textDecoration: "none" }}>Connect Google</a>}
             {g.status === "connected" && !props && <>
               <button disabled={working} onClick={() => run({ action: "google_pull", site_id: siteId }, pullText)} style={btn(true)}>{working ? "Pulling…" : "Pull data now"}</button>
+              {g.can_manage
+                ? <button disabled={working || !g.gsc_property} onClick={() => run({ action: "google_sitemaps", site_id: siteId }, (r) => `Sitemap sent to Google: ${(r.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : `failed (${x.error})`}`).join(", ")}.`)} style={btn(false)}>Resubmit sitemap</button>
+                : <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={{ ...btn(false), textDecoration: "none" }} title="One Google click so DoctorFizz can resubmit your sitemap when pages change">Allow sitemap resubmit</a>}
               <button disabled={working} onClick={() => act({ action: "google_properties", site_id: siteId }).then((p) => { setProps(p); setPick({ gsc: g.gsc_property || "", ga4: g.ga4_property || "" }); }).catch((e) => setMsg(e.message))} style={btn(false)}>Change properties</button>
             </>}
             {g.status !== "not_connected" && <button disabled={working} onClick={() => window.confirm("Disconnect Google from this website? Stored Google data stays; new pulls stop.") && run({ action: "google_disconnect", site_id: siteId }, () => "Google disconnected.")} style={btn(false)}>Disconnect</button>}
@@ -246,6 +249,9 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
         </div>
       )}
       {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
+      {g.last_sitemap_submit && !msg && <div className="mt-2" style={{ fontSize: 12.5, color: "#6B7280" }}>
+        Sitemap last sent to Google {when(g.last_sitemap_submit.at)} ({g.last_sitemap_submit.reason === "auto" ? "automatically, after pages changed" : "by hand"}): {(g.last_sitemap_submit.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : "failed"}`).join(", ")}.
+      </div>}
       {g.last_pull && !msg && [g.last_pull.gsc, g.last_pull.ga4].filter((x) => x && x.status !== "ok").map((x, i) => <div key={i} className="mt-2" style={{ fontSize: 12.5, color: "#9A3412" }}>{x.error}</div>)}
 
       {gd.gsc && (

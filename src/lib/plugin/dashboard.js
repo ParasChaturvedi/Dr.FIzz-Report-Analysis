@@ -207,6 +207,8 @@ export async function buildDashboard(site, key) {
       status: gconn.status, email: gconn.google_email || null, gsc_property: gconn.gsc_property || null,
       ga4_property: gconn.ga4_property || null, ga4_name: gconn.ga4_name || null,
       last_pull_at: iso(gconn.last_pull_at), last_pull: gconn.last_pull || null,
+      can_manage: String(gconn.scope || "").split(/\s+/).includes("https://www.googleapis.com/auth/webmasters"),
+      last_sitemap_submit: gconn.last_sitemap_submit ? { ...gconn.last_sitemap_submit, at: iso(gconn.last_sitemap_submit.at) } : null,
     } : { status: "not_connected" },
     google_data: {
       gsc: gsc && gsc.status === "ok" ? { window: gsc.window, property: gsc.property, totals: gsc.totals, top_queries: (gsc.top_queries || []).slice(0, 150), top_pages: (gsc.top_pages || []).slice(0, 60) } : null,
@@ -216,7 +218,7 @@ export async function buildDashboard(site, key) {
     capabilities: {
       analysis: true,
       google_connect: true,
-      sitemap_resubmit: false,
+      sitemap_resubmit: true,
       csv_upload: false,
       shortlist_editing: true,
       manual_change_log: false,

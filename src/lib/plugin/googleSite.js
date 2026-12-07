@@ -4,8 +4,10 @@
 // every week with nobody logged in. Pulls run here, on the server that holds the
 // Google client secret; the engine triggers the weekly pull (engine secret).
 //
-// Scopes are the ones the app already asks for (read only): Search Console +
-// Analytics. Nothing here writes to Google.
+// Scopes: Analytics read only, Search Console with manage access. The only write
+// to Google is resubmitting the site's own sitemaps (automatic after WordPress
+// pages change, or from the button). Connections made before this keep working
+// read only until the user allows the extra access.
 import { google } from "googleapis";
 import { getOAuthClient } from "@/lib/googleOAuth";
 import { encryptJson, decryptJson } from "@/lib/tokenStore";
@@ -14,9 +16,11 @@ import { bareHost } from "@/lib/plugin/apiKeys";
 
 export const GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/analytics.readonly",
-  "https://www.googleapis.com/auth/webmasters.readonly",
+  "https://www.googleapis.com/auth/webmasters",
   "openid", "email", "profile",
 ];
+export const WRITE_SCOPE = "https://www.googleapis.com/auth/webmasters";
+export const canWrite = (conn) => String(conn?.scope || "").split(/\s+/).includes(WRITE_SCOPE);
 const connCol = () => getCollection("ve_connections");
 const AI_SOURCES = ["chatgpt.com", "chat.openai.com", "perplexity.ai", "gemini.google.com", "copilot.microsoft.com", "claude.ai"];
 
@@ -30,11 +34,15 @@ export async function saveGoogleTokens(siteId, tokens, email, by) {
   const c = await connCol();
   if (!c) return { error: "DB unavailable" };
   const now = new Date();
+  // Same Google account connecting again (for example to allow sitemap resubmit): keep the chosen properties.
+  const prev = await c.findOne({ site_id: siteId, provider: "google", status: "connected" }, { sort: { updated_at: -1 } });
+  const keep = prev && email && prev.google_email === email ? prev : null;
   await c.updateMany({ site_id: siteId, provider: "google", status: { $in: ["choose_property", "connected"] } }, { $set: { status: "replaced", updated_at: now } });
   await c.insertOne({
-    site_id: siteId, provider: "google", status: "choose_property",
+    site_id: siteId, provider: "google", status: keep ? "connected" : "choose_property",
     token_enc: encryptJson({ refresh_token: tokens.refresh_token }), scope: tokens.scope || null,
-    google_email: email || null, gsc_property: null, ga4_property: null, ga4_name: null,
+    google_email: email || null, gsc_property: keep?.gsc_property || null, ga4_property: keep?.ga4_property || null, ga4_name: keep?.ga4_name || null,
+    last_sitemap_submit: keep?.last_sitemap_submit || null,
     connected_by: by || null, created_at: now, updated_at: now,
   });
   return { ok: true };
@@ -244,8 +252,44 @@ export async function pullGoogle(site, conn) {
     await (await getCollection("ve_ga4_snapshots")).insertOne(doc);
     out.ga4 = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null };
   }
+  // Resubmit sitemaps on their own when WordPress pages changed since the last submit.
+  if (conn.gsc_property && canWrite(conn)) {
+    try {
+      const last = conn.last_sitemap_submit?.at ? new Date(conn.last_sitemap_submit.at) : null;
+      const changedAt = site.last_inventory?.completed_at ? new Date(site.last_inventory.completed_at) : null;
+      if (!last || (changedAt && changedAt > last)) out.sitemaps = await resubmitSitemaps(site, conn, "auto");
+    } catch (e) {
+      out.sitemaps = { error: String(e?.message || e).slice(0, 200) };
+    }
+  }
   await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_pull_at: new Date(), last_pull: out } });
   return out;
+}
+
+// Resubmit the site's sitemaps to Search Console: the ones already in Search
+// Console, or the ones the crawl found if none are there yet.
+export async function resubmitSitemaps(site, conn, reason = "manual") {
+  if (!canWrite(conn)) return { error: "Allow DoctorFizz to manage Search Console first (one Google click)." };
+  const sc = google.searchconsole({ version: "v1", auth: authFor(conn) });
+  const listed = ((await sc.sitemaps.list({ siteUrl: conn.gsc_property })).data.sitemap || []).map((x) => x.path).filter(Boolean);
+  let paths = listed;
+  if (!paths.length) {
+    const crawl = await (await getCollection("ve_crawls")).findOne({ site_id: site.site_id, status: "ok" }, { sort: { created_at: -1 }, projection: { discovery: 1 } });
+    paths = (crawl?.discovery?.sitemaps || []).map((x) => (typeof x === "string" ? x : x?.url)).filter(Boolean);
+  }
+  if (!paths.length) return { error: "No sitemap was found for this site (Search Console has none and the crawl found none)." };
+  const results = [];
+  for (const path of [...new Set(paths)].slice(0, 10)) {
+    try {
+      await sc.sitemaps.submit({ siteUrl: conn.gsc_property, feedpath: path });
+      results.push({ path, ok: true });
+    } catch (e) {
+      results.push({ path, ok: false, error: String(e?.message || e).slice(0, 160) });
+    }
+  }
+  const rec = { at: new Date(), reason, results };
+  await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_sitemap_submit: rec } });
+  return rec;
 }
 
 // Search Console URL Inspection: Google's own index verdict for each real page.

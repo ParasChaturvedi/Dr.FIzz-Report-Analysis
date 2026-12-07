@@ -17,7 +17,7 @@ import { keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
-import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, selectGoogleProperties } from "@/lib/plugin/googleSite";
+import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -104,6 +104,11 @@ export async function POST(req) {
         const r = await selectGoogleProperties(sid, { gsc_property: gsc, ga4_property: ga4, ga4_name: ga?.name || null });
         if (r.error) return json({ error: r.error }, 400);
         return json({ ok: true, pull: await pullGoogle(found.site, await getGoogleConn(sid)) });
+      }
+      if (action === "google_sitemaps") {
+        if (!conn.gsc_property) return json({ error: "Choose the Search Console property first." }, 409);
+        const r = await resubmitSitemaps(found.site, conn, "manual");
+        return r.error ? json({ error: r.error }, 409) : json({ ok: true, ...r });
       }
       if (action === "google_pull") {
         if (conn.status !== "connected") return json({ error: "Choose the Search Console and GA4 properties first." }, 409);
