@@ -12,4 +12,4 @@ node_modules/
 .git/
 
 # Python engine runs on the VPS, not Vercel
-engine/
+/engine/
