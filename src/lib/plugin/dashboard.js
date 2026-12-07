@@ -8,6 +8,7 @@
 import { getCollection } from "@/lib/cache/mongo";
 import { inventoryCol } from "@/lib/plugin/sites";
 import { bareHost } from "@/lib/plugin/apiKeys";
+import { getBudget } from "@/lib/plugin/budget";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -96,7 +97,7 @@ export async function buildDashboard(site, key) {
     gsc: sourceStatus(conn("google"), gsc, "Google Search Console", "Not connected for this site, so no Search Console data is shown."),
     ga4: sourceStatus(conn("google"), ga4, "GA4", "Not connected for this site, so no GA4 data is shown."),
     bing: sourceStatus(conn("bing"), bing, "Bing Webmaster Tools", "Not connected for this site, so no Bing data is shown."),
-    dataforseo: sourceStatus(conn("dataforseo"), await latest(VE.keywordSets, siteId), "DataForSEO", "Keyword volumes, difficulty and SERP data come from DataForSEO once its monthly cost cap is set."),
+    dataforseo: sourceStatus(conn("dataforseo"), await latest(VE.keywordSets, siteId), "DataForSEO", "Keyword volumes, difficulty and SERP data appear here after the first DataForSEO pull. A monthly cost cap applies."),
     crawl: crawl && (crawl.status === "error" || crawl.status === "blocked")
       ? { status: "error", last_pulled_at: iso(crawl.created_at), rows: null, note: `The crawl ${crawl.status === "blocked" ? "was blocked" : "failed"}: ${crawl.error || "no detail"}. Its results are not used.` }
       : crawl
@@ -160,7 +161,7 @@ export async function buildDashboard(site, key) {
     our_position: r.our_position ?? null, cited_urls: (r.cited_urls || []).slice(0, 20), brands_named: (r.brands_named || []).slice(0, 20),
     answer_excerpt: r.answer ? String(r.answer).slice(0, 600) : null,
   }));
-  const budget = conn("dataforseo");
+  const budget = await getBudget(site.host);
 
   return {
     generated_at: new Date().toISOString(),
@@ -181,9 +182,13 @@ export async function buildDashboard(site, key) {
     },
     limits: {
       cost_cap_usd: budget?.cost_cap_usd ?? null,
+      cap_is_default: !!budget?.is_default,
       spent_usd: budget?.spent_usd ?? null,
+      month: budget?.month || null,
       capped: !!budget?.capped,
-      note: budget?.cost_cap_usd != null ? null : "No DataForSEO cost cap is set yet, so jobs that need paid data do not run.",
+      note: budget?.capped
+        ? "This month's DataForSEO limit (USD " + budget.cost_cap_usd + ") is reached, so paid keyword, ranking and AI answer checks are paused until next month."
+        : null,
     },
     inventory,
     analyze: {

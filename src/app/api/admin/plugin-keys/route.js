@@ -9,11 +9,13 @@
 //   { action: "delete", key_id }                          → sites closed, key removed
 //   { action: "unlink_site", site_id }                    → account link removed
 //   { action: "dismiss_renewal", id }
+//   { action: "set_cap", host, cost_cap_usd }             → DataForSEO monthly cap for a website
 // Key admin only (PLUGIN_KEY_ADMINS).
 import { NextResponse } from "next/server";
 import { DURATION_UNITS, MAX_KEY_WEBSITES, bareHost, createApiKey, extendApiKey, keyHosts, keyState, keysCol, publicKey, requireKeyAdmin } from "@/lib/plugin/apiKeys";
 import { hostOf, normalizeSiteUrl, publicSite, revokeSites, sitesCol } from "@/lib/plugin/sites";
 import { renewalsCol } from "@/lib/plugin/access";
+import { getBudgets, setCap } from "@/lib/plugin/budget";
 
 const escapeRe = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const hostQuery = (h) => ({ $regex: `^(www\\.)?${escapeRe(bareHost(h))}$`, $options: "i" });
@@ -73,8 +75,9 @@ export async function GET(req) {
   if (!kc || !sc) return json({ error: "DB unavailable" }, 503);
   const keys = await kc.find({}).sort({ created_at: -1 }).limit(1000).toArray();
   const sites = await sc.find({ key_id: { $in: keys.map((k) => k.key_id) } }).sort({ connected_at: -1 }).toArray();
+  const budgets = await getBudgets(sites.map((s) => s.host));
   const byKey = {};
-  for (const s of sites) (byKey[s.key_id] ||= []).push(publicSite(s));
+  for (const s of sites) (byKey[s.key_id] ||= []).push({ ...publicSite(s), budget: budgets.get(bareHost(s.host || "")) || null });
   const out = keys.map((k) => {
     const list = byKey[k.key_id] || [];
     return { ...publicKey(k), connected: list.some((s) => s.status === "connected"), sites: list };
@@ -199,6 +202,11 @@ export async function POST(req) {
       if (rc) await rc.updateMany({ key_id: doc.key_id, status: "open" }, { $set: { status: "done", done_at: new Date(), done_by: a.user.email } });
     }
     return json({ ok: true, removed, sites_disconnected: disconnected });
+  }
+
+  if (body.action === "set_cap") {
+    const r = await setCap(String(body.host || ""), body.cost_cap_usd, a.user.email);
+    return r.ok ? json({ ok: true }) : json({ error: r.error }, 400);
   }
 
   // Delete a key for good: its sites are disconnected and unlinked first.

@@ -181,6 +181,16 @@ export default function PluginKeysPanel({ onClose, onOpenSite }) {
     setBusy("");
   };
 
+  // DataForSEO monthly cap for one website (default 25 USD until changed).
+  const editCap = async (s) => {
+    const cur = s.budget?.cost_cap_usd ?? 10;
+    const v = window.prompt(`Monthly DataForSEO limit for ${s.host} in USD (0 to 1000). Paid checks pause for the rest of the month once it is reached.`, String(cur));
+    if (v == null) return;
+    setBusy(s.site_id);
+    try { await post({ action: "set_cap", host: s.host, cost_cap_usd: Number(v) }); load(); } catch (err) { setError(err.message); }
+    setBusy("");
+  };
+
   const dismissRenewal = async (r) => {
     setBusy(r.id);
     try { await post({ action: "dismiss_renewal", id: r.id }); load(); } catch (err) { setError(err.message); }
@@ -369,7 +379,7 @@ export default function PluginKeysPanel({ onClose, onOpenSite }) {
                       )}
                       {k.sites.length > 0 && (
                         <div className="overflow-x-auto">
-                        <table className="w-full" style={{ fontSize: 13, borderCollapse: "collapse", minWidth: 640 }}>
+                        <table className="w-full" style={{ fontSize: 13, borderCollapse: "collapse", minWidth: 960 }}>
                           <thead><tr style={{ color: "#6B7280", textAlign: "left" }}>
                             <th className="px-4 py-2 font-medium">Connected site</th>
                             <th className="px-2 py-2 font-medium">Status</th>
@@ -377,6 +387,7 @@ export default function PluginKeysPanel({ onClose, onOpenSite }) {
                             <th className="px-2 py-2 font-medium">Last seen</th>
                             <th className="px-2 py-2 font-medium">WP / plugin</th>
                             <th className="px-2 py-2 font-medium">Linked account</th>
+                            <th className="px-2 py-2 font-medium">DataForSEO spend</th>
                             <th className="px-4 py-2" />
                           </tr></thead>
                           <tbody>
@@ -388,6 +399,16 @@ export default function PluginKeysPanel({ onClose, onOpenSite }) {
                                 <td className="px-2 py-2.5" style={{ color: "#374151" }}>{fmtWhen(s.last_seen_at)}</td>
                                 <td className="px-2 py-2.5" style={{ color: "#6B7280" }}>{[s.meta?.wp_version, s.meta?.plugin_version].filter(Boolean).join(" / ") || "—"}</td>
                                 <td className="px-2 py-2.5" style={{ color: "#374151" }}>{s.linked_email || <span style={{ color: "#9CA3AF" }}>not linked</span>}</td>
+                                <td className="px-2 py-2.5 whitespace-nowrap" style={{ color: "#374151" }}>
+                                  {s.budget ? (
+                                    <>
+                                      <span style={{ color: s.budget.capped ? "#B91C1C" : "#111", fontWeight: 600 }}>${s.budget.spent_usd.toFixed(2)}</span>
+                                      <span style={{ color: "#6B7280" }}> of ${s.budget.cost_cap_usd} this month{s.budget.is_default ? " (default cap)" : ""}</span>
+                                      <button onClick={() => editCap(s)} disabled={busy === s.site_id} className="ml-2 underline" style={{ fontSize: 12, color: "#374151" }}>Edit cap</button>
+                                      <div style={{ fontSize: 12, color: "#6B7280" }}>Total so far: <b style={{ color: "#111" }}>${s.budget.total_spent_usd.toFixed(2)}</b>{s.budget.capped ? <span style={{ color: "#B91C1C" }}> · limit reached, paid checks paused</span> : null}</div>
+                                    </>
+                                  ) : <span style={{ color: "#9CA3AF" }}>not available</span>}
+                                </td>
                                 <td className="px-4 py-2.5 text-right whitespace-nowrap">
                                   {onOpenSite && (
                                     <button onClick={() => onOpenSite(s.site_id)} className="rounded-lg px-3 py-1 mr-2 hover:bg-[#F3F4F6]" style={{ fontSize: 12.5, color: "#111", fontWeight: 600, border: "1px solid #E5E7EB" }}>
