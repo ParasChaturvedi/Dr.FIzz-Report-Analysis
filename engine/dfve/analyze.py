@@ -4,14 +4,16 @@ recommendations. Runs on its own when a site connects and every week after."""
 from __future__ import annotations
 
 import json
+import logging
 import re
+import traceback
 from datetime import datetime, timezone
 
 from bson import ObjectId
 
 from datetime import timedelta
 
-from . import budget, config, copywriter, crawl, dataforseo, google_pull, profile, rules, signals
+from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, profile, rules, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -153,6 +155,32 @@ def run(job: dict, lease) -> dict:
         # Bing crawl issues come from their own call: when it failed (or the snapshot is a CSV upload) they were not checked.
         if bing_snap and not isinstance(bing_snap.get("crawl_issues"), list):
             unchecked_rules.add("bing.crawl_issue")
+    # 3c. rule families (dfve/families/*): each runs on its own; one that fails adds a note and changes nothing else.
+    fam = {"findings": [], "status": {}, "checked": {}, "notes": []}
+    family_names: set = set()
+    ctx = None
+    if c["status"] == "ok":
+        lease.progress("families", "rule families")
+        try:
+            mods, load_notes = families.discover()
+            family_names = {n for n, _ in mods}
+            ctx = families.build_ctx(site, c, crawl_id=crawl_id, keywords=keywords, gsc=gsc_snap, ga4=ga4_snap,
+                                     bing=bing_snap, inventory=inv_items)
+            fam = families.run_families(ctx, mods)
+            fam["notes"] = load_notes + fam["notes"]
+        except Exception as e:  # noqa: BLE001 - the families must never stop the core analysis
+            logging.getLogger("dfve").error("families failed: %s", traceback.format_exc())
+            fam["notes"].append(f"Rule families were not run ({type(e).__name__}).")
+        notes += fam["notes"]
+    core_findings = findings
+    findings = findings + fam["findings"]
+    # 3d. spec 5.10: every rec carries its query or prompt and the winning competitor source (filled from stored data only).
+    if ctx is not None:
+        try:
+            notes += families.enrich(findings, ctx)
+        except Exception as e:  # noqa: BLE001 - enrichment is extra context and must never stop the analysis
+            logging.getLogger("dfve").error("rec enrichment failed: %s", traceback.format_exc())
+            notes.append(f"Rec enrichment was not run ({type(e).__name__}).")
     t = _now()
     if findings:
         col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
@@ -165,16 +193,22 @@ def run(job: dict, lease) -> dict:
         "sitemap_files": list((c.get("discovery") or {}).get("sitemaps") or [])[:50],
         "crawl_notes": list((c.get("discovery") or {}).get("notes") or [])[:20],
         "blog_inventory": {"count": len(c.get("blog_inventory") or []), "items": (c.get("blog_inventory") or [])[:500]},
-        "issues": rules.summary(findings), "job_id": str(job["_id"]),
+        "issues": rules.summary(findings), "families": fam["status"], "job_id": str(job["_id"]),
     })
 
     # 4. recommendations: new ones only; open ones that no longer fire are resolved
     rc = col("ve_recommendations")
-    existing = {(r["rule_id"], r["url"]): r for r in rc.find({"site_id": site_id, "status": {"$in": ["proposed", "approved", "rejected"]}})}
-    fired = {(f["rule_id"], f["url"]) for f in findings}
+    existing = {families.rec_key(r): r for r in rc.find({"site_id": site_id, "status": {"$in": ["proposed", "approved", "rejected"]}})}
+    fired = {families.rec_key(f) for f in findings} | set(fam.get("fired") or ())
     resolved = 0
     if c["status"] == "ok":
         for key, r in existing.items():
+            if r.get("rule_family") or (r.get("rule_id") or "").split(".")[0] in family_names:
+                # A family rec: resolved only when its family ran fine this time and checked that rule.
+                if families.can_resolve(r, fam) and r["status"] == "proposed" and key not in fired:
+                    rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id)}})
+                    resolved += 1
+                continue
             data_rule = r["rule_id"].split(".")[0] + "." in {"gsc.", "ga4.", "wp.", "bing."}
             if data_rule and r["rule_id"].split(".")[0] + "." not in checked:
                 continue  # that data did not come in this run, so it says nothing about the fix
@@ -185,20 +219,42 @@ def run(job: dict, lease) -> dict:
             if r["status"] == "proposed" and key not in fired:
                 rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id)}})
                 resolved += 1
-    new = [f for f in findings if (f["rule_id"], f["url"]) not in existing][:300]
+    # Open recs that fired again get this run's enrichment (query and competitor source), only where the rec had none of its own.
+    by_key = {families.rec_key(f): f for f in findings if f.get("enrichment")}
+    for key, r in existing.items():
+        f = by_key.get(key)
+        if not f:
+            continue
+        before, now = set((r.get("enrichment") or {}).get("fields") or []), list(f["enrichment"]["fields"])
+        upd = {k: f[k] for k in now if (not r.get(k) or k in before) and r.get(k) != f[k]}
+        upd.update({k: None for k in before - set(now)})  # a value this step filled before and can no longer back up
+        enr = {**f["enrichment"], "fields": [k for k in now if k in upd or k in before or not r.get(k)]}
+        if upd or r.get("enrichment") != enr:
+            rc.update_one({"_id": r["_id"]}, {"$set": {**upd, "enrichment": enr}})
+    # Family recs whose identity leaves out some fields (key_ignores, e.g. one citation gap rec per prompt): a proposed rec
+    # that fired again takes this run's page, winning source, text and evidence, so it never shows last week's source.
+    fresh = {families.rec_key(f): f for f in fam["findings"] if f.get("key_ignores")}
+    for key, r in existing.items():
+        f = fresh.get(key)
+        if not f or r["status"] != "proposed":
+            continue
+        upd = {k: f.get(k) for k in ("url", "query", "prompt_id", "competitor_source", "problem", "fix", "evidence", "priority")
+               if r.get(k) != f.get(k)}
+        if upd:
+            rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {**upd, "ruleset_version": rv, "updated_at": t}})
+    # Core rules and rule families each get their own cap, so a busy core run never hides family recs.
+    new = ([f for f in core_findings if families.rec_key(f) not in existing][:300]
+           + [f for f in fam["findings"] if families.rec_key(f) not in existing][:300])
 
     inv = inventory_map(site)
     by_url = {(p.get("final_url") or p["url"]): p for p in pages}
-    want = []
-    for i, f in enumerate(new):
-        if f["apply_field"] and len(want) < 60:
-            p = by_url.get(f["url"]) or {}
-            want.append({"key": str(i), "field": f["apply_field"], "url": f["url"], "title": p.get("title"),
-                         "meta": p.get("meta_description"), "h1": (p.get("h1") or [None])[0],
-                         "excerpt": " ".join((p.get("h2") or [])[:6]), "keyword": f["evidence"]["metrics"].get("keyword")})
+    # Suggested copy (5.11): titles and descriptions as before, plus answer-first intros, FAQ blocks and link anchors.
+    want = copywriter.select([it for it in (copywriter.build_item(str(i), f, by_url.get(f["url"]) or {}, pages)
+                                            for i, f in enumerate(new)) if it])
+    kinds = {str(it["key"]): copywriter.item_kind(it) for it in want}
     copy, copy_note = ({}, None)
     if want:
-        lease.progress("copy", f"writing {len(want)} suggested titles and descriptions")
+        lease.progress("copy", f"writing {len(want)} suggested copy items")
         copy, copy_note = copywriter.write(want)
     if copy_note:
         notes.append(copy_note)
@@ -211,8 +267,14 @@ def run(job: dict, lease) -> dict:
             "site_id": site_id, "crawl_id": str(crawl_id), "ruleset_version": rv, "rule_id": f["rule_id"], "family": f["family"],
             "priority": f["priority"], "url": f["url"], "post_id": item.get("id") if item else None,
             "problem": f["problem"], "evidence": f["evidence"], "fix": f["fix"], "copy": text,
+            "copy_kind": kinds.get(str(i)) if text else None,
             "apply": {"field": f["apply_field"], "value": text} if (f["apply_field"] and text and item) else None,
             "status": "proposed", "created_at": t, "source": "engine",
+            # Optional rec fields (spec 5.10); None for the core rules.
+            "query": f.get("query"), "prompt_id": f.get("prompt_id"), "competitor_source": f.get("competitor_source"),
+            **({"rule_family": f["rule_family"]} if f.get("rule_family") else {}),
+            **({"key_ignores": list(f["key_ignores"])} if f.get("key_ignores") else {}),
+            **({"enrichment": f["enrichment"]} if f.get("enrichment") else {}),
         })
     if docs:
         rc.insert_many(docs)
@@ -224,4 +286,5 @@ def run(job: dict, lease) -> dict:
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
-            "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv}
+            "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,
+            "families": fam["status"], "family_findings": len(fam["findings"])}

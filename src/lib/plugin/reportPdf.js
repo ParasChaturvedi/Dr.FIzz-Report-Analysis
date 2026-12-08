@@ -1,0 +1,285 @@
+// src/lib/plugin/reportPdf.js
+// Recommendations + weekly report PDF for one connected website (spec 5.13).
+// Input is the payload from buildDashboard(), so the PDF shows exactly what the
+// My Website page shows: stored data only. A section with no data says so; the
+// written summary is printed only when the engine stored one. The only
+// arithmetic here is the difference between two stored weekly values.
+// Uses jsPDF (pure JS, built-in fonts, no file system), so it runs on the
+// Vercel Node runtime without extra bundling config.
+import { jsPDF } from "jspdf";
+
+const RUST = [195, 83, 40];
+const INK = [17, 17, 17];
+const MUTED = [107, 114, 128];
+const LINE = [229, 231, 235];
+const M = 44; // page margin (pt)
+
+// Built-in PDF fonts cover Latin-1 only. Dashes and smart punctuation are
+// rewritten (no em or en dashes in output); anything else outside Latin-1
+// becomes "?" so nothing is silently dropped.
+export function pdfText(v) {
+  return String(v ?? "")
+    .replace(/(\d)\s*[\u2013\u2014]\s*(\d)/g, "$1 to $2")
+    .replace(/\s*[\u2013\u2014\u2015\u2212]\s*/g, ", ")
+    .replace(/[\u2018\u2019\u201A\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/\u2026/g, "...")
+    .replace(/[\u00A0\u2007\u202F]/g, " ")
+    .replace(/[\u2022\u25CF]/g, "-")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/[^\n\x20-\x7E\u00A1-\u00FF]/g, "?");
+}
+
+const fmtDate = (d) => {
+  if (!d) return "unknown";
+  const t = new Date(d);
+  return Number.isNaN(t.getTime()) ? "unknown" : t.toISOString().slice(0, 10);
+};
+const pct = (v) => (v == null ? "no data" : `${Math.round(v * 1000) / 10}%`);
+const num = (v) => (v == null ? "no data" : String(v));
+
+// Difference between this week and last week for one stored field.
+// rate=true shows percentage points. Returns "" when either side is missing.
+export function delta(cur, prev, field, { rate = false, lowerIsBetter = false } = {}) {
+  const a = cur?.[field], b = prev?.[field];
+  if (typeof a !== "number" || typeof b !== "number") return "";
+  const d = rate ? Math.round((a - b) * 1000) / 10 : Math.round((a - b) * 10) / 10;
+  if (d === 0) return "no change";
+  const better = lowerIsBetter ? d < 0 : d > 0;
+  return `${d > 0 ? "+" : ""}${d}${rate ? " pts" : ""} (${better ? "better" : "worse"})`;
+}
+
+const evText = (v) => {
+  if (Array.isArray(v)) return v.slice(0, 8).map((x) => (x && typeof x === "object" ? x.keyword || x.prompt || x.url || JSON.stringify(x) : String(x))).join("; ") + (v.length > 8 ? ` and ${v.length - 8} more` : "");
+  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${x && typeof x === "object" ? JSON.stringify(x) : x}`).join(", ");
+  return String(v);
+};
+
+export function buildReportPdf(d, { now = new Date() } = {}) {
+  const doc = new jsPDF({ unit: "pt", format: "a4", compress: true });
+  const W = doc.internal.pageSize.getWidth();
+  const H = doc.internal.pageSize.getHeight();
+  const CW = W - 2 * M;
+  let y = M;
+
+  const font = (style = "normal", size = 10, color = INK) => { doc.setFont("helvetica", style); doc.setFontSize(size); doc.setTextColor(...color); };
+  const ensure = (h) => { if (y + h > H - M - 16) { doc.addPage(); y = M; } };
+  const para = (text, { style = "normal", size = 10, color = INK, indent = 0, gap = 4, width = CW - indent } = {}) => {
+    const t = pdfText(text);
+    if (!t.trim()) return;
+    font(style, size, color);
+    const lh = size * 1.32;
+    for (const line of doc.splitTextToSize(t, width)) { ensure(lh); doc.text(line, M + indent, y + size); y += lh; }
+    y += gap;
+  };
+  const heading = (text) => {
+    ensure(40);
+    y += 8;
+    font("bold", 14, RUST);
+    doc.text(pdfText(text), M, y + 14);
+    y += 20;
+    doc.setDrawColor(...LINE); doc.line(M, y, W - M, y);
+    y += 8;
+  };
+  const sub = (text) => { ensure(28); y += 4; para(text, { style: "bold", size: 11.5, gap: 2 }); };
+  const kv = (rows) => {
+    // Two column label/value list.
+    for (const [k, v] of rows) {
+      font("normal", 9.5, MUTED);
+      const vl = doc.splitTextToSize(pdfText(v), CW - 170);
+      ensure(vl.length * 12.5 + 2);
+      doc.text(pdfText(k), M, y + 9.5);
+      font("normal", 9.5, INK);
+      vl.forEach((line, i) => doc.text(line, M + 170, y + 9.5 + i * 12.5));
+      y += vl.length * 12.5 + 2;
+    }
+    y += 4;
+  };
+  const table = (head, rows, widths) => {
+    const total = widths.reduce((a, b) => a + b, 0);
+    const ws = widths.map((w) => (w / total) * CW);
+    const drawRow = (cells, bold) => {
+      font(bold ? "bold" : "normal", 8.5, bold ? MUTED : INK);
+      const lines = cells.map((c, i) => doc.splitTextToSize(pdfText(c), ws[i] - 6));
+      const h = Math.max(...lines.map((l) => l.length)) * 11 + 6;
+      ensure(h);
+      let x = M;
+      lines.forEach((l, i) => { l.forEach((line, j) => doc.text(line, x + 3, y + 11 + j * 11)); x += ws[i]; });
+      y += h;
+      doc.setDrawColor(...LINE); doc.line(M, y, W - M, y);
+    };
+    drawRow(head, true);
+    rows.forEach((r) => drawRow(r, false));
+    y += 8;
+  };
+  const empty = (text) => para(text, { size: 9.5, color: MUTED, gap: 6 });
+
+  const weeks = d.measure?.weeks || [];
+  const cur = weeks[0] || null;
+  const prev = weeks[1] || null;
+  const recs = d.recommend?.items || [];
+  const rulesetRecs = d.recommend?.ruleset_version || null;
+  const rulesetWeek = d.measure?.ruleset_version || cur?.ruleset_version || null;
+  const rulesetCrawl = d.analyze?.crawl?.ruleset_version || null;
+  const host = d.site?.host || "website";
+
+  // ---------- cover ----------
+  doc.setFillColor(...RUST); doc.rect(0, 0, W, 8, "F");
+  y = 120;
+  font("bold", 11, RUST); doc.text("DOCTORFIZZ VISIBILITY ENGINE", M, y); y += 30;
+  font("bold", 26, INK); doc.text(pdfText(host), M, y); y += 28;
+  font("normal", 13, MUTED); doc.text("Recommendations and weekly report", M, y); y += 40;
+  kv([
+    ["Report date", fmtDate(now)],
+    ["Week of", cur ? fmtDate(cur.week_start) : "no weekly report yet"],
+    ["Ruleset (recommendations)", rulesetRecs || "no recommendations yet"],
+    ["Ruleset (weekly scores)", rulesetWeek || "no weekly report yet"],
+    ...(rulesetCrawl && rulesetCrawl !== rulesetRecs ? [["Ruleset (last crawl)", rulesetCrawl]] : []),
+    ["Open recommendations", String(recs.length)],
+    ["Website", d.site?.site_url || host],
+  ]);
+  y += 10;
+  para("Every number in this report comes from stored measurements: the site crawl, Google Search Console, GA4, Bing Webmaster Tools, DataForSEO and the recorded AI engine answers. Where data is missing the report says so instead of estimating. Written summaries, when present, were produced from those measurements and contain no numbers of their own.", { size: 9.5, color: MUTED });
+
+  // ---------- scores ----------
+  doc.addPage(); y = M;
+  heading("Scores this week");
+  if (!cur) empty(d.measure?.note || "No weekly report yet.");
+  else {
+    para(`Week of ${fmtDate(cur.week_start)}, worked out ${fmtDate(cur.created_at)}.${prev ? ` Changes are against the week of ${fmtDate(prev.week_start)}.` : " There is no earlier week to compare with yet."}`, { size: 9.5, color: MUTED });
+    const row = (label, field, fmt, opts) => [label, fmt(cur[field]), prev ? delta(cur, prev, field, opts) || "no data" : ""];
+    table(["Measure", "This week", "Change vs last week"], [
+      row("SEO score (of 100)", "seo_score", num),
+      row("GEO score (of 100)", "geo_score", num),
+      row("Cited by AI engines (linked)", "citation_rate", pct, { rate: true }),
+      row("Named by AI engines", "mention_rate", pct, { rate: true }),
+      row("Share of voice", "share_of_voice", pct, { rate: true }),
+      row("Average rank (shortlist)", "avg_rank", num, { lowerIsBetter: true }),
+      row("Keywords ranked", "keywords_ranked", num),
+      row("Search Console clicks", "gsc_clicks", num),
+      row("Search Console impressions", "gsc_impressions", num),
+      row("Bing clicks", "bing_clicks", num),
+      row("AI referral sessions (GA4)", "ai_referral_sessions", num),
+    ], [3, 2, 2.4]);
+    const parts = (o) => Object.entries(o || {}).map(([k, v]) => `${k.replace(/_/g, " ")} ${v == null ? "no data" : v}`).join(", ");
+    kv([
+      ["SEO score parts", parts(cur.seo_parts) || "no data"],
+      ["GEO score parts", parts(cur.geo_parts) || "no data"],
+      ["AI answer runs counted", num(cur.runs)],
+      ...(cur.missing?.length ? [["Not in the scores yet", cur.missing.join(", ")]] : []),
+    ]);
+    if (Array.isArray(cur.top_brands) && cur.top_brands.length) {
+      sub("Brands the AI engines named most this week");
+      para(cur.top_brands.slice(0, 10).map((b) => (b && typeof b === "object" ? `${b.brand || b.name || "?"} (${b.answers ?? b.count ?? "?"} answers)` : String(b))).join(", "), { size: 9.5 });
+    }
+  }
+
+  // ---------- written summary (only when stored) ----------
+  const wn = d.narratives?.weekly;
+  if (wn?.text) {
+    heading("Summary");
+    para(wn.text, { size: 10 });
+    para(`Written ${fmtDate(wn.created_at)} from the week of ${fmtDate(wn.week_start)}${wn.ruleset_version ? `, ruleset ${wn.ruleset_version}` : ""}.`, { size: 8.5, color: MUTED });
+  }
+
+  // ---------- week by week ----------
+  if (weeks.length > 1) {
+    heading("Week by week");
+    table(["Week", "SEO", "GEO", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"],
+      weeks.slice(0, 12).map((w) => [fmtDate(w.week_start), num(w.seo_score), num(w.geo_score), pct(w.citation_rate), pct(w.mention_rate), pct(w.share_of_voice), num(w.avg_rank), num(w.gsc_clicks), num(w.ai_referral_sessions)]),
+      [1.6, 0.8, 0.8, 1, 1, 1.2, 1, 1, 1]);
+  }
+
+  // ---------- recommendations by family ----------
+  heading("Open recommendations");
+  if (!recs.length) empty(d.recommend?.note || "No open recommendations.");
+  else {
+    const gaps = recs.filter((r) => r.citation_gap).length;
+    para(`${recs.length} open, grouped by area and sorted by priority (P1 first).${gaps ? ` ${gaps} ${gaps === 1 ? "is a citation gap" : "are citation gaps"}: prompts where AI engines cite another source instead of this site.` : ""} Nothing changes on the website without approval; numbers and facts are flagged for review, never edited automatically.`, { size: 9.5, color: MUTED });
+    const groups = new Map();
+    for (const r of recs) {
+      const g = r.family || r.rule_family || "Other";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(r);
+    }
+    const order = [...groups.keys()].sort((a, b) => Math.min(...groups.get(a).map((r) => r.priority ?? 9)) - Math.min(...groups.get(b).map((r) => r.priority ?? 9)) || a.localeCompare(b));
+    for (const g of order) {
+      const items = groups.get(g).slice().sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9));
+      sub(`${g} (${items.length})`);
+      for (const r of items) {
+        ensure(60);
+        para(`P${r.priority ?? "?"}  ${r.problem || ""}`, { style: "bold", size: 9.5, gap: 1 });
+        const ev = Object.entries(r.evidence?.metrics || {}).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${evText(v)}`).join(", ");
+        kv([
+          ["Page", r.url || "No page yet: create one"],
+          ...(r.query ? [["Query", r.query]] : []),
+          ...(r.prompt || r.prompt_id ? [["Prompt", r.prompt || `id ${r.prompt_id} (not in the current prompt set)`]] : []),
+          ...(r.competitor_source ? [["Winning source", r.competitor_source]] : []),
+          ...(ev ? [["Evidence", ev]] : []),
+          ["Fix", r.fix || ""],
+          ...(r.copy ? [["Suggested text", r.copy]] : []),
+          ["Status", `${r.status || "proposed"}${r.rule_id ? `, rule ${r.rule_id}` : ""}${r.ruleset_version ? `, ruleset ${r.ruleset_version}` : ""}`],
+        ]);
+      }
+    }
+  }
+
+  // ---------- page summaries ----------
+  const pages = d.narratives?.pages || [];
+  if (pages.length) {
+    heading("Page summaries");
+    for (const n of pages.slice(0, 60)) {
+      ensure(40);
+      para(n.url, { style: "bold", size: 9.5, gap: 1 });
+      para(n.text, { size: 9.5, gap: 1 });
+      para(`Written ${fmtDate(n.created_at)}${n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}.`, { size: 8, color: MUTED, gap: 6 });
+    }
+    if (pages.length > 60) para(`${pages.length - 60} more page summaries are on the My Website page.`, { size: 9, color: MUTED });
+  }
+
+  // ---------- targets ----------
+  heading("Targets");
+  const t = d.target || {};
+  const map = t.map || [];
+  if (!map.length) empty(t.map_note || "No targets yet.");
+  else {
+    const c = { keyword: 0, prompt: 0, optimise: 0, create: 0, cannibal: 0 };
+    for (const x of map) { c[x.kind === "prompt" ? "prompt" : "keyword"] += 1; c[x.action === "create" ? "create" : "optimise"] += 1; if (x.cannibal?.urls?.length) c.cannibal += 1; }
+    para(`Set ${fmtDate(t.map_run?.created_at)} for keyword set v${t.map_run?.keyword_set_version ?? "?"} and prompt set v${t.map_run?.prompt_set_version ?? "?"}: ${c.keyword} keywords and ${c.prompt} prompts, ${c.optimise} mapped to an existing page, ${c.create} need a new page${c.cannibal ? `, ${c.cannibal} with competing pages` : ""}.`, { size: 9.5 });
+    const creates = map.filter((x) => x.action === "create").slice(0, 25);
+    if (creates.length) {
+      sub("Need a new page");
+      table(["Keyword or prompt", "Type", "Location"], creates.map((x) => [x.text || x.key, x.kind, x.location || ""]), [4, 1, 1.4]);
+    }
+  }
+
+  // ---------- baseline ----------
+  heading("Baseline");
+  const b = t.baseline;
+  if (!b) empty(t.baseline_note || "No baseline yet.");
+  else {
+    kv([
+      ["Week of", fmtDate(b.week_start)],
+      ["Taken", fmtDate(b.created_at)],
+      ["Status", b.complete ? "complete and frozen" : "incomplete, retaken each week until complete"],
+      ["For", `keyword set v${b.keyword_set_version ?? "?"}, prompt set v${b.prompt_set_version ?? "?"}${b.is_current ? " (current)" : " (an older set)"}`],
+      ["Prompts tracked", String(b.prompts_tracked ?? 0)],
+      ["Keywords with a rank", String((b.per_keyword || []).length)],
+      ...(b.missing?.length ? [["Missing", b.missing.join(", ")]] : []),
+    ]);
+    const eng = Object.entries(b.per_engine || {});
+    if (eng.length) table(["Engine", "Runs", "Answered", "Cited", "Named"],
+      eng.map(([k, e]) => [k, num(e.runs), num(e.answered), e.answered ? `${e.cited} (${pct(e.citation_rate)})` : "no answers", e.answered ? `${e.mentioned} (${pct(e.mention_rate)})` : "no answers"]),
+      [2, 1, 1, 1.4, 1.4]);
+  }
+
+  // ---------- footer on every page ----------
+  const n = doc.getNumberOfPages();
+  for (let i = 1; i <= n; i++) {
+    doc.setPage(i);
+    font("normal", 7.5, MUTED);
+    doc.text(pdfText(`DoctorFizz Visibility Engine, ${host}, ${fmtDate(now)}`), M, H - 22);
+    doc.text(`Page ${i} of ${n}`, W - M, H - 22, { align: "right" });
+  }
+  return Buffer.from(doc.output("arraybuffer"));
+}

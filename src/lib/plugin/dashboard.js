@@ -34,6 +34,7 @@ export const VE = {
   rankChecks: "ve_rank_checks",
   weekly: "ve_weekly_reports",
   connections: "ve_connections",
+  pageNarratives: "ve_page_narratives",
 };
 export const veCol = (name) => getCollection(name);
 
@@ -59,6 +60,13 @@ async function list(colName, query, sort, limit = MAX_ROWS) {
   return c ? c.find(query).sort(sort).limit(limit).toArray() : [];
 }
 const strip = ({ _id, ...rest }) => ({ id: String(_id), ...rest });
+
+// Citation gap recs (spec 5.9): which sources the engines cite per prompt and
+// what won. Matched by family module or rule id, so any naming the engine uses
+// for that family ("citation_gap", "citation") is picked up.
+export const isCitationGap = (r) => /citation/i.test(String(r?.rule_family || "")) || /^citation/i.test(String(r?.rule_id || ""));
+// A weekly or page narrative may be stored as plain text or as { text }.
+const narrativeText = (n) => (typeof n === "string" ? n : n && typeof n.text === "string" ? n.text : null);
 
 // DataForSEO pulls happen inside the analysis job; show the last one honestly.
 function dfsSource(snap) {
@@ -189,6 +197,19 @@ export async function buildDashboard(site, key) {
   const recs = await list(VE.recommendations, { site_id: siteId, status: { $ne: "resolved" } }, { priority: 1, created_at: -1 }, 1000);
   const changes = await list(VE.changes, { site_id: siteId }, { at: -1 }, 200);
   const weeks = await list(VE.weekly, { site_id: siteId }, { week_start: -1 }, 26);
+  // Written page summaries (Claude narrative layer); newest per URL only.
+  const narrDocs = await list(VE.pageNarratives, { site_id: siteId }, { created_at: -1 }, 2000);
+  const pageNarr = new Map();
+  for (const n of narrDocs) {
+    const text = narrativeText(n.text);
+    if (!n.url || !text || pageNarr.has(n.url)) continue;
+    pageNarr.set(n.url, { url: n.url, text, ruleset_version: n.ruleset_version || null, created_at: iso(n.created_at) });
+  }
+  // Prompt text for recs that only carry a prompt_id (ve_prompts id or its _id).
+  const promptText = new Map();
+  for (const p of prompts) { promptText.set(String(promptIdOf(p)), p.prompt); promptText.set(String(p._id), p.prompt); }
+  const lastWeek = weeks[0] || null;
+  const openRecUrls = new Set(recs.map((r) => r.url).filter(Boolean));
 
   // Cited = the engine linked to this site; mentioned = it named the brand.
   // Counted only from stored runs. Baseline = earliest week of the current
@@ -353,12 +374,31 @@ export async function buildDashboard(site, key) {
     },
     recommend: {
       ruleset_version: recs[0]?.ruleset_version || null,
-      items: recs.map(strip),
+      // query, prompt and winning source (spec 5.10) are optional; older recs kept them under evidence.
+      items: recs.map((r) => {
+        const x = strip(r);
+        const pid = x.prompt_id != null ? String(x.prompt_id) : null;
+        return { ...x, query: x.query ?? x.evidence?.query ?? null, prompt_id: pid,
+          prompt: x.prompt ?? x.evidence?.prompt ?? x.evidence?.metrics?.prompt ?? (pid ? promptText.get(pid) || null : null),
+          competitor_source: x.competitor_source ?? x.evidence?.competitor_source ?? null, citation_gap: isCitationGap(x) };
+      }),
+      citation_gap_count: recs.filter(isCitationGap).length,
       note: recs.length ? null : crawl?.status === "ok" ? "The last analysis found nothing to fix." : "No recommendations yet. They appear when the first analysis of the whole site finishes.",
     },
     measure: {
       weeks: weeks.map(strip),
+      ruleset_version: lastWeek?.ruleset_version || null,
       note: weeks.length ? null : "The weekly report and the SEO and GEO scores are worked out after the first analysis, then every week.",
+    },
+    // Written summaries. Never a source of numbers; shown only when stored.
+    narratives: {
+      weekly: lastWeek && narrativeText(lastWeek.narrative)
+        ? { text: narrativeText(lastWeek.narrative), week_start: iso(lastWeek.week_start), ruleset_version: lastWeek.narrative?.ruleset_version || lastWeek.ruleset_version || null, created_at: iso(lastWeek.narrative?.created_at || lastWeek.created_at) }
+        : null,
+      weekly_note: !lastWeek ? "No weekly report yet, so there is no written summary." : narrativeText(lastWeek.narrative) ? null : "This week's report has no written summary yet.",
+      // Only pages that still have an open recommendation; a summary of a page whose recs all resolved is stale.
+      pages: [...pageNarr.values()].filter((n) => openRecUrls.has(n.url)),
+      pages_note: [...pageNarr.keys()].some((u) => openRecUrls.has(u)) ? null : "No page summaries have been written yet. They are added after an analysis, for pages with open recommendations.",
     },
     changes: changes.map(strip),
   };

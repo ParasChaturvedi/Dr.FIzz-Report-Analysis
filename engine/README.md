@@ -17,3 +17,6 @@ Code in `/opt/dfve-engine`, env in `/opt/dfve-engine/.env` (mode 600, owner dfve
 `MONGODB_URI`, `MONGODB_DB=drfizz`, `DATAFORSEO_LOGIN`, `DATAFORSEO_PASSWORD`,
 `ANTHROPIC_API_KEY`, `DFVE_DATA_DIR=/var/lib/dfve`. Service: `deploy/dfve-engine.service`.
 Logs: `journalctl -u dfve-engine -f`.
+The ruleset `rules/v1.yaml` ships with the code (thresholds and rec copy; outputs are stamped
+`v1+<hash8>` of that file). After a deploy that changes requirements.txt run `.venv/bin/pip install -r requirements.txt`
+(pyyaml), and restart the service after any ruleset edit. Rule families live in `dfve/families/<name>.py`.

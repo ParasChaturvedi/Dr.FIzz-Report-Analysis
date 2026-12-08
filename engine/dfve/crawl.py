@@ -322,7 +322,9 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
     no_alt = sum(1 for i in imgs if not (i.get("alt") or "").strip())
     html_el = soup.find("html")
     scripts = len(soup.find_all("script"))
+    entity = extract_entity_text(soup)  # JSON-LD names, tables and footer text for the brand and facts families
     words = _text_words(soup)
+    main = extract_main_content(soup, final_url, host)  # opening text and paragraphs for the answer first and evidence families
     return {
         "title": head_title, "meta_description": meta("description"), "meta_robots": robots or None,
         "noindex": "noindex" in robots, "canonical": canonical,
@@ -334,7 +336,53 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
         "viewport": bool(soup.find("meta", attrs={"name": re.compile("^viewport$", re.I)})),
         "og_title": meta(prop="og:title"),
         "needs_render": words < 50 and scripts >= 5,
+        **main,
+        **entity,
     }
+
+
+# ── names, tables and footer text (brand and facts families) ──
+DATA_TYPES = {"text/csv", "application/csv", "application/json", "text/plain"}
+DATA_TEXT_CHARS = 20000
+ENTITY_SCHEMA_FIELDS = ("name", "legalName", "alternateName")
+ENTITY_MAX_NAMES = 20
+ENTITY_TABLES = 5
+ENTITY_TABLE_CHARS = 2000
+ENTITY_FOOTER_CHARS = 600
+
+
+def extract_entity_text(soup: BeautifulSoup) -> dict:
+    """schema_names: [{type, field, value}] for the name, legalName and alternateName of every
+    JSON-LD node; tables: the text of the first tables, one row per line; footer_text: the
+    footer's text. Only text that is on the page, capped."""
+    names = []
+    for s in soup.find_all("script", type=re.compile("ld\\+json", re.I)):
+        try:
+            data = json.loads(s.string or "")
+        except (ValueError, TypeError):
+            continue
+        stack = data if isinstance(data, list) else [data]
+        while stack and len(names) < ENTITY_MAX_NAMES:
+            d = stack.pop(0)
+            if isinstance(d, dict):
+                t = d.get("@type")
+                t = ", ".join(map(str, t)) if isinstance(t, list) else (str(t) if t else None)
+                for f in ENTITY_SCHEMA_FIELDS:
+                    for v in (d.get(f) if isinstance(d.get(f), list) else [d.get(f)]):
+                        if isinstance(v, str) and v.strip() and len(names) < ENTITY_MAX_NAMES:
+                            names.append({"type": t, "field": f, "value": v.strip()[:200]})
+                stack += [v for v in d.values() if isinstance(v, (dict, list))]
+            elif isinstance(d, list):
+                stack += d
+    tables = []
+    for tb in soup.find_all("table")[:ENTITY_TABLES]:
+        rows = [" | ".join(c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])) for tr in tb.find_all("tr")]
+        text = "\n".join(r for r in rows if r.strip())[:ENTITY_TABLE_CHARS]
+        if text:
+            tables.append(text)
+    foot = soup.find("footer")
+    footer = re.sub(r"\s+", " ", foot.get_text(" ", strip=True)).strip()[:ENTITY_FOOTER_CHARS] if foot else None
+    return {"schema_names": names, "tables": tables, "footer_text": footer or None}
 
 
 def fetch_page(c: httpx.Client, url: str, host: str) -> dict:
@@ -348,6 +396,8 @@ def fetch_page(c: httpx.Client, url: str, host: str) -> dict:
                content_type=r.headers.get("content-type", "").split(";")[0])
     if r.status_code == 200 and "html" in (rec["content_type"] or "") and len(r.content) <= MAX_BYTES:
         rec.update(parse_page(url, rec["final_url"], r.text, host))
+    elif r.status_code == 200 and (rec["content_type"] or "") in DATA_TYPES and len(r.content) <= MAX_BYTES:
+        rec["data_text"] = r.text[:DATA_TEXT_CHARS]  # a crawled data file (CSV, JSON, text): its text, for the brand family
     return rec
 
 
@@ -359,6 +409,92 @@ def head_status(c: httpx.Client, url: str):
         return r.status_code
     except httpx.HTTPError:
         return None
+
+
+# ── main content text and redirect hops (answer first, evidence, internal links families) ──
+MAIN_LEAD_WORDS = 150  # opening words of the main content kept per page
+MAIN_PARA_MAX = 80  # paragraphs kept per page
+MAIN_PARA_CHARS = 500  # characters kept per paragraph
+MAIN_TOTAL_CHARS = 15000  # characters kept per page across all paragraphs
+MAIN_LINKS_PER_PARA = 10
+MAIN_LINKS_TOTAL = 200  # links kept per page across all paragraphs (keeps ve_crawl_pages docs small)
+_MAIN_BLOCKS = ["p", "li", "blockquote", "dd"]
+_MAIN_CHROME = {"nav", "header", "footer", "aside", "form"}
+
+
+def _main_root(soup: BeautifulSoup):
+    for el in (soup.find("main"), soup.find(attrs={"role": "main"}), soup.find("article")):
+        if el is not None and len(el.get_text(" ", strip=True)) >= 200:
+            return el
+    return soup.body or soup
+
+
+def _in_chrome(el, root) -> bool:
+    par = el.parent
+    while par is not None and par is not root:
+        if par.name in _MAIN_CHROME:
+            return True
+        par = par.parent
+    return False
+
+
+def extract_main_content(soup: BeautifulSoup, final_url: str, host: str) -> dict:
+    """The page's main content as plain text: main_lead (the first MAIN_LEAD_WORDS
+    words of paragraph and list text, one block per line) and main_paragraphs
+    ([{tag, text, links: [{url, internal, text}]}], capped). Navigation, header,
+    footer, aside and form blocks are left out. Only text that is on the page."""
+    root = _main_root(soup)
+    lead, lead_n, paras, total, nlinks = [], 0, [], 0, 0
+    for el in root.find_all(_MAIN_BLOCKS):
+        if el.find(_MAIN_BLOCKS) is not None or _in_chrome(el, root):
+            continue
+        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        if not text:
+            continue
+        if lead_n < MAIN_LEAD_WORDS:
+            w = text.split()[: MAIN_LEAD_WORDS - lead_n]
+            lead.append(" ".join(w))
+            lead_n += len(w)
+        if len(paras) < MAIN_PARA_MAX and total < MAIN_TOTAL_CHARS:
+            links = []
+            for a in el.find_all("a", href=True)[:max(0, min(MAIN_LINKS_PER_PARA, MAIN_LINKS_TOTAL - nlinks))]:
+                href = a["href"].strip()
+                if href.startswith(("mailto:", "tel:", "javascript:", "#")):
+                    continue
+                absu = urljoin(final_url, href)
+                if urlparse(absu).scheme not in ("http", "https"):
+                    continue
+                internal = same_site(absu, host)
+                links.append({"url": norm_url(absu) if internal else absu[:300], "internal": internal, "text": a.get_text(" ", strip=True)[:80]})
+            nlinks += len(links)
+            t = text[:MAIN_PARA_CHARS]
+            paras.append({"tag": el.name, "text": t, "links": links})
+            total += len(t)
+    return {"main_lead": "\n".join(lead), "main_lead_words": lead_n, "main_paragraphs": paras, "main_root": root.name}
+
+
+def head_final(c: httpx.Client, url: str) -> tuple:
+    """(status, final_url, redirect hops) of a linked URL; (None, None, 0) when the request failed."""
+    try:
+        r = c.head(url)
+        if r.status_code in (405, 501):
+            r = c.get(url)
+        return r.status_code, norm_url(str(r.url)), len(r.history)
+    except httpx.HTTPError:
+        return None, None, 0
+
+
+def link_redirect_map(pages: list[dict], checked: dict) -> dict:
+    """{linked url: {final_url, hops, status}} for every URL that answered with a redirect:
+    crawled pages (fetch_page records redirects and final_url) plus linked URLs checked by head_final."""
+    out = {}
+    for u, (s, fin, hops) in checked.items():
+        if hops and fin and fin != u:
+            out[u] = {"final_url": fin, "hops": hops, "status": s}
+    for p in pages:
+        if p.get("redirects") and p.get("final_url") and p["final_url"] != p["url"]:
+            out.setdefault(p["url"], {"final_url": p["final_url"], "hops": p["redirects"], "status": p.get("status")})
+    return out
 
 
 # ── JavaScript render (optional) ─────────────────────────────────────────────
@@ -502,6 +638,7 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
         disc["ai_bots"] = {b: bool(rp.can_fetch(b, base)) for b in AI_BOTS}
         lt = _get(c, urljoin(base, "/llms.txt"))
         disc["llms_txt"] = "found" if (lt is not None and lt.status_code == 200 and "html" not in (lt.headers.get("content-type") or "")) else "missing"
+        llms_text = lt.text[:DATA_TEXT_CHARS] if disc["llms_txt"] == "found" else None  # read by the brand family, not stored
         # Blog listing pages: follow rel=next / page 2, 3 ... from blog index URLs.
         home_links = home.get("internal_links") or []
         index_urls = list(dict.fromkeys(u for u in disc["sitemap_urls"] + home_links if is_blog_index(u)))[:3]
@@ -563,13 +700,14 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
                 if l not in fetched and l not in targets and not SKIP_EXT.search(l):
                     targets.append(l)
         targets = targets[:300]
-        link_status = {}
+        link_status, link_checked = {}, {}
         if targets:
             if progress:
                 progress("crawl", f"checking {len(targets)} linked URLs")
             with ThreadPoolExecutor(max_workers=config.CRAWL_WORKERS) as ex:
-                for u, s in zip(targets, ex.map(lambda u: head_status(c, u), targets)):
-                    link_status[u] = s
+                for u, res in zip(targets, ex.map(lambda u: head_final(c, u), targets)):
+                    link_status[u] = res[0]
+                    link_checked[u] = res
         for p in pages:
             if p.get("status") is not None:
                 link_status.setdefault(p["url"], p["status"])
@@ -577,4 +715,6 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
     disc["blocked_by_robots"] = blocked_by_robots[:200]
     blog_inventory = build_blog_inventory(disc, pag_posts, pages)
     return {"status": "ok", "error": None, "pages": pages, "discovery": disc, "link_status": link_status, "blog_inventory": blog_inventory,
+            "llms_txt_text": llms_text,
+            "link_redirects": link_redirect_map(pages, link_checked),
             "host": host, "base": base, "started_at": started, "finished_at": datetime.now(timezone.utc)}

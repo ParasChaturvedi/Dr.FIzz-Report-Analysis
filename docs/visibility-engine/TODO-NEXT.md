@@ -36,21 +36,21 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 4.4 Use the Itzfizz keyword rank checker (VPS) for weekly ranks per location
 - [x] 4.5 Save a frozen baseline: citation and mention rate per engine, rank, CTR and position per query
 
-## Block 5. Recommend: rules engine
-- [ ] 5.1 Move rules into `rules/v1.yaml`; ruleset_version on every output (findings, recs, weekly report, scores)
-- [ ] 5.2 Meta rules: title 50 to 60, keyword first, pipe not dash, no stale year, no unsourced claim; description about 150 and answer first
-- [ ] 5.3 Freshness and facts: old year tokens; versioned facts table per country; flag for review, never auto edit a number
-- [ ] 5.4 Brand consistency (body, meta, schema, tables, data files) using the profile's brand, legal and old names
-- [ ] 5.5 Intent: query cluster vs page type
-- [ ] 5.6 Answer-first: first 100 words answer the top query
-- [ ] 5.7 Evidence: proof or a named source near claims
-- [ ] 5.8 Internal links: money page and cluster links; flag links that go through redirects
-- [ ] 5.9 Citation gap: which sources the engines cite per prompt and what fact or format won
-- [ ] 5.10 Every rec carries the prompt or query and the winning competitor source
-- [ ] 5.11 Wire the 5 skills for copy (serp-gap, citation-reverse-engineer, content-writer, linking, evaluator); copy beyond title/meta
-- [ ] 5.12 Fix the FAQ wording (FAQ rich results gone since 7 May 2026; only for AI extraction)
-- [ ] 5.13 PDF report (recommendations + weekly report)
-- [ ] 5.14 Claude narrative layer: a written summary per report and per page (the PDF says the LLM writes the narrative; today only title/meta copy exists)
+## Block 5. Recommend: rules engine (BUILT 2026-12-08)
+- [x] 5.1 Move rules into `rules/v1.yaml`; ruleset_version on every output (findings, recs, weekly report, scores)
+- [x] 5.2 Meta rules: title 50 to 60, keyword first, pipe not dash, no stale year, no unsourced claim; description about 150 and answer first
+- [x] 5.3 Freshness and facts: old year tokens; versioned facts table per country; flag for review, never auto edit a number
+- [x] 5.4 Brand consistency (body, meta, schema, tables, data files) using the profile's brand, legal and old names
+- [x] 5.5 Intent: query cluster vs page type
+- [x] 5.6 Answer-first: first 100 words answer the top query
+- [x] 5.7 Evidence: proof or a named source near claims
+- [x] 5.8 Internal links: money page and cluster links; flag links that go through redirects
+- [x] 5.9 Citation gap: which sources the engines cite per prompt and what fact or format won
+- [x] 5.10 Every rec carries the prompt or query and the winning competitor source
+- [x] 5.11 Wire the 5 skills for copy (serp-gap, citation-reverse-engineer, content-writer, linking, evaluator); copy beyond title/meta
+- [x] 5.12 Fix the FAQ wording (FAQ rich results gone since 7 May 2026; only for AI extraction)
+- [x] 5.13 PDF report (recommendations + weekly report)
+- [x] 5.14 Claude narrative layer: a written summary per report and per page (the PDF says the LLM writes the narrative; today only title/meta copy exists)
 
 ## Block 6. AI engine runs
 - [ ] 6.1 3 runs per prompt per engine per week, run_number stored, report as "2 of 3"

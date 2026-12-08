@@ -1,0 +1,710 @@
+# DoctorFizz Visibility Engine ruleset v1.
+#
+# Every threshold and every recommendation text the engine rules use lives here;
+# the code in dfve/rules.py, dfve/signals.py and dfve/families/ reads it.
+# The stored version is "<ruleset_version>+<first 8 hex of sha256 of this file>",
+# so any edit to this file gives every new output a new version stamp.
+#
+# Copy templates use Python str.format fields, for example {title_length}.
+# Every threshold of a section is also available to that section's templates.
+# Keep generated copy free of em and en dashes.
+
+ruleset_version: "v1"
+
+# ---------------------------------------------------------------------------
+# Crawl rules (dfve/rules.py): checks over the crawl and DataForSEO ranks.
+# ---------------------------------------------------------------------------
+crawl:
+  thresholds:
+    title_max: 60
+    title_min: 50               # spec: titles 50 to 60 characters
+    meta_max: 160
+    meta_min: 120               # spec: descriptions about 150 characters (120 to 160)
+    thin_words: 300
+    sd_min_position: 4          # striking distance keyword: position range
+    sd_max_position: 20
+    sd_min_volume: 30           # monthly searches
+    sd_max_findings: 15
+    duplicate_max_urls: 20      # duplicate title/meta: findings per group
+    shared_with_max: 10         # duplicate title/meta: URLs listed in evidence
+    broken_links_in_fix: 10     # broken internal links named in the fix text
+    broken_links_in_evidence: 20
+    h1_in_evidence: 5
+
+  rules:
+    site.sitemap_missing:
+      name: "No XML sitemap found"
+      family: "Indexing"
+      priority: 1
+      problem: "No XML sitemap was found."
+      fix: "Publish an XML sitemap (your SEO plugin can generate one) and add a Sitemap: line to robots.txt, then submit it in Search Console."
+    site.lang_missing:
+      name: "No language set on the <html> tag"
+      family: "Technical"
+      priority: 3
+      problem: "The <html> tag has no lang attribute."
+      fix: 'Set the site language (WordPress: Settings, General, Site Language) so the theme outputs <html lang="...">.'
+    site.viewport_missing:
+      name: "No mobile viewport tag"
+      family: "Technical"
+      priority: 2
+      problem: "No mobile viewport meta tag."
+      fix: 'Add <meta name="viewport" content="width=device-width, initial-scale=1"> in the theme header.'
+    page.unreachable:
+      name: "Page did not respond"
+      family: "Technical"
+      priority: 1
+      problem: "The page did not respond."
+      fix: "Check the server and hosting for this URL; it timed out or refused the connection."
+    page.http_error:
+      name: "Page returns an error (4xx/5xx)"
+      family: "Technical"
+      priority: 1
+      problem: "The page returns HTTP {status}."
+      fix: "Restore the page or 301 redirect it to the closest live page, and remove it from the sitemap."
+    page.sitemap_redirect:
+      name: "Sitemap lists a redirecting URL"
+      family: "Indexing"
+      priority: 2
+      problem: "The sitemap lists a URL that redirects."
+      fix: "List the final URL ({final_url}) in the sitemap instead."
+    page.noindex_in_sitemap:
+      name: "In the sitemap but set to noindex"
+      family: "Indexing"
+      priority: 1
+      problem: "The page is in the sitemap but tells Google not to index it."
+      fix: "Either remove noindex (if the page should rank) or remove it from the sitemap."
+    page.needs_js:
+      name: "Content needs JavaScript to show"
+      family: "Technical"
+      priority: 2
+      problem: "Almost no text is in the HTML; the content seems to need JavaScript."
+      fix: "Make sure the main content is in the server HTML (server rendering or a static fallback) so search and AI crawlers can read it."
+    title.missing:
+      name: "Missing title"
+      family: "Titles"
+      priority: 1
+      problem: "The page has no <title>."
+      fix: "Write a unique title of {title_min} to {title_max} characters that names the page topic."
+    title.too_long:
+      name: "Title too long (over {title_max} characters)"
+      family: "Titles"
+      priority: 2
+      problem: "The title is {title_length} characters, so Google will likely cut it."
+      fix: "Shorten it to {title_max} characters or fewer, keeping the main topic at the start."
+    title.too_short:
+      name: "Title too short (under {title_min} characters)"
+      family: "Titles"
+      priority: 3
+      problem: "The title is only {title_length} characters."
+      fix: "Make it more descriptive ({title_min} to {title_max} characters): topic, then a qualifier or the brand."
+    title.duplicate:
+      name: "Same title as another page"
+      family: "Titles"
+      priority: 2
+      problem: "{count} pages share the same title."
+      fix: "Give each page its own wording that matches its topic."
+    meta.missing:
+      name: "Missing meta description"
+      family: "Meta descriptions"
+      priority: 2
+      problem: "The page has no meta description."
+      fix: "Write a {meta_min} to {meta_max} character summary that answers what the page offers."
+    meta.too_long:
+      name: "Meta description too long (over {meta_max} characters)"
+      family: "Meta descriptions"
+      priority: 3
+      problem: "The meta description is {meta_length} characters, so it will be cut."
+      fix: "Trim it to {meta_max} characters or fewer."
+    meta.too_short:
+      name: "Meta description too short (under {meta_min} characters)"
+      family: "Meta descriptions"
+      priority: 3
+      problem: "The meta description is only {meta_length} characters."
+      fix: "Expand it to {meta_min} to {meta_max} characters with what the reader gets from the page."
+    meta.duplicate:
+      name: "Same meta description as another page"
+      family: "Meta descriptions"
+      priority: 2
+      problem: "{count} pages share the same meta description."
+      fix: "Give each page its own wording that matches its topic."
+    h1.missing:
+      name: "No H1 heading"
+      family: "Headings"
+      priority: 2
+      problem: "The page has no H1 heading."
+      fix: "Add one H1 that states the page topic."
+    h1.multiple:
+      name: "More than one H1 heading"
+      family: "Headings"
+      priority: 3
+      problem: "The page has {h1_count} H1 headings."
+      fix: "Keep one H1 for the main topic and make the others H2."
+    content.thin:
+      name: "Thin content (under {thin_words} words)"
+      family: "Content"
+      priority: 3
+      problem: "The page has {word_count} words of text."
+      fix: "If this page should rank, expand it with the answers a searcher needs (aim for the depth of the pages that rank now)."
+    canonical.other:
+      name: "Canonical points to another URL"
+      family: "Indexing"
+      priority: 2
+      problem: "The canonical tag points to a different URL."
+      fix: "Check this is intended. If this page should rank on its own, set its canonical to itself."
+    schema.missing:
+      name: "No structured data (JSON-LD)"
+      family: "Structured data"
+      priority: 3
+      problem: "No structured data (JSON-LD) on the page."
+      fix: "Add schema that fits the page (Article for posts, Organization or LocalBusiness on the home page, FAQPage where there is a real FAQ; FAQ markup now only helps AI engines read the answers, it no longer earns Google rich results for most sites)."
+    img.alt_missing:
+      name: "Images without alt text"
+      family: "Accessibility"
+      priority: 3
+      problem: "{images_no_alt} of {images} images have no alt text."
+      fix: "Add short alt text that describes each meaningful image."
+    links.broken_internal:
+      name: "Broken internal links"
+      family: "Links"
+      priority: 1
+      problem: "{count} internal link(s) on this page are broken."
+      fix: "Update or remove these links: {links}"
+    kw.striking_distance_title:
+      name: "Ranks {sd_min_position} to {sd_max_position} for a keyword its title does not use"
+      family: "Keywords"
+      priority: 2
+      problem: 'Ranks #{position} for "{keyword}" ({volume}/month) but the title does not use it.'
+      fix: 'Work "{keyword}" naturally into the title (and the H1 if it fits). Pages at positions {sd_min_position} to {sd_max_position} move most from on-page relevance.'
+
+# ---------------------------------------------------------------------------
+# Data signals (dfve/signals.py): Search Console, Bing, GA4, WordPress, GEO.
+# ---------------------------------------------------------------------------
+signals:
+  thresholds:
+    # Typical organic click-through rate by Google position. Used only to say
+    # "this page gets far fewer clicks than its position should".
+    expected_ctr: {1: 0.28, 2: 0.15, 3: 0.10, 4: 0.07, 5: 0.05, 6: 0.04, 7: 0.03, 8: 0.03, 9: 0.025, 10: 0.02}
+    expected_ctr_default: 0.02
+    # Site relative floors: share of the top value, with a minimum. With 5 or
+    # fewer values the minimum alone is used.
+    floor_min_values: 5
+    low_ctr_floor: {share_of_top: 0.15, minimum: 20}
+    query_floor: {share_of_top: 0.1, minimum: 3}
+    bing_floor: {share_of_top: 0.1, minimum: 10}
+    ga4_floor: {share_of_top: 0.1, minimum: 10}
+    low_ctr_max_position: 10
+    low_ctr_share_of_expected: 0.5
+    striking_min_position: 4
+    striking_max_position: 20
+    striking_priority1_max_position: 10
+    striking_max_pages: 40
+    question_gap_above_position: 8
+    competing_share_of_impressions: 0.2
+    competing_min_impressions: 2
+    competing_min_pages: 2
+    bing_max_pages: 25
+    bing_queries_per_page: 8
+    bing_crawl_max: 50
+    ga4_low_engagement_rate: 0.45
+    ga4_key_events_floor_multiple: 2
+    ga4_ai_referrals_min_sessions: 100
+    faq_min_question_headings: 2
+    faq_example_chars: 80
+    question_pattern: '^(how|what|why|when|which|who|where|can|do|does|is|are|should|best|top|vs\b)|\bvs\b|\?$'
+    utility_url_pattern: '/(thank-?you|thanks|cart|checkout|my-account|account|login|register|lost-password|order-received|wishlist|search|privacy-policy|terms[^/]*|cookie[^/]*|refund[^/]*)/?$'
+    skip_post_types: [elementor_library, wp_block, wp_template, wp_template_part, wp_navigation, attachment]
+    org_schema_types: [Organization, LocalBusiness, ProfessionalService, Corporation, Person, Store, Restaurant, MedicalBusiness, LegalService]
+    bing_redirect_issues: [Code301, Code302]
+
+  defaults:
+    window: "the last 28 days"
+    bing_window: "last 28 days"
+    never: "never"
+    "yes": "yes"
+    "no": "no"
+
+  rules:
+    geo.ai_bots_blocked:
+      name: "robots.txt blocks AI engine crawlers"
+      family: "GEO"
+      priority: 1
+      problem: "robots.txt blocks these AI crawlers: {bots}. Pages they cannot read are not cited in their answers."
+      fix: "Edit robots.txt and allow these user agents (remove their Disallow lines), unless blocking them is a deliberate choice."
+    geo.llms_txt_missing:
+      name: "No llms.txt for AI engines"
+      family: "GEO"
+      priority: 3
+      problem: "There is no /llms.txt. It gives AI engines a short, clean map of the site and its key pages."
+      fix: "Publish /llms.txt: one line on what the business does, then links to the main service, product and about pages with one line each."
+    geo.org_schema_missing:
+      name: "No Organization or LocalBusiness schema (AI engines cannot identify the business)"
+      family: "GEO"
+      priority: 1
+      problem: "No page has Organization, LocalBusiness or Person schema. AI engines use it to know who the business is, where it is and what it does."
+      fix: "Add Organization (or LocalBusiness) JSON-LD on the home page: name, logo, url, sameAs links to your social and directory profiles, address and contact if local."
+    geo.faq_schema_missing:
+      name: "Question content without FAQ schema"
+      family: "GEO"
+      priority: 2
+      problem: 'The page has {count} question headings (for example "{example}") but no FAQPage schema, so AI engines and answer engines have a harder time lifting the answers.'
+      fix: "Keep a short direct answer in the first 1 or 2 sentences under each question heading, and add FAQPage JSON-LD with each question and that answer. This is for AI extraction and answer engines only: Google removed FAQ rich results for most sites on 7 May 2026, so do not expect a rich result."
+    gsc.low_ctr:
+      name: "Shown on Google but rarely clicked (title and description need work)"
+      family: "Search Console"
+      priority: 1
+      problem: "Google showed this page {impressions} times at position {position} in {window}, but it got {clicks} clicks ({ctr:.1%}). Pages at this position usually get about {expected_ctr:.0%}."
+      fix: "Rewrite the title and meta description so they promise exactly what the searcher wants (use the main search term, a clear benefit and a reason to click)."
+    gsc.striking_distance:
+      name: "Close to page 1 on Google for a real search (positions {striking_min_position} to {striking_max_position})"
+      family: "Search Console"
+      priority: 2           # 1 when the position is at or above striking_priority1_max_position
+      problem: '"{keyword}": position {position}, {impressions} impressions, {clicks} clicks in {window}. A small push can move it onto page 1 or into the top 3.'
+      fix: 'Use "{keyword}" in the title, H1 and first paragraph, add a section that answers it fully, and link to this page from 2 or 3 related pages with that wording.'
+    gsc.question_gap:
+      name: "People ask this on Google and the page does not answer it well"
+      family: "GEO"
+      priority: 2
+      problem: 'People search "{keyword}" ({impressions} impressions) and Google ranks this page at {position}. AI answers pick pages that answer the question directly.'
+      fix: 'Add a short heading with the question "{keyword}" and a 40 to 60 word direct answer under it, then the detail. An FAQ block (with FAQPage markup) helps AI engines lift the answer; it no longer earns a Google rich result.'
+    gsc.competing_pages:
+      name: "Two or more pages compete for the same search"
+      family: "Search Console"
+      priority: 2
+      problem: 'Google splits "{keyword}" between {count} pages: {listing}.'
+      item: "{page} (position {position}, {impressions} impressions)"
+      fix: "Pick one page to own this search. Merge the other page into it and redirect it, or change the other page so it targets a different search, and link from it to the main page."
+    gsc.not_indexed:
+      name: "Google has not indexed this page (URL Inspection)"
+      family: "Indexing"
+      priority: 1
+      problem: 'Search Console says: "{coverage}". Last crawled: {last_crawl}. In a submitted sitemap: {in_sitemap}.'
+      coverage_default: "Not indexed"
+      # First entry whose any match word is in the coverage text (lower case) wins.
+      fix_by_coverage:
+        - match: [noindex]
+          fix: "The page carries a noindex tag. If it should rank, remove noindex (SEO plugin setting for this page), then request indexing in Search Console."
+        - match: [robots]
+          fix: "robots.txt blocks Googlebot from this page. If it should rank, remove the Disallow rule that matches it, then request indexing."
+        - match: [redirect]
+          fix: "This URL redirects. Link to and list the final URL in the sitemap instead of this one."
+        - match: [soft 404]
+          fix: "Google treats the page as empty. Add real content that answers the search it targets, or redirect it if it has no purpose."
+        - match: ["404", not found]
+          fix: "The page returns not found. Restore it, or redirect it to the closest live page and remove it from the sitemap."
+        - match: [duplicate, canonical]
+          fix: "Google sees this as a duplicate of another URL. Make the content clearly different, or set the canonical to the main URL and link to that one."
+        - match: [crawled]
+          fix: "Google read the page and chose not to index it, usually because it adds too little. Expand it with specific, first-hand content and answers, link to it from strong related pages, then request indexing."
+        - match: [discovered]
+          fix: "Google knows the URL but has not crawled it yet. Link to it from the home page or a busy page, keep it in the sitemap, then request indexing in Search Console."
+        - match: [unknown]
+          fix: "Google has never seen this URL. Add it to the sitemap, link to it from related pages, then request indexing in Search Console."
+      fix: "Open the URL in Search Console URL Inspection, fix the reason it shows, then request indexing."
+    gsc.canonical_mismatch:
+      name: "Google picked a different canonical URL than the page declares"
+      family: "Indexing"
+      priority: 2
+      problem: "The page declares {user_canonical} as its canonical, but Google chose {google_canonical}."
+      fix: "Decide which URL should rank. Point the canonical tag, internal links and the sitemap at that one URL, and redirect or noindex the other if it is a duplicate."
+    gsc.no_impressions:
+      name: "Indexable page that Google never showed in 28 days"
+      family: "Indexing"
+      priority: 2
+      problem: "This page is in the sitemap and indexable, but Google did not show it once in {window}."
+      fix: "Check it in Search Console (URL Inspection) to see if it is indexed. If it is not, request indexing; if it is, give it a clear search target in the title and H1 and link to it from related pages."
+    bing.striking_distance:
+      name: "Close to page 1 on Bing (and Copilot, which searches Bing) for a real search"
+      family: "Bing"
+      priority: 2
+      problem: "Close to page 1 on Bing ({window}): {listing}. Bing results also feed Copilot and ChatGPT search."
+      item: '"{query}" position {position}, {impressions} impressions'
+      fix: "For each search, make one page the clear answer: use the words in its title, H1 and first paragraph, answer it directly near the top, and link to it from related pages with that wording."
+    bing.crawl_issue:
+      name: "Bing reports a crawl issue on this URL (Bing Webmaster crawl issues)"
+      family: "Bing"
+      priority: 2
+      problem: "Bing Webmaster reports crawl issues on this URL: {issues}{http_suffix}. Pages Bing cannot crawl are not shown in Bing or cited by Copilot."
+      http_suffix: " (HTTP {http_code})"
+      # Bing Webmaster crawl issue types. Redirects alone are not a problem to
+      # fix, so a URL whose only issues are bing_redirect_issues is not raised.
+      fix_by_issue:
+        Code4xx: "Bing gets a 4xx error here. Restore the page, or redirect it to the closest live page and remove it from the sitemap and internal links."
+        Code5xx: "Bing gets a server error here. Check the server and error logs for this URL and make it return 200 reliably."
+        BlockedByRobotsTxt: "robots.txt blocks Bingbot from this URL. If it should rank, remove the Disallow rule that matches it."
+        ImportantUrlBlockedByRobotsTxt: "robots.txt blocks Bingbot from an important URL. Remove the Disallow rule that matches it."
+        ContainsMalware: "Bing flags malware on this URL. Clean the site, then request a review in Bing Webmaster Tools."
+        DnsErrors: "Bing could not resolve the domain for this URL. Check the DNS records with your host."
+        TimeOutErrors: "Bing timed out loading this URL. Speed up the server response for this page."
+      fix: "Open the URL in Bing Webmaster Tools (Crawl issues) and fix the reason it shows."
+    ga4.low_engagement:
+      name: "Visitors land here and leave without engaging"
+      family: "Engagement"
+      priority: 2
+      problem: "{sessions} visits landed on this page in {window}; only {engaged} ({rate:.0%}) engaged. Most visitors leave within seconds."
+      fix: "Make the first screen answer why the visitor came: a clear heading that matches the search, the key point or offer above the fold, faster loading, and one obvious next step."
+    ga4.no_key_events:
+      name: "Busy page that never leads to a key event (enquiry, signup)"
+      family: "Conversion"
+      priority: 2
+      problem: "{sessions} visits in {window} and no key events from this page, while other pages do get them."
+      fix: "Add a clear call to action on this page (contact, quote, signup) that matches what the visitor came for, and link to the page that converts best."
+    ga4.no_ai_referrals:
+      name: "No visits from AI assistants (ChatGPT, Perplexity, Gemini, Claude, Copilot)"
+      family: "GEO"
+      priority: 2
+      problem: "{sessions} visits in {window} and none from AI assistants. GA4 undercounts these, but zero usually means AI answers do not cite the site yet."
+      fix: "Work the GEO recommendations: answer real questions directly on the page, add Organization schema and FAQ blocks for AI extraction, publish an llms.txt, and get listed on the sources AI engines already cite for your topics."
+    wp.not_crawlable:
+      name: "Published in WordPress but not reachable from the sitemap or links"
+      family: "Indexing"
+      priority: 2
+      problem: '"{title}" ({type}) is published in WordPress, but it is not in the sitemap and no crawled page links to it.'
+      fix: "Add it to the XML sitemap (check your SEO plugin settings for this post type) and link to it from at least one related page or the menu. If it should not be public, set it to noindex or draft."
+
+# ---------------------------------------------------------------------------
+# Rule families (dfve/families/<name>.py). Each family adds its own section
+# under families, named after its module, and edits no other section:
+#
+#   families:
+#     <name>:
+#       thresholds: {some_limit: 10}
+#       rules:
+#         <name>.<check>:
+#           name: "Short plain name for the summary"
+#           family: "GEO"
+#           priority: 2
+#           problem: "Text with {fields} from real evidence."
+#           fix: "What to do."
+#
+# The family reads it as ctx["ruleset"]["families"]["<name>"], or through
+# families.section(ctx, "<name>") and families.make_finding(...).
+# ---------------------------------------------------------------------------
+families:
+  citation_gap:
+    thresholds:
+      high_min_engines: 2
+      max_sources: 10
+      list_min_items: 3
+      table_min_rows: 2
+      definition_window_chars: 400
+      official_suffixes: [".gov", ".gov.uk", ".gov.in", ".nic.in", ".gov.au", ".gc.ca", ".govt.nz", ".edu", ".ac.uk", ".ac.in", ".edu.au", ".europa.eu", ".mil", ".int"]
+      official_domains: ["who.int", "un.org", "oecd.org", "imf.org", "worldbank.org", "rbi.org.in", "sebi.gov.in", "ico.org.uk", "nhs.uk"]
+      wiki_domains: ["wikipedia.org", "wikimedia.org", "wikihow.com", "wiktionary.org", "fandom.com", "britannica.com"]
+      forum_domains: ["reddit.com", "quora.com", "stackexchange.com", "stackoverflow.com", "mumsnet.com", "accountingweb.co.uk", "warriorforum.com", "producthunt.com", "news.ycombinator.com"]
+      forum_host_prefixes: ["forum.", "forums.", "community.", "discuss.", "answers."]
+      review_domains: ["trustpilot.com", "g2.com", "capterra.com", "capterra.co.uk", "capterra.in", "getapp.com", "softwareadvice.com", "reviews.io", "sitejabber.com", "consumeraffairs.com", "trustradius.com", "tripadvisor.com", "tripadvisor.co.uk", "tripadvisor.in", "feefo.com", "glassdoor.com", "ambitionbox.com", "mouthshut.com"]
+      directory_domains: ["yelp.com", "yell.com", "yellowpages.com", "justdial.com", "sulekha.com", "indiamart.com", "tradeindia.com", "clutch.co", "goodfirms.co", "designrush.com", "upcity.com", "crunchbase.com", "bbb.org", "manta.com", "thomasnet.com", "checkatrade.com", "bark.com", "houzz.com", "zaubacorp.com", "tofler.in", "find-and-update.company-information.service.gov.uk", "opencorporates.com", "angi.com", "thumbtack.com", "practo.com"]
+      media_domains: ["forbes.com", "bbc.co.uk", "bbc.com", "theguardian.com", "nytimes.com", "wsj.com", "ft.com", "reuters.com", "bloomberg.com", "cnbc.com", "businessinsider.com", "techradar.com", "zdnet.com", "techcrunch.com", "theverge.com", "wired.com", "investopedia.com", "nerdwallet.com", "economictimes.indiatimes.com", "indiatimes.com", "livemint.com", "hindustantimes.com", "ndtv.com", "moneycontrol.com", "business-standard.com", "thehindu.com", "telegraph.co.uk", "independent.co.uk", "inc.com", "entrepreneur.com", "smallbusiness.co.uk", "which.co.uk", "moneysavingexpert.com", "medium.com", "substack.com"]
+      social_domains: ["youtube.com", "linkedin.com", "facebook.com", "instagram.com", "x.com", "twitter.com", "tiktok.com", "pinterest.com"]
+      patterns:
+        price_range: '(?:[£$€₹]|\b(?:rs\.?|inr|usd|gbp|eur|aud|cad)\s?)\s?\d[\d,]*(?:\.\d+)?\s?(?:k\b)?\s?(?:to|-|\u2013|\u2014)\s?(?:[£$€₹]|\b(?:rs\.?|inr|usd|gbp|eur|aud|cad)\s?)?\s?\d[\d,]*(?:\.\d+)?(?:\s?k\b)?(?:\s?(?:per|a|/)\s?(?:month|year|hour|day|user|week|mo|yr|hr)\b)?'
+        price: '(?:[£$€₹]\s?\d[\d,]*(?:\.\d+)?(?:\s?(?:k|m|bn|lakh|crore)\b)?|\b(?:rs\.?|inr|usd|gbp|eur|aud|cad)\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s?(?:rupees|pounds|dollars|euros)\b)(?:\s?(?:per|a|/)\s?(?:month|year|hour|day|user|week|mo|yr|hr)\b)?'
+        stats: '\b\d+(?:\.\d+)?\s?%|\b\d+(?:\.\d+)?\s?per\s?cent\b|\b(?:survey|study|poll|research)\b[^.\n]{0,80}?\b\d[\d,]*\b|\b\d[\d,]*\s+(?:respondents|participants|businesses|companies|firms|customers|users|people)\b'
+        table_row: '^\s*\|.*\|.*\|'
+        table_sep: '^\s*\|?\s*:?-{3,}'
+        list_item: '^\s*(?:[-*•]|\d{1,2}[.)])\s+\S'
+        definition: '^\s*(?:\*\*)?[A-Za-z][\w .&''/()]{1,60}?(?:\*\*)?\s+(?:is|are|refers to|means)\s+(?:a|an|the|when|how)\b'
+      format_labels:
+        price_range: "a price range"
+        price: "a specific price"
+        stats: "numbers or survey data"
+        table: "a table"
+        list: "a list"
+        definition: "a short definition"
+      format_fixes:
+        price_range: "a clear price range with what it includes and the date it was checked"
+        price: "a clear price with what it includes and the date it was checked"
+        stats: "real numbers with a named source, such as your own survey or customer data"
+        table: "a comparison table"
+        list: "a short scannable list"
+        definition: "a one sentence definition near the top"
+        none: "check which facts the cited page leads with and cover them with your own real data"
+      optimise_text: "Update the target page {target_url}."
+      create_text: "No page targets this prompt yet, so create the page from the matching create a page recommendation."
+      no_target_text: "There is no target page for this prompt yet (targets are built after the next AI answer run)."
+    rules:
+      citation_gap.prompt_not_cited:
+        name: "AI engines cite other sources for a prompt"
+        family: "GEO"
+        priority: 2
+        problem: 'For the AI prompt "{prompt}", {missing_count} of {answered_count} engines that answered did not cite this site. The top source they cited is {top_domain} ({top_type}), cited by {top_engines} engine(s): {top_url}. Other cited sources: {other_domains}. What the engines used: {won}.'
+        fix: '{target_text} Add what the winning source offers: {add}. Then answer "{prompt}" directly in the first 100 words so the engines can quote this site instead.'
+
+  meta_rules:
+    thresholds:
+      # Title and description lengths are checked once, by the core rules
+      # (crawl.thresholds title_min/title_max and meta_min/meta_max: 50 to 60 and
+      # 120 to 160). This family adds the other meta checks of the spec.
+      keyword_first_max_offset: 3       # characters before the keyword still counts as first
+      max_keywords_in_evidence: 5
+      min_year: 2000
+      separator_pattern: '\s[-\u2013\u2014]\s|\s[-\u2013\u2014]$|^[-\u2013\u2014]\s'
+      year_pattern: '(?<![\d/])((?:19|20)\d{2})(?:\s?[/-]\s?(\d{2}|(?:19|20)\d{2}))?(?![\d])'
+      year_ignore_before: '(?:since|est\.?|established|founded|copyright|©|\(c\))\s*$'
+      claim_pattern: '(?<![\w#])(?:#\s?1|no\.?\s?1|number one|best|leading|top[ -]rated|highest[ -]rated|award[ -]winning|world[ -]class|most trusted|cheapest|guaranteed)(?!\w)|\d+(?:\.\d+)?\s?%\s?(?:roi|return|more|less|faster|cheaper|increase|growth|savings?|off)\b'
+      listicle_before: '\b\d+\s+$'
+      source_markers: ["according to", "source:", "sources:", "survey", "study", "research by", "data from", "report by", "rated by", "awarded by", "as rated", "reviews on", "verified by"]
+      filler_pattern: '^(?:welcome to|looking for|are you|do you|need an?\b|want to|in this (?:article|post|guide|blog)|this (?:page|article|post|blog|guide)|we are|we''re|discover|click here|read (?:on|more)|learn (?:more )?about|find out|check out|here is|here''s|hi\b|hello\b|home\b)'
+    rules:
+      meta_rules.keyword_first:
+        name: "Title does not start with the page's target keyword"
+        family: "Titles"
+        priority: 2
+        problem: 'This page is the target for "{keyword}", but the title {where}: "{title}".'
+        fix: 'Start the title with "{keyword}", then a pipe and the qualifier or brand (for example "{keyword} | {tail}").'
+      meta_rules.dash_separator:
+        name: "Title uses a dash as separator, not a pipe"
+        family: "Titles"
+        priority: 3
+        problem: 'The title separates its parts with a dash: "{title}".'
+        fix: 'Use a pipe between the parts instead (for example "{suggested}").'
+      meta_rules.stale_year_title:
+        name: "Title shows a past year"
+        family: "Titles"
+        priority: 2
+        problem: 'The title says {year} but it is now {current_year}: "{title}".'
+        fix: "Check the page content for {current_year} first. If it is up to date, change the year in the title; if not, update the content or remove the year. Review by hand: the engine never changes a year or number."
+      meta_rules.unsourced_claim:
+        name: "Title or description makes a claim the page does not source"
+        family: "Titles"
+        priority: 2
+        problem: 'The {field} claims "{claim}" and no paragraph on the page that repeats the claim names a source or links to one: "{text}".'
+        fix: "Either add a named source next to the claim on the page (survey, award body, review site, your own data with how it was measured) or remove the claim from the {field}. Review by hand: the engine never edits a claim or number."
+      meta_rules.answer_first:
+        name: "Meta description does not open with the answer"
+        family: "Meta descriptions"
+        priority: 3
+        problem: 'The meta description opens with {opening} instead of the answer: "{meta}".'
+        fix: "Start with what the page answers or offers in plain words (the fact, price, outcome or service), then the brand if it fits. Keep it about 150 characters."
+
+  freshness:
+    thresholds:
+      lookback_years: 6                 # only years within this many years before now are checked
+      max_spots: 10
+      excerpt_chars: 160
+      year_pattern: '(?<![\d/])((?:19|20)\d{2})(?:\s?[/-]\s?(\d{2}|(?:19|20)\d{2}))?(?![\d])'
+      year_ignore_before: '(?:since|est\.?|established|founded|copyright|©|\(c\)|in business since)\s*$'
+      # Years in the opening text only count with a freshness word next to them
+      # (prose like "in 2021 we opened" is history, not a stale page).
+      lead_context_before: '(?:for|as of|updated|update|valid|until|tax year|from)\s*$'
+      lead_context_after: '^\s*(?:guide|update|edition|rates?|thresholds?|list|review|prices?|pricing|budget|trends|rules|changes|figures|allowances?|limits?|tax year)\b'
+      fields: {h1: "H1", h2: "H2", h3: "H3", meta_description: "meta description", main_lead: "opening text"}
+      context_required_in: [main_lead]
+      money_pattern: '£\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?!\d)'
+      percent_pattern: '(\d+(?:\.\d+)?)\s?(?:%|per\s?cent)'
+      sentence_split: '(?<=[.!?])\s+|\n'
+    rules:
+      freshness.old_year:
+        name: "Headings, description or opening text show a past year"
+        family: "Content"
+        priority: 2
+        problem: "The page shows past years where readers and AI engines judge freshness ({reference_year} is the reference year): {spots}."
+        fix: "Review each spot. If the content is still right for {reference_year}, update the year; if it is out of date, update the facts first. The engine never changes a year or number."
+      freshness.fact_superseded:
+        name: "Page states a rate that has since changed (facts table)"
+        family: "Content"
+        priority: 1
+        problem: "The page states figures that have since changed: {items}."
+        item: "{found} for the {label} (that figure applied from {old_from}; since {current_from} it is {current}), in \"{excerpt}\""
+        fix: "Check each figure against the official source ({sources}) and update it, and any calculation built on it, if the page means today's rate. If the page talks about an earlier year on purpose, name that year next to the figure. For review only: the engine never edits a number."
+
+  brand:
+    thresholds:
+      max_spots: 10
+      excerpt_chars: 120
+      schema_org_types: [Organization, LocalBusiness, ProfessionalService, Corporation, Store, Restaurant, MedicalBusiness, LegalService, AccountingService, FinancialService, Brand]
+      # A match is skipped when it is part of a web address or email.
+      address_before: '[@/.]$|www\.$'
+      address_after: '^\.[a-z]{2,}'
+    rules:
+      brand.old_name:
+        name: "Old business name still on the site"
+        family: "GEO"
+        priority: 1
+        problem: 'The old name "{old_name}" still appears {count} time(s): {spots}. AI engines repeat what they read, so they keep using the old name.'
+        fix: 'Replace "{old_name}" with "{brand}" (or the legal name "{legal}" where the legal entity is meant) in each spot, including tables, data files and schema. Review by hand.'
+      brand.spelling_variant:
+        name: "Brand name spelled more than one way"
+        family: "GEO"
+        priority: 2
+        problem: 'The brand is written as {variants} instead of "{brand}": {spots}.'
+        fix: 'Use one spelling, "{brand}" (and "{legal}" for the legal entity), everywhere: body, title, description, schema, tables and data files.'
+      brand.schema_name:
+        name: "Organization schema name does not match the brand"
+        family: "Structured data"
+        priority: 2
+        problem: 'The {type} schema has {field} "{value}", which is not the brand "{brand}" or the legal name "{legal}".'
+        fix: 'Set the schema name to "{brand}" and legalName to "{legal}" so search and AI engines tie the site to one business.'
+
+  # ---- intent (dfve/families/intent.py, TODO 5.5). page_kinds, intent_words and
+  # offering_words are also read by answer_first, evidence and internal_links.
+  intent:
+    thresholds: {}
+    page_kinds:
+      archive_segments: ["tag", "tags", "category", "categories", "author", "page", "feed", "search"]
+      product_post_types: ["product", "download"]
+      blog_post_schema: ["BlogPosting", "NewsArticle", "Article", "TechArticle"]
+      product_schema: ["Product", "ProductGroup", "Offer"]
+      software_schema: ["SoftwareApplication", "WebApplication", "MobileApplication"]
+      service_schema: ["Service", "ProfessionalService", "FinancialService", "AccountingService", "LegalService", "HomeAndConstructionBusiness",
+                       "MedicalBusiness", "LocalBusiness"]
+      pricing_segments: ["pricing", "prices", "price", "plans", "plan", "cost", "costs", "fees", "rates", "quote"]
+      comparison_segments: ["vs", "versus", "compare", "comparison", "alternative", "alternatives"]
+      service_segments: ["service", "services", "solution", "solutions", "expertise", "capabilities", "what-we-do", "outsourcing", "consulting"]
+      product_segments: ["product", "products", "shop", "store"]
+      software_segments: ["software", "app", "apps", "platform", "features", "integrations", "tool", "tools"]
+      location_segments: ["location", "locations", "areas", "area", "cities", "branches", "offices"]
+      contact_segments: ["contact", "contact-us"]
+      about_segments: ["about", "about-us", "team", "company"]
+    intent_words:
+      local: ["near me", "nearby", "near", "local", "in my area", "closest"]
+      transactional: ["buy", "hire", "order", "purchase", "book", "booking", "subscribe", "sign up", "signup", "free trial", "trial", "download",
+                      "coupon", "discount", "deal", "deals", "for sale", "cheap", "get a quote", "quote", "quotes", "shop"]
+      question_starts: ["how", "what", "why", "when", "where", "who", "which", "is", "are", "can", "does", "do", "should", "will"]
+      commercial: ["best", "top", "vs", "versus", "review", "reviews", "compare", "comparison", "alternative", "alternatives", "rated",
+                   "recommended", "service", "services", "agency", "agencies", "company", "companies", "firm", "firms", "provider",
+                   "providers", "consultant", "consultants", "bureau", "bureaus", "software", "tool", "tools", "platform", "platforms",
+                   "outsourcing", "specialist", "specialists", "experts"]
+      informational: ["guide", "tutorial", "tips", "ideas", "examples", "example", "meaning", "definition", "explained", "checklist",
+                      "template", "ways to", "steps", "learn", "benefits", "rules", "requirements"]
+    # DataForSEO serp_item_types that point to an intent when the words do not.
+    serp_feature_intent:
+      local: ["local_pack", "map", "local_services", "google_hotels"]
+      transactional: ["shopping", "popular_products", "commercial_units", "google_flights"]
+      informational: ["featured_snippet", "answer_box"]
+    offering_words:
+      service: ["service", "services", "agency", "agencies", "company", "companies", "firm", "firms", "bureau", "bureaus", "consultant",
+                "consultants", "consultancy", "outsourcing", "outsourced", "provider", "providers", "accountant", "accountants",
+                "specialist", "specialists", "partner", "partners"]
+      software: ["software", "tool", "tools", "app", "apps", "platform", "platforms", "saas", "plugin", "plugins", "program", "programs"]
+    # Page kinds that do not fit a cluster intent.
+    mismatch:
+      informational: ["service", "product", "software", "pricing", "location", "contact"]
+      commercial: ["blog_post", "contact", "archive"]
+      transactional: ["blog_post", "comparison", "archive"]
+      local: ["blog_post", "software", "archive"]
+      navigational: []
+    # A blog post that is a list or comparison ("best", "top", "vs") may serve a commercial cluster.
+    comparison_words: ["best", "top", "vs", "versus", "compare", "comparison", "alternatives", "review", "reviews"]
+    advice:
+      informational: "Searchers want an explanation, not a sales page. Point these queries at a guide or blog post that answers them, and link from it to this page."
+      commercial: "Searchers are comparing providers. Point these queries at a service, product or comparison page, or turn this post into a comparison with clear options and a link to the service page."
+      transactional: "Searchers are ready to act. Point these queries at the service, product or pricing page with a clear call to action, and link to it from this post."
+      local: "Searchers want a provider near them. Point these queries at a location or service page that names the area, with address and contact details."
+    rules:
+      intent.page_type_mismatch:
+        name: "Query intent does not fit the page type"
+        family: "Content"
+        priority: 2
+        problem: 'The {n} target queries of this page are mostly {intent} ({share} of their weight, top query "{q}"), but the page is a {kind}.'
+        fix: "{advice}"
+      intent.offering_mismatch:
+        name: "Queries ask for a service, the page is about software (or the other way round)"
+        family: "Content"
+        priority: 2
+        problem: 'Target queries such as "{q}" ask for {want}, but the page title is about {has} ("{page_word}").'
+        fix: "Point these queries at a page about {want}, or create one. If this page really offers {want}, say so in the title, H1 and opening paragraph."
+
+  # ---- answer_first (dfve/families/answer_first.py, TODO 5.6)
+  answer_first:
+    thresholds:
+      lead_words: 100
+      head_term_share: 0.6
+    number_query_words: ["cost", "costs", "price", "prices", "pricing", "how much", "how many", "how long", "fee", "fees", "rate", "rates",
+                         "salary", "budget", "percentage", "average", "threshold", "minimum", "maximum"]
+    number_pattern: '\d|[£$€₹¥]'
+    direct_pattern: '\b(is|are|means|refers to|costs?|ranges? from|starts? at|takes?|lets|helps|allows|gives|provides|offers|handles|includes|works by|you can|you need|you should|we provide|we offer|we handle|we help|we do)\b'
+    filler_phrases: ["in today's", "fast-paced", "ever-changing", "ever-evolving", "look no further", "welcome to", "are you looking",
+                     "unlock", "elevate", "in the world of", "when it comes to", "it's no secret", "roi"]
+    rules:
+      answer_first.terms_missing:
+        name: "Opening 100 words do not mention the top query"
+        family: "Content"
+        priority: 2
+        problem: 'The first {lead_words} words of this page hold {found} of the {total} main words of its top query "{q}" (missing: {missing}).'
+        fix: 'Rewrite the opening paragraph so it names "{q}" in plain words and answers it in the first sentence or two.'
+      answer_first.no_direct_answer:
+        name: "Opening 100 words do not answer the top query"
+        family: "Content"
+        priority: 2
+        problem: 'The first {lead_words} words mention "{q}" but no sentence gives {what}. The page opens with: "{opening}"'
+        fix: 'Open with a sentence that answers "{q}" directly, with {what}, then explain. Use only facts and figures you can back up.'
+
+  # ---- evidence (dfve/families/evidence.py, TODO 5.7)
+  evidence:
+    thresholds:
+      min_claims: 1
+      high_count: 5
+      max_examples: 5
+    money_kinds: ["service", "product", "software", "pricing"]
+    claims:
+      statistic: ['\b\d+(?:\.\d+)?\s?(?:%|per ?cent\b)', '\b\d+\s+(?:out of|in)\s+\d+\b', '\b\d+(?:\.\d+)?\s?(?:x|times)\s+(?:more|faster|higher|lower|less|better|cheaper)\b',
+                  '\b\d[\d,.]*\s?(?:million|billion|thousand)\b']
+      research: ['\b(?:studies|research|surveys?|statistics|data|reports?|evidence)\s+(?:show|shows|suggests?|found|finds|proves?|reveals?)\b',
+                 '\bexperts\s+(?:say|agree|recommend)\b', '\b(?:scientifically\s+)?proven\s+to\b', '\bit is estimated\b', '\baccording to (?:research|studies|experts)\b']
+      superlative: ['\b(?:leading|largest|biggest|fastest|cheapest|most trusted|most popular|number one|no\.\s?1|top-rated|award-winning|world-class|industry-leading|unrivalled|unrivaled|unmatched|guaranteed)\b',
+                    '#1\b']
+    # Text blanked before claim matching (common phrases that are not claims).
+    ignore: ['\d+(?:\.\d+)?\s?%\s+off\b', '\bup to \d+%\s+off\b', '\b(?:19|20)\d{2}\b']
+    sources:
+      named: ['\b[Aa]ccording to (?!research\b|studies\b|experts\b)(?:the\s+)?[A-Z0-9]', '\b(?:Source|Sources|Cited by|Data from)\s*:?\s+[A-Z]',
+              '\((?:[A-Z][\w&.]*\s?){1,5},?\s(?:19|20)\d{2}\)', '\b(?:survey|study|report|research|census|analysis|data|figures|index)\s+(?:by|from|of)\s+(?:the\s+)?[A-Z]',
+              '\b(?!The\b|This\b|That\b|These\b|Our\b|Their\b|Its\b|A\b|An\b|One\b|Recent\b|New\b|Latest\b)[A-Z][A-Za-z&]+(?:''s)?\s+(?:survey|study|report|research|census|data|figures|index)\b']
+      first_party: ['\b(?:our|we)\s+(?:own\s+)?(?:data|survey(?:ed)?|analysis|analysed|analyzed|research|study|studied|audit(?:ed)?|tracked|measured)\b',
+                    '\bcase stud(?:y|ies)\b', '\bour clients?\b']
+    rules:
+      evidence.unsourced_claims:
+        name: "Claims without a source or proof nearby"
+        family: "Content"
+        priority: 3
+        problem: '{count} of {total} claims on this page have no source, link or first-party proof in the same paragraph (for example "{example}").'
+        fix: "Next to each claim, link the named source (a study, survey or official page) or your own proof (a case study, your data). Remove or soften claims you cannot back up. Do not change a number without checking it."
+      evidence.case_study_not_linked:
+        name: "Case studies exist but this page does not link to one"
+        family: "Content"
+        priority: 2
+        problem: "The business profile lists {n} case studies, but this page links to none of them."
+        fix: "Link the most relevant case study from this page, next to the claim it proves (for example {first})."
+
+  # ---- internal_links (dfve/families/internal_links.py, TODO 5.8)
+  internal_links:
+    thresholds:
+      min_inbound: 3
+      nav_share: 0.6
+      nav_min_pages: 5
+      max_suggestions: 8
+      max_listed: 20
+      redirect_high: 5
+    money_kinds: ["service", "product", "software", "pricing"]
+    rules:
+      internal_links.orphan_money_page:
+        name: "Money page with no internal links pointing to it"
+        family: "Links"
+        priority: 1
+        problem: "No crawled page links to this page, so search engines and AI crawlers find it only through the sitemap."
+        fix: 'Link to it with the anchor text "{anchor}" from {sources}.'
+      internal_links.under_linked:
+        name: "Money page with too few internal links"
+        family: "Links"
+        priority: 2
+        problem: "Only {n} crawled page(s) link to this page (at least {min_inbound} expected for a money page)."
+        fix: 'Add links with the anchor text "{anchor}" from {sources}.'
+      internal_links.missing_cluster_links:
+        name: "Related pages do not link to the money page"
+        family: "Links"
+        priority: 3
+        problem: "{n} related page(s) on the same topic do not link to this page."
+        fix: 'Add a link with the anchor text "{anchor}" from {sources}.'
+      internal_links.not_in_home_nav:
+        name: "Money page not linked from the home page or menu"
+        family: "Links"
+        priority: 2
+        problem: "This {kind} page is not linked from the home page or the site menu."
+        fix: 'Add it to the main menu or link it from the home page with the anchor text "{anchor}".'
+      internal_links.via_redirect:
+        name: "Internal links that go through a redirect"
+        family: "Links"
+        priority: 3
+        problem: "{count} internal link(s) on this page point to a URL that redirects."
+        fix: "Change each link to its final URL: {pairs}."

@@ -14,13 +14,15 @@ GEO score (how close the site is to being cited by AI answers):
   citations 35%   share of AI answers (ChatGPT, Claude, Gemini, Perplexity,
                   Google AI Overviews, AI Mode) that cite the site
   mentions  25%   share of AI answers that name the business
-  readiness 40%   AI crawlers allowed, llms.txt, Organization schema, FAQ schema
-                  where pages ask questions, question searches answered"""
+  readiness 40%   AI crawlers allowed, llms.txt, Organization schema, FAQ markup
+                  where pages ask questions (for AI extraction only: FAQ rich results
+                  left Google for most sites on 7 May 2026), question searches answered"""
 from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
 
+from . import ruleset
 from .db import col
 from .llm_runs import week_start
 
@@ -140,9 +142,17 @@ def build(site: dict) -> dict:
         "seo_parts": {k: round(v) if v is not None else None for k, v in seo_parts.items()},
         "geo_parts": {k: round(v) if v is not None else None for k, v in geo_parts.items()},
         "missing": missing, "source": "engine",
+        # Ruleset in force when these scores were worked out; crawl_ruleset_version is the stamp on the findings they count.
+        "ruleset_version": ruleset.version(), "crawl_ruleset_version": (crawl or {}).get("ruleset_version"),
     }
     col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": ws}, {"$set": doc}, upsert=True)
-    return {k: doc[k] for k in ("seo_score", "geo_score", "runs", "citation_rate", "mention_rate", "share_of_voice", "missing")}
+    # Written summary (5.14): words only, every number checked against these stored facts; skipped with a note without Claude.
+    from . import narrative
+    stored = col("ve_weekly_reports").find_one({"site_id": site_id, "week_start": ws}) or doc
+    nar = narrative.build(site, stored)
+    out = {k: doc[k] for k in ("seo_score", "geo_score", "runs", "citation_rate", "mention_rate", "share_of_voice", "missing", "ruleset_version")}
+    out["narrative"] = nar
+    return out
 
 
 def _is_us(brand: str, site: dict) -> bool:

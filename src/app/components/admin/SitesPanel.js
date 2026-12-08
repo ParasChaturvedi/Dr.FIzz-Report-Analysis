@@ -24,10 +24,33 @@ function evVal(v) {
   return String(v);
 }
 
+// Query, prompt and winning source of a rec (spec 5.10). Top level fields
+// first; older recs kept them under evidence. All optional.
+function recRefs(r) {
+  const pid = r?.prompt_id != null ? String(r.prompt_id) : null;
+  return {
+    query: r?.query ?? r?.evidence?.query ?? null,
+    prompt: r?.prompt ?? r?.evidence?.prompt ?? (pid ? `prompt id ${pid} (not in the current set)` : null),
+    source: r?.competitor_source ?? r?.evidence?.competitor_source ?? null,
+  };
+}
+const isUrl = (v) => /^https?:\/\//i.test(String(v || ""));
+
+// Written summary from the engine (Claude narrative layer). Narrative only, never numbers.
+function NarrativeCard({ n, title = "Written summary" }) {
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div style={{ fontWeight: 700, fontSize: 14, color: "#111" }}>{title}</div>
+      <div style={{ fontSize: 13.5, color: "#374151", marginTop: 6, whiteSpace: "pre-wrap", maxWidth: "80ch" }}>{n.text}</div>
+      <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 6 }}>Written {when(n.created_at)}{n.week_start ? ` for the week of ${date(n.week_start)}` : ""}{n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}. Numbers come from the measurements, not from this text.</div>
+    </div>
+  );
+}
+
 // Checklist CSV of recommendations (for edits made by hand or on non-WordPress pages).
 function downloadChecklist(host, items) {
   const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const ev = (r) => [r.evidence?.query && `Query: ${r.evidence.query}`, r.evidence?.prompt && `Prompt: ${r.evidence.prompt}`, r.evidence?.competitor_source && `Winning source: ${r.evidence.competitor_source}`].filter(Boolean).join("; ");
+  const ev = (r) => { const x = recRefs(r); return [x.query && `Query: ${x.query}`, x.prompt && `Prompt: ${x.prompt}`, x.source && `Winning source: ${x.source}`].filter(Boolean).join("; "); };
   const rows = [["Priority", "Page", "Rule", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]]
     .concat(items.map((r) => [`P${r.priority ?? ""}`, r.url, r.rule_id || r.family || "", r.problem, ev(r), r.fix, r.copy || "", r.status]));
   const blob = new Blob([rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
@@ -551,8 +574,10 @@ function GeoTab({ d, siteId, act, reload }) {
         <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} what="How close the site is to fully optimised for Google." />
         <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} what="How close the site is to being cited and named by AI answers." />
       </div>
-      {w ? <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 8 }}>Week of {date(w.week_start)}, updated {when(w.created_at)}.{w.missing?.length ? ` Not in the score yet: ${w.missing.join(", ")}.` : ""} Every recommendation is aimed at taking both scores to 100.</div>
+      {w ? <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 8 }}>Week of {date(w.week_start)}, updated {when(w.created_at)}.{w.missing?.length ? ` Not in the score yet: ${w.missing.join(", ")}.` : ""} Every recommendation is aimed at taking both scores to 100.{w.ruleset_version ? ` Ruleset ${w.ruleset_version}.` : ""}</div>
         : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis and AI answer check. They update every week on their own." /></div>}
+      {w && (d.narratives?.weekly ? <div className="mt-3"><NarrativeCard n={d.narratives.weekly} title="This week in writing" /></div>
+        : <div className="mt-3"><Empty title="No written summary yet" why={d.narratives?.weekly_note || "This week's report has no written summary yet."} /></div>)}
 
       <H>AI answers this week</H>
       <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={MEASURED.map((k) => {
@@ -1031,6 +1056,8 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const [tab, setTab] = useState("analysis");
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  const [recView, setRecView] = useState("all");
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) { setError(""); setRes(null); }
@@ -1063,6 +1090,21 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   }, [jobOpen, res, load]);
   const analyze = async (location_name) => {
     try { await act({ action: "analyze", site_id: siteId, location_name: location_name || undefined }); load(true); } catch (e) { setError(e.message); }
+  };
+  // Recommendations + weekly report PDF, built on the server from the same data as this page.
+  const downloadPdf = async () => {
+    setPdfBusy(true);
+    try {
+      const r = await fetch(`/api/plugin-sites/report-pdf?site_id=${encodeURIComponent(siteId)}`, { cache: "no-store" });
+      if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || "Could not build the PDF."); }
+      const blob = await r.blob();
+      const name = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "doctorfizz-report.pdf";
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    } catch (e) { setError(e.message); }
+    setPdfBusy(false);
   };
   const renew = async () => { try { await act({ action: "renew", site_id: siteId }); load(); } catch (e) { setError(e.message); } };
   const unlink = async () => {
@@ -1110,6 +1152,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         {d.key?.expires_at && <div style={{ fontSize: 13, color: "#4B5563" }}>Access until <b style={{ color: "#111" }}>{date(d.key.expires_at)}</b></div>}
         <div className="flex gap-2">
           <button onClick={load} style={btn(false)}>Refresh</button>
+          <button onClick={downloadPdf} disabled={pdfBusy} style={btn(false)} title="Scores, weekly changes, open recommendations, targets and baseline">{pdfBusy ? "Building PDF…" : "Download PDF"}</button>
           {!isAdmin && <button onClick={unlink} disabled={busy} style={btn(false)}>Remove</button>}
         </div>
       </div>
@@ -1206,22 +1249,37 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
 
       {tab === "recommend" && (
         <div className="mt-3">
-          {!d.recommend.items.length ? <Empty title="No recommendations yet" why={d.recommend.note} /> : (
+          {d.narratives?.weekly && <div className="mb-3"><NarrativeCard n={d.narratives.weekly} title="This week in writing" /></div>}
+          {!d.recommend.items.length ? <Empty title="No recommendations yet" why={d.recommend.note} /> : (() => {
+            const gaps = d.recommend.items.filter((r) => r.citation_gap);
+            const shown = recView === "gaps" ? gaps : d.recommend.items;
+            return (
             <>
               <div className="flex items-center gap-3 flex-wrap" style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Ruleset {d.recommend.ruleset_version || "unknown"}.</div>
+                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.</div>
+                <select value={recView} onChange={(e) => setRecView(e.target.value)} style={inputStyle} aria-label="Which recommendations">
+                  <option value="all">All ({d.recommend.items.length})</option>
+                  <option value="gaps">Citation gaps ({gaps.length})</option>
+                </select>
                 <button onClick={() => downloadChecklist(d.site.host, d.recommend.items)} style={btn(false)}>Download checklist (CSV)</button>
               </div>
-              <Table head={["Priority", "Page", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]} rows={d.recommend.items.map((r) => (
+              {recView === "gaps" && !gaps.length ? <Empty title="No citation gaps open" why="A citation gap is a prompt where the AI engines cite another source instead of this site. None are open right now, or the AI answer checks have not run yet." /> : (
+              <Table head={["Priority", "Page", "Problem", "Query or prompt", "Winning source", "Evidence", "Exact fix", "Suggested text", "Status"]} rows={shown.map((r) => { const x = recRefs(r); return (
                 <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}>
-                  <td className={td}>P{r.priority ?? "?"}</td>
+                  <td className={td}>P{r.priority ?? "?"}{r.citation_gap && <div className="mt-1"><Pill tone="warn">Citation gap</Pill></div>}</td>
                   <td className={td}>{r.url ? <a href={r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{r.url}</a> : <span style={{ color: "#92400E" }}>No page yet: create one</span>}</td>
                   <td className={td}>{r.problem}</td>
+                  <td className={td} style={{ fontSize: 12.5, color: "#4B5563", maxWidth: 260 }}>
+                    {x.query && <div>Query: {x.query}</div>}
+                    {x.prompt && <div>Prompt: {x.prompt}</div>}
+                    {!x.query && !x.prompt && <span style={{ color: "#9CA3AF" }}>none (page level check)</span>}
+                  </td>
+                  <td className={td} style={{ fontSize: 12.5, maxWidth: 240, wordBreak: "break-all" }}>
+                    {x.source ? (isUrl(x.source) ? <a href={x.source} target="_blank" rel="noopener noreferrer">{x.source}</a> : x.source) : <span style={{ color: "#9CA3AF" }}>none recorded</span>}
+                  </td>
                   <td className={td} style={{ fontSize: 12.5, color: "#4B5563" }}>
-                    {r.evidence?.query && <div>Query: {r.evidence.query}</div>}
-                    {r.evidence?.prompt && <div>Prompt: {r.evidence.prompt}</div>}
                     {r.evidence?.metrics && <div>{Object.entries(r.evidence.metrics).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${evVal(v)}`).join(", ")}</div>}
-                    {r.evidence?.competitor_source && <div>Winning source: <a href={r.evidence.competitor_source} target="_blank" rel="noopener noreferrer">{r.evidence.competitor_source}</a></div>}
+                    {r.ruleset_version && <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Ruleset {r.ruleset_version}</div>}
                   </td>
                   <td className={td}>{r.fix}</td>
                   <td className={td} style={{ fontSize: 12.5 }}>{r.copy || ""}</td>
@@ -1236,9 +1294,20 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                     {r.decided_by && <div style={{ fontSize: 11.5, color: "#6B7280", marginTop: 4 }}>by {String(r.decided_by).replace(/^(app|wordpress):/, "")}</div>}
                   </td>
                 </tr>
-              ))} />
+              ); })} />)}
             </>
-          )}
+            );
+          })()}
+          <H>Page summaries</H>
+          {d.narratives?.pages?.length
+            ? <Table head={["Page", "Summary", "Written"]} rows={d.narratives.pages.map((n) => (
+                <tr key={n.url} style={{ borderTop: "1px solid #F1F1F4" }}>
+                  <td className={td} style={{ maxWidth: 260, wordBreak: "break-all" }}><a href={n.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{n.url}</a></td>
+                  <td className={td} style={{ whiteSpace: "pre-wrap", minWidth: 320 }}>{n.text}</td>
+                  <td className={td} style={{ fontSize: 12, color: "#6B7280" }}>{when(n.created_at)}{n.ruleset_version ? <div>Ruleset {n.ruleset_version}</div> : null}</td>
+                </tr>
+              ))} />
+            : <Empty title="No page summaries yet" why={d.narratives?.pages_note || "No page summaries have been written yet."} />}
         </div>
       )}
 

@@ -23,8 +23,8 @@ SITE = {
 <url><loc>http://127.0.0.1:{port}/</loc></url><url><loc>http://127.0.0.1:{port}/a/</loc></url>
 <url><loc>http://127.0.0.1:{port}/b/</loc></url><url><loc>http://127.0.0.1:{port}/gone/</loc></url>
 <url><loc>http://127.0.0.1:{port}/private/x/</loc></url><url><loc>http://127.0.0.1:{port}/hidden/</loc></url></urlset>"""),
-    "/": ("text/html", '<html lang="en"><head><title>Acme Widgets: handmade widgets for every workshop</title><meta name="viewport" content="width=device-width">'
-          '<meta name="description" content="Acme makes handmade widgets for workshops and studios, built to last and repaired for free when they break.">'
+    "/": ("text/html", '<html lang="en"><head><title>Acme Widgets: handmade widgets for every home workshop</title><meta name="viewport" content="width=device-width">'
+          '<meta name="description" content="Acme makes handmade widgets for workshops and studios, built to last for decades and repaired for free whenever they break.">'
           '<script type="application/ld+json">{"@context":"https://schema.org","@type":"Organization","name":"Acme"}</script></head>'
           '<body><h1>Acme Widgets</h1><a href="/a/">A</a><a href="/b/">B</a><a href="/broken-link/">x</a><img src="x.png">' + LONG + "</body></html>"),
     "/a/": ("text/html", "<html><head><title>Same</title></head><body><h1>A</h1><h1>A2</h1>short page</body></html>"),
