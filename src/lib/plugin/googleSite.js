@@ -157,8 +157,8 @@ function serviceStem(service, locWords) {
   if (!w) return null;
   return w.replace(/(ing|ed|es|s|e)$/, "") || w;
 }
-// Currency symbol and words for the profile's main country (first location), for the Commercial cut.
-// Symbols match anywhere; words only as whole words, so "rs" does not hit "hours".
+// Currency symbol for the profile's main country (first location), for the Commercial cut.
+// Countries whose currency has no common symbol (UAE, South Africa) use the currency code instead.
 const EUROZONE = ["austria", "belgium", "croatia", "cyprus", "estonia", "finland", "france", "germany", "greece", "ireland", "italy", "latvia", "lithuania", "luxembourg", "malta", "netherlands", "portugal", "slovakia", "slovenia", "spain"];
 const CURRENCY = [
   [["india"], { symbols: ["₹"], words: ["rs", "inr", "rupees"] }],
@@ -176,11 +176,11 @@ export function currencyFor(country) {
 }
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function commercialRegex(country) {
+  // PDF pattern (cost|price|pricing|fee|£|\$|charge), with the currency symbols set per location.
+  // A country with no known symbol keeps the PDF's own £ and $.
   const cur = currencyFor(country);
-  const parts = ["(cost|price|pricing|fee|charge)"];
-  if (cur?.symbols.length) parts.push(cur.symbols.map(esc).join("|"));
-  if (cur?.words.length) parts.push(`\\b(${cur.words.map(esc).join("|")})\\b`);
-  return parts.join("|");
+  const syms = cur?.symbols?.length ? cur.symbols : cur?.words?.length ? cur.words : ["£", "$"];
+  return `(cost|price|pricing|fee|${syms.map(esc).join("|")}|charge)`;
 }
 
 // Search Console runs RE2, which has no lookahead, lookbehind, backreferences or
@@ -208,7 +208,8 @@ export function cutDefs(host, prof) {
     { name: "Comparison", regex: "\\b(best|top|vs|versus|compare|alternative)\\b", mode: "include" },
     { name: "Commercial", regex: commercialRegex(country), mode: "include",
       ...(cur ? { from: `currency for ${country} (main country in the business profile)` } : country ? { from: `no currency mapped for ${country}, price words only` } : {}) },
-    { name: "Local", regex: cities.length ? `\\b(near me|nearby|${cities.map(esc).join("|")})\\b` : "\\b(near me|nearby|in [a-z]+)\\b", mode: "include",
+    // PDF pattern \b(near me|in [a-z]+|<city list>)\b, the city list taken from the business profile.
+    { name: "Local", regex: `\\b(near me|in [a-z]+${cities.length ? "|" + cities.map(esc).join("|") : ""})\\b`, mode: "include",
       ...(cities.length ? { from: "cities in the business profile" } : {}) },
   ];
   const locWords = new Set((prof?.locations || []).flatMap((l) => [l.country, ...(l.cities || [])]).join(" ").toLowerCase().split(/\s+/));
@@ -217,7 +218,7 @@ export function cutDefs(host, prof) {
     const stem = serviceStem(svc, locWords);
     if (!stem || stem.length < 3 || usedStems.has(stem)) continue;
     usedStems.add(stem);
-    defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}[a-z]*`, mode: "include", from: "services in the business profile" });
+    defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}(e|ed|ing)?`, mode: "include", from: "services in the business profile" });
   }
   if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude", ...(prof?.brand_name ? { from: "brand names in the business profile" } : {}) });
   return defs;
