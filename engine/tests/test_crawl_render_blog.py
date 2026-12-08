@@ -193,3 +193,14 @@ def test_crawl_site_without_playwright_notes_skip(blog_site, monkeypatch):
     assert c["status"] == "ok" and "rendering skipped: playwright not installed" in c["discovery"]["notes"]
     app = [p for p in c["pages"] if p["url"].endswith("/app/")][0]
     assert app["needs_render"] is True and app["rendered"] is False
+
+
+def test_wp_core_page_sitemap_is_not_a_post_sitemap():
+    from dfve.crawl import POST_SITEMAP_RE, NOT_POST_SITEMAP_RE
+    def is_post(p):
+        return bool(POST_SITEMAP_RE.search(p)) and not NOT_POST_SITEMAP_RE.search(p)
+    assert is_post("/wp-sitemap-posts-post-1.xml")
+    assert not is_post("/wp-sitemap-posts-page-1.xml")
+    assert not is_post("/wp-sitemap-posts-pb_project-1.xml")
+    assert is_post("/post-sitemap.xml")
+    assert not is_post("/page-sitemap.xml")

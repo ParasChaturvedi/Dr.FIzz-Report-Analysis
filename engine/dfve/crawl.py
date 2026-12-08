@@ -90,7 +90,9 @@ def _parse_sitemap(xml_text: str, lastmods: dict | None = None):
 BLOG_INDEX_RE = re.compile(r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(blog|news|articles|insights|posts|stories|journal)/?$", re.I)
 BLOG_SECTION_RE = re.compile(r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(blog|news|articles|insights|posts|stories|journal)/[^/]+", re.I)
 DATED_POST_RE = re.compile(r"^/(?:19|20)\d{2}/\d{1,2}/(?:\d{1,2}/)?[^/]+")
-POST_SITEMAP_RE = re.compile(r"(post-sitemap|sitemap-posts|posts-post|sitemap-post\b|blog|news|article)", re.I)
+POST_SITEMAP_RE = re.compile(r"(post-sitemap|sitemap-posts-post|posts-post|sitemap-post\b|blog|news|article)", re.I)
+# WordPress core names page and custom type sitemaps wp-sitemap-posts-<type>-N.xml; only <type>=post holds blog posts.
+NOT_POST_SITEMAP_RE = re.compile(r"(sitemap-posts-(?!post-)|page-sitemap|sitemap-page)", re.I)
 NOT_POST_RE = re.compile(r"/(page/\d+|tag|tags|category|categories|author|feed|wp-json|search|comments)(/|$)|[?&](paged?|s)=", re.I)
 
 
@@ -245,7 +247,7 @@ def discover(c: httpx.Client, base: str, host: str) -> dict:
         if u or m:
             out["sitemaps"].append(sm)
         urls += u
-        if POST_SITEMAP_RE.search(urlparse(sm).path):
+        if POST_SITEMAP_RE.search(urlparse(sm).path) and not NOT_POST_SITEMAP_RE.search(urlparse(sm).path):
             post_map_urls.update(norm_url(x) for x in u)
         sm_queue += [x for x in m if x not in seen_maps]
     out["sitemap_urls"] = list(dict.fromkeys(norm_url(u) for u in urls if same_site(u, host) and not SKIP_EXT.search(u)))
