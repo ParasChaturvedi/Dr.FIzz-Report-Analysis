@@ -406,9 +406,14 @@ function GeoTab({ d, siteId, act, reload }) {
         ))} />
       </>)}
 
+      {w?.tracked_competitors?.length > 0 && (
+        <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>
+          Competitors from your business profile, answers naming them this week: {w.tracked_competitors.map((c) => `${c.competitor} ${c.answers}`).join(", ")}.
+        </div>
+      )}
       {w?.top_brands?.length > 0 && (<>
         <H>Who AI answers name instead</H>
-        <Table head={["Brand", "Answers naming it"]} rows={w.top_brands.map((b, i) => (<tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{b.brand}</td><td className={td}>{b.answers}</td></tr>))} />
+        <Table head={["Brand", "Answers naming it"]} rows={w.top_brands.map((b, i) => (<tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{b.brand}{b.competitor ? <span style={{ color: "#92400E" }}> (your competitor)</span> : ""}</td><td className={td}>{b.answers}</td></tr>))} />
       </>)}
 
       <H>Keyword shortlist</H>
@@ -562,6 +567,126 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
   );
 }
 
+/* ---------------- Business profile (versioned; feeds locations, brand names, services, competitors) ---------------- */
+const splitList = (s) => String(s || "").split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+const Field = ({ label, hint, children }) => (
+  <label className="block mt-3">
+    <div style={{ fontSize: 13, fontWeight: 600, color: "#111" }}>{label}</div>
+    {hint && <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 4 }}>{hint}</div>}
+    {children}
+  </label>
+);
+function BusinessTab({ d, siteId, act, canRun }) {
+  const [p, setP] = useState(null);
+  const [hist, setHist] = useState([]);
+  const [msg, setMsg] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [loadErr, setLoadErr] = useState("");
+  const countries = d.engine?.countries || [];
+  const actRef = useRef(act);
+  actRef.current = act;
+  const load = useCallback(async () => {
+    try {
+      const r = await actRef.current({ action: "profile_get", site_id: siteId });
+      const pr = r.profile || {};
+      setP({
+        draft: !!pr.draft, sources: pr.sources || {}, version: pr.version || null,
+        brand_name: pr.brand_name || "", legal_name: pr.legal_name || "", old_names: (pr.old_names || []).join(", "),
+        services: (pr.services || []).join("\n"), case_studies: (pr.case_studies || []).join("\n"), language_code: pr.language_code || "en",
+        competitors: (pr.competitors || []).length ? pr.competitors : [{ name: "", domain: "" }],
+        locations: (pr.locations || []).length ? pr.locations.map((l) => ({ country: l.country, cities: (l.cities || []).join(", ") })) : [{ country: "", cities: "" }],
+      });
+      setHist(r.history || []);
+    } catch (e) { setLoadErr(e.message); }
+  }, [siteId]);
+  useEffect(() => { load(); }, [load]);
+  if (loadErr) return <div className="mt-3"><Empty title="The business profile could not be loaded" why={loadErr} /></div>;
+  if (!p) return <div className="mt-3" style={{ fontSize: 13, color: "#6B7280" }}>Loading…</div>;
+  const set = (k, v) => setP((x) => ({ ...x, [k]: v }));
+  const setRow = (k, i, f, v) => setP((x) => ({ ...x, [k]: x[k].map((r, j) => (j === i ? { ...r, [f]: v } : r)) }));
+  const addRow = (k, row) => setP((x) => ({ ...x, [k]: [...x[k], row] }));
+  const delRow = (k, i) => setP((x) => ({ ...x, [k]: x[k].filter((_, j) => j !== i) }));
+  const save = async (e) => {
+    e.preventDefault();
+    setSaving(true); setMsg("");
+    try {
+      const r = await act({ action: "profile_save", site_id: siteId, profile: {
+        brand_name: p.brand_name, legal_name: p.legal_name, old_names: splitList(p.old_names), services: splitList(p.services),
+        case_studies: splitList(p.case_studies), language_code: p.language_code,
+        competitors: p.competitors.filter((c) => c.name || c.domain),
+        locations: p.locations.filter((l) => l.country).map((l) => ({ country: l.country, cities: splitList(l.cities) })),
+      } });
+      setMsg(r.unchanged ? "Nothing changed, so no new version was saved." : `Saved as version ${r.profile.version}. The next analysis and the weekly runs use it.`);
+      load();
+    } catch (err) { setMsg(err.message); }
+    setSaving(false);
+  };
+  const ta = { ...inputStyle, width: "100%", minHeight: 84, fontFamily: FONT };
+  const inp = { ...inputStyle, width: "100%" };
+  const src = (k) => (p.draft && p.sources[k] ? <span style={{ color: "#92400E" }}> Filled from: {p.sources[k]}. Check it.</span> : null);
+  return (
+    <form onSubmit={save} className="mt-3 rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF", maxWidth: 820 }}>
+      <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Business profile</div>
+      <div style={{ fontSize: 12.5, color: "#6B7280" }}>
+        {p.draft
+          ? "Not saved yet. Fields below come only from what the site itself shows; empty fields were not found. Check them and save."
+          : `Version ${p.version}. Every save keeps the old version.`}{" "}
+        DoctorFizz uses this for the target country and cities, the language, which names count as your brand in AI answers and Search Console, the services behind the prompts, and the competitors to track.
+      </div>
+
+      <H>Where you sell</H>
+      {p.locations.map((l, i) => (
+        <div key={i} className="flex gap-2 flex-wrap items-center mt-2">
+          <select value={l.country} onChange={(e) => setRow("locations", i, "country", e.target.value)} aria-label={`Target country ${i + 1}`} style={{ ...inputStyle, padding: "8px 10px" }}>
+            <option value="">Choose a country</option>
+            {[...new Set([...countries, l.country].filter(Boolean))].map((c) => <option key={c} value={c}>{c}</option>)}
+          </select>
+          <input value={l.cities} onChange={(e) => setRow("locations", i, "cities", e.target.value)} placeholder="Cities or regions, separated by commas (optional)" aria-label={`Cities for ${l.country || "this country"}`} style={{ ...inputStyle, flex: 1, minWidth: 220 }} />
+          {i === 0 ? <span style={{ fontSize: 12, color: "#6B7280" }}>main market</span>
+            : <button type="button" onClick={() => delRow("locations", i)} style={btn(false)}>Remove</button>}
+        </div>
+      ))}
+      {p.locations.length < 10 && <button type="button" className="mt-2" onClick={() => addRow("locations", { country: "", cities: "" })} style={btn(false)}>Add a country</button>}
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>{src("locations")} Keyword data, AI Overviews and AI Mode checks use the main market. Cities shape the Local search cut and the prompts.</div>
+      <Field label="Language" hint="Two letters, for example en, hi, de.">
+        <input value={p.language_code} onChange={(e) => set("language_code", e.target.value)} maxLength={2} style={{ ...inputStyle, width: 80 }} />
+      </Field>
+
+      <H>Names</H>
+      <Field label="Brand name">{src("brand_name")}<input value={p.brand_name} onChange={(e) => set("brand_name", e.target.value)} style={inp} /></Field>
+      <Field label="Legal name" hint="As registered, if different."><input value={p.legal_name} onChange={(e) => set("legal_name", e.target.value)} style={inp} /></Field>
+      <Field label="Old names" hint="Names the business used before. AI answers still repeat them. Separate with commas."><input value={p.old_names} onChange={(e) => set("old_names", e.target.value)} style={inp} /></Field>
+
+      <H>What you sell</H>
+      <Field label="Services" hint="One per line. Each one gets its own Search Console cut and shapes the AI prompts.">{src("services")}<textarea value={p.services} onChange={(e) => set("services", e.target.value)} style={ta} /></Field>
+      <Field label="Case study pages" hint="Full URLs, one per line. Used as proof when we check pages for evidence."><textarea value={p.case_studies} onChange={(e) => set("case_studies", e.target.value)} style={ta} /></Field>
+
+      <H>Competitors</H>
+      <div style={{ fontSize: 12, color: "#6B7280" }}>Businesses you compete with. AI answers that name them are counted against your share of voice.</div>
+      {p.competitors.map((c, i) => (
+        <div key={i} className="flex gap-2 flex-wrap items-center mt-2">
+          <input value={c.name} onChange={(e) => setRow("competitors", i, "name", e.target.value)} placeholder="Name" aria-label={`Competitor ${i + 1} name`} style={{ ...inputStyle, flex: 1, minWidth: 180 }} />
+          <input value={c.domain} onChange={(e) => setRow("competitors", i, "domain", e.target.value)} placeholder="Website, for example example.com" aria-label={`Competitor ${i + 1} website`} style={{ ...inputStyle, flex: 1, minWidth: 180 }} />
+          <button type="button" onClick={() => delRow("competitors", i)} style={btn(false)}>Remove</button>
+        </div>
+      ))}
+      {p.competitors.length < 15 && <button type="button" className="mt-2" onClick={() => addRow("competitors", { name: "", domain: "" })} style={btn(false)}>Add a competitor</button>}
+
+      <div className="flex gap-3 items-center flex-wrap mt-5">
+        {canRun
+          ? <button type="submit" disabled={saving || !p.locations.some((l) => l.country)} style={btn(true)}>{saving ? "Saving…" : p.draft ? "Save profile" : "Save as new version"}</button>
+          : <span style={{ fontSize: 13, color: "#6B7280" }}>Access for this website has ended, so the profile cannot be changed.</span>}
+        {msg && <span style={{ fontSize: 13, color: "#374151" }}>{msg}</span>}
+      </div>
+      {hist.length > 0 && (
+        <div className="mt-4" style={{ fontSize: 12, color: "#6B7280" }}>
+          History: {hist.map((h) => `v${h.version} ${date(h.created_at)}${h.changed?.length ? ` (${h.changed.join(", ").replace(/_/g, " ")})` : ""}`).join(" · ")}
+        </div>
+      )}
+    </form>
+  );
+}
+
 function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const [res, setRes] = useState(null);
   const [error, setError] = useState("");
@@ -632,7 +757,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const d = res.data;
   const inv = d.inventory;
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
-  const tabs = [["analysis", "Analysis"], ["geo", "SEO & GEO"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
@@ -670,6 +795,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         ))}
       </div>
 
+      {tab === "business" && <BusinessTab d={d} siteId={siteId} act={act} canRun={d.key_state === "active"} />}
       {tab === "geo" && <GeoTab d={d} siteId={siteId} act={act} reload={() => load(true)} />}
       {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 

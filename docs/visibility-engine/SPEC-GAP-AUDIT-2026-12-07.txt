@@ -1,0 +1,172 @@
+
+## Stage 1 Analyze + data sources {'done': 17, 'partial': 7, 'missing': 8, 'needs_paras': 2}
+- [partial] Input: target locations :: The chosen target location is never saved on the site, so weekly runs drop it. There is no list of several locations and no city or region targeting. The language is fixed to Engli
+- [missing] Input: business profile: services :: Needs a profile store and an editor, and the services have to feed the regex cuts, shortlist and prompts.
+- [partial] Input: business profile: brand names :: There is no brand or legal name the user enters. Names are only guessed, and the GSC cut uses only the domain label.
+- [missing] Input: business profile: case studies :: Needs case-study input, storage and use in evidence and rules.
+- [missing] Input: business profile: competitors :: Needs a competitor list in the profile, used for share of voice and competitor-source evidence.
+- [partial] Run: Playwright render only when a page needs JavaScript :: Pages are only flagged. None is rendered. Needs a Playwright render step for needs_render pages, with the rendered HTML parsed again.
+- [partial] Run: blog inventory only from sitemap.xml / pagination / RSS, never a model :: No pagination discovery. There is also no separate blog inventory output, because posts are mixed into the general page list.
+- [missing] GSC: split by country and date :: Add the country and date dimensions or queries, and store trends per country and per day.
+- [partial] GSC: regex filters in the Search Analytics API request :: Filters are not sent to the API. There are no per-service or per-profile regex variants and no brand regex from user input.
+- [partial] GSC: sitemaps list :: Store sitemaps.list per sitemap (errors, warnings, lastDownloaded, submitted/indexed) on every pull and show it.
+- [missing] GSC generative AI report (AI Overviews / AI Mode impressions) via CSV upload :: A CSV parser and storage for the GSC generative-AI report, used in signals and measure.
+- [needs_paras] Bing Webmaster API: query stats :: A Bing Webmaster API key has to be pasted for each site.
+- [missing] Bing Webmaster API: crawl issues :: Call GetCrawlIssues, store the results and turn them into findings.
+- [missing] Bing Webmaster API: URL submission :: Add SubmitUrl or SubmitUrlBatch within the quota (after apply, or for not-indexed URLs).
+- [missing] Bing AI Performance via CSV upload or VPS export job :: An AI Performance CSV parser or VPS export job, with storage and use in measure.
+- [partial] Output: regex cut tables :: Cuts are computed in the app, not by the API. There are no service, profile or country cuts, and no cuts from CSV snapshots.
+- [needs_paras] Google OAuth connection per site (needed for every GSC/GA4 item above to produce live data) :: Someone has to click Connect Google for each site or user, and pick the properties when they are not obvious, before any GSC or GA4 data flows.
+
+## Regex library (RE2-safe GSC cuts) {'partial': 6, 'missing': 1, 'done': 2}
+- [partial] Cuts run inside GSC's RE2 regex engine (Search Analytics dimensionFilterGroups includingRegex/excludingRegex), RE2-safe patterns tested before sending :: No pattern is ever sent to GSC as an includingRegex or excludingRegex filter, and nothing validates the patterns against RE2. Because the cuts run over at most 100k pulled query+pa
+- [partial] Questions cut ^(how|what|why|when|which|can|do|does|is)\b :: The pattern is not the spec pattern: it adds who, where, are and should, so its counts cannot match the spec or the pilot acceptance numbers. It runs as a JS RegExp on pulled rows,
+- [partial] Non-branded cut via excludingRegex on the brand (no lookahead) :: This is JS filtering, not a GSC excludingRegex. The brand is the raw first label only, so a hyphenated domain such as acenteus-cca.com yields the literal 'acenteus-cca', which will
+- [partial] Commercial cut (cost|price|pricing|fee|£|\$|charge) with currency symbols set per location :: The currency symbols are hardcoded and not chosen per location. Nothing maps the site's target country to a currency symbol or word. The singular 'charge' from the spec is missing 
+- [missing] Service variants cut, one per core service, set per site (e.g. outsourc(e|ed|ing)) :: Nothing derives a site's core services and builds one stem-variant cut per service.
+- [partial] Comparison cut \b(best|top|vs|versus|compare|alternative)\b :: The pattern is a superset of the spec: review and reviews widen the cut, so its counts will not match the spec. It runs in JS rather than as a GSC RE2 filter.
+- [partial] Local cut built from the site's target locations (near me, in <city>) :: No city or location list is built per site. The generic 'in [a-z]+' matches any 'in <word>' query (for example 'rank in google'), which inflates the cut.
+
+## Stage 2 Shortlist {'partial': 13, 'missing': 4, 'needs_paras': 1, 'done': 9}
+- [partial] 30 to 50 keywords per site :: Only the upper limit of 50 is enforced. There is no minimum of 30 and no top-up from keyword ideas or related keywords. save_keyword_set accepts 1 or more items (shortlist.py:93). 
+- [partial] 30 to 50 prompts per site :: A set of 10 to 29 prompts is accepted and saved. Hand edits allow 5 to 60 prompts (shortlistEdit.js:68-69), which is outside the 30 to 50 range.
+- [partial] DataForSEO keyword data: search volume :: Volume exists only for keywords the domain already ranks for. Keywords that come only from GSC (shortlist.py:52) or are added by hand (shortlistEdit.js:40, shortlist.py:87) get no 
+- [partial] DataForSEO keyword data: keyword difficulty :: GSC-only and manual keywords get no difficulty. Difficulty is stored but not used in the score: winnability is based on position only (shortlist.py:68).
+- [partial] DataForSEO keyword data: search intent :: GSC-only and manual keywords have no intent lookup and default to 0.6 (shortlist.py:69).
+- [missing] DataForSEO keyword data: SERP features :: The SERP features present for each keyword (AI Overview, featured snippet, PAA, local pack, etc.) are not requested or stored.
+- [partial] DataForSEO keyword data pulled for EACH target location (multiple locations) :: There is no list of target locations per site and no pull per location. City-level targets and a keyword set per location are not supported.
+- [partial] Keyword scoring with default weights: business relevance, volume, winnability (current position 4-20), intent :: Business relevance is a proxy: 1.0 if the keyword has a URL, else 0.5 (shortlist.py:67). It is not matched against the business offering. The engine never writes business_profile, 
+- [missing] Scoring weights EDITABLE per site :: Missing pieces: per-site weight storage, an API action and UI to edit weights, the engine reading the site's weights, and a new keyword-set version when weights change.
+- [partial] Prompt set built by the seo-geo-prompt-set-architect approach :: It does not load or apply the architect skill bundle or method (personas, intent coverage, quality rubric).
+- [needs_paras] Prompts derived from GSC question queries :: It works only when Search Console is connected via OAuth for the site. Without GSC, prompts come from keywords only. Changed from done to needs_paras because the code is wired but 
+- [missing] Prompts expanded via query fan-out :: No fan-out expansion step in prompt generation. The captured fan-out queries are never fed back into the prompt set.
+- [partial] Faizan or client can EDIT a keyword :: There is no in-place edit. Remove plus add loses the DataForSEO volume, difficulty and intent.
+- [partial] Faizan or client can EDIT a prompt :: There is no in-place edit of prompt text, campaign or target URL. Remove plus add gives the prompt a new code and loses source_query and target_url.
+- [missing] Faizan or client can add, remove or edit LOCATIONS at any time, versioned :: Missing pieces: persistent per-site locations, add/remove/edit actions and UI, versioning on change, and weekly runs that keep the chosen location.
+- [partial] prompts record field: unique_prompt :: There is no unique_prompt field or unique index, and no stable prompt identity across versions.
+- [partial] prompts record field: target URL :: It is often null. There is no mapping to the best page in the WP inventory, and manual prompts never get a target_url.
+- [partial] prompts record field: source query :: source_query is not checked against the supplied keywords or questions. Manual prompts have no source_query.
+
+## Stage 3 Target {'missing': 4, 'partial': 9}
+- [missing] Join every keyword against the real crawled URL inventory (crawl pages / WP inventory) :: No step matches a shortlisted keyword to a crawled (200) or WP inventory URL. Keywords that do not rank get url=None, and ranking URLs are never checked against the crawl.
+- [missing] Join every prompt against the real crawled URL inventory :: Prompt target URL comes from the LLM output with no code-side join. A join is needed from source_query to the keyword target to a crawled URL, which then overrides or validates tar
+- [missing] Page exists = optimise, no page = create (classification per keyword/prompt) :: No optimise or create label is stored or shown, and no 'create a new page' recommendation is made for unmatched keywords or prompts.
+- [partial] Cannibalisation check :: It only works when GSC data exists (OAuth connection or CSV). There is no crawl or target-based check (for example two targets sharing a cluster, or two pages with the same title o
+- [partial] Exactly one target URL per keyword :: The field holds at most one URL and is often null (keywords that do not rank). It is not checked against the crawl, and there is no create target. The ve_targets collection that th
+- [partial] Exactly one target URL per prompt :: The URL is chosen by the LLM and can be null. It is not forced to match the keyword's target or a crawled page, and there is no create-page target.
+- [partial] Baseline prompt runs on every engine :: No frozen baseline record exists; the baseline is worked out when the dashboard reads the data. The budget can cut prompts (llm_runs.py:172 n from prompts_this_week, line 177 promp
+- [missing] Baseline ranks from the Itzfizz keyword rank checker :: The rank checker worker on the VPS is not called for shortlisted keywords per location. No rank-checker baseline exists.
+- [partial] Baseline citation rate per engine :: The baseline is the earliest stored week found at read time, not a saved baseline snapshot, and measure.py has no baseline or delta field. The same budget and partial-week limits a
+- [partial] Baseline mention rate per engine :: Same gaps as citation rate: no stored baseline and no comparison against one.
+- [partial] Baseline rank per query (keyword) :: No per-query baseline rank is labelled or stored. Weekly reports hold aggregates only. Rank-checker ranks are missing.
+- [partial] Baseline CTR per query :: Downgraded from needs_paras: the code itself does not freeze a per-query baseline CTR or compare later weeks to it, so connecting GSC would still not give a baseline. It also needs
+- [partial] Baseline position per query (GSC) :: Downgraded from needs_paras: no per-query baseline position is saved or labelled, and nothing computes per-query deltas. Later snapshots replace the 'latest' one. It also needs a G
+
+## Prompt runs on engines (geo-worker) + decisions 1-3 {'done': 11, 'missing': 6, 'partial': 6}
+- [missing] Copilot prompt runs on VPS browser (geo-worker), since DataForSEO does not cover it :: The whole Copilot geo-worker: VPS browser run in a fresh logged-out chat, proxy at the target location, +N expand and domain-stem mapping, writing to ve_platform_runs. Needs the Pa
+- [partial] Location matching the target market for every run :: ChatGPT/Claude/Gemini/Perplexity runs are not geo-located (no location parameter and no proxy), so their location field is a label, not where the run actually happened. Decision 3'
+- [partial] Capture every brand named :: Only the first 2,000 characters of each answer go to extraction (llm_runs.py:144, answers[i][:2000]), so brands named later in long answers are missed. Capped at 25 brands (llm_run
+- [partial] Record engine, mode, model and location on every run :: Location is null for LLM runs when site meta has no country, and it is never the actual run location. No run number is recorded and no session mode (see those rows).
+- [missing] Run number recorded on every run :: Add run number (1..3) per prompt/engine/week.
+- [partial] platform_runs collection separate from prompts with prompt_id, engine, mode, location, run number, cited_domains, cited_urls, brands named, our position, raw answer :: No run number field. Location is not the real run location for LLM engines.
+- [missing] Decision 2: 3 runs per prompt per engine per week :: Run each prompt 3x per engine per week, stop measure.py from dropping runs 2 and 3, and budget for 3x the cost against the $10/site/month DataForSEO cap.
+- [partial] Decision 2: reported as a rate (e.g. 2 of 3) :: With one run per week, the per-prompt rate can only be 0 of 1 or 1 of 1, and measure.py's dedupe would throw away extra runs. The per-prompt rate appears only in the admin SitesPan
+- [missing] Decision 3: logged-out / temporary session mode recorded :: Store the session mode on every run. Real temporary/logged-out sessions plus a proxy at the target location only become possible with the missing browser geo-worker.
+- [missing] Monthly UI spot check of API engines (API answers differ from apps) :: A monthly browser run of the ChatGPT/Gemini/Claude/Perplexity UIs on a sample of prompts, stored and compared with the API answers. Blocked on the same I5 decision.
+- [missing] DataForSEO LLM Mentions API for brand mention tracking :: Call ai_optimization/llm_mentions for the brand and its competitors, then store and show the results. Also missing: the LLM Scraper fallback named in decision 1 (TASKS.md:218).
+- [partial] Share of voice against competitors the engines name :: Overall only, not per engine. Its accuracy depends on Claude brand extraction, which only reads the first 2,000 chars of each answer and silently returns [] on failure. Shown only 
+
+## Stage 4 Recommend: rules engine + skills {'partial': 9, 'done': 7, 'missing': 18}
+- [partial] Deterministic Python rules kept in a versioned ruleset file rules/v1.yaml :: There is no rules/v1.yaml. Rule ids, thresholds and evidence fields live in Python, not in a versioned data file.
+- [partial] ruleset_version stamped on every output :: The weekly report and scores (measure.py) and the GEO and LLM run outputs carry no ruleset_version. copywriter.py and the measure thresholds are not covered by the hash.
+- [partial] findings collection: each rule hit carries URL/selector/metric evidence (no evidence = bug) :: Nothing checks evidence when a finding is saved. Some findings have empty metrics or no selector.
+- [partial] Meta rule: title 50-60 characters :: The lower bound is 30, but the spec says 50.
+- [missing] Meta rule: keyword first in the title :: No rule checks where the keyword sits in the title.
+- [missing] Meta rule: pipe separator, not dash :: There is no rule that flags dash separators in existing titles.
+- [missing] Meta rule: no stale year in the title :: There is no stale-year check on titles.
+- [missing] Meta rule: no unsourced claim in the title or meta :: There is no rule that flags unsourced claims in existing titles or metas.
+- [partial] Meta rule: description about 150 characters, answer first :: The range is 70-160 instead of about 150. There is no answer-first check on the description.
+- [missing] Freshness: year tokens older than the title year :: The whole rule is missing.
+- [missing] Facts: versioned facts table of known rates, flag for human review, never auto-edit a number :: The facts table (country, source, effective date), the comparison rule and the review flag are all missing. The plugin's claim in the UI is currently untrue.
+- [missing] Brand: brand and legal name consistent in body, meta, schema, tables and data files :: The whole Brand rule family, including the legal and old-name inputs.
+- [missing] Intent: query cluster intent vs page type (service/software/cost/comparison) :: Intent labelling of query clusters, page-type detection, and a mismatch rule.
+- [missing] Answer-first: first 100 words answer the top query with a number or a direct statement :: A rule that checks a page's opening text against its top query.
+- [missing] Evidence: first-party proof or a named source near claims :: The whole Evidence rule family.
+- [missing] Internal links: links to the money page and between cluster posts :: A money-page definition, cluster grouping, and a missing-link rule.
+- [missing] Internal links: no links through redirects :: Recording redirect hops per linked URL, and a rule that flags them.
+- [partial] Index: URL Inspection coverage for every target URL :: Target URLs from the shortlist are not added to the inspection list on purpose, so 'every target URL' is not guaranteed once a site has more than 100 URLs. It also needs a per-site
+- [partial] Citation gap: which sources engines cite per prompt, and the fact/format that won :: No citation-gap rule, finding or recommendation is produced, and there is no analysis of which fact or format won.
+- [missing] Skill: seo-geo-serp-gap-analyst used for copy and analysis :: Not wired.
+- [missing] Skill: seo-geo-citation-reverse-engineer :: Not wired.
+- [missing] Skill: seo-geo-content-writer-expert :: Not wired. Copy covers titles and metas only.
+- [missing] Skill: seo-geo-linking-expert :: Not wired.
+- [missing] Skill: seo-geo-content-evaluator :: Not wired.
+- [partial] Every recommendation has evidence (URL, query/prompt, numbers, winning competitor source) :: No recommendation carries an AI prompt or a winning competitor source. Some, such as llms_txt, have empty metrics.
+- [partial] Every recommendation has ready-to-paste copy :: No copy for H1, FAQ answers, schema JSON-LD, llms.txt, body sections or links. Copy is also skipped when the Anthropic key or credit is missing.
+- [missing] Report as a PDF :: There is no PDF export of the recommendations or the weekly report.
+
+## WordPress plugin, applying changes, decisions 4,5,8 {'done': 11, 'partial': 3, 'missing': 3, 'needs_paras': 1}
+- [partial] Plugin stores only site key and job IDs :: The spirit of a thin client is met (no recs or analysis stored locally), but the literal requirement is not. The plugin keeps operational state, a change-log retry queue and the fu
+- [partial] After an approved change: resubmit the sitemap through the GSC API :: There is no resubmit tied to an approved change. It happens only on a later Google pull after the inventory changes. It needs the site owner to connect Google with the manage scope
+- [partial] Decision 5: Gutenberg and classic editors supported first :: There is no editor-specific support beyond detection. TASKS.md:306 marks E9 as open, with detection done. Because body edits are manual, nothing currently needs a block or classic 
+- [missing] Decision 5: Elementor later :: Deferred by the decision itself ('later'). Meta apply still works on Elementor pages because it writes SEO-plugin meta.
+- [missing] Decision 8: non-WordPress sites use the same web app :: There is no way to add or verify a non-WordPress site: no add-by-URL, and no DNS, meta-tag or file verification. Engine jobs and the My Website page are keyed on plugin_sites, so a
+- [missing] Decision 8: GitHub PR later :: Deferred by the decision itself ('later'). Nothing is built.
+- [needs_paras] Phase 4 done-when: installs on a staging copy, applies one approved meta change and rolls it back :: There is no evidence of a staging install or of a recorded apply plus rollback. Paras must provide test.itzfizz.com with Rank Math or Yoast, approve one meta rec, apply it and roll
+
+## Stage 5 Measure + weekly report {'done': 8, 'partial': 8, 'missing': 10, 'needs_paras': 1}
+- [partial] Weekly prompt runs happen automatically every week :: The spec asks for 3 runs per prompt per engine per week. The code asks each (prompt, engine) pair once a week: llm_runs.py:168-169 and :178 skip pairs already done this week, and m
+- [partial] Weekly runs use the same mode and location :: The four LLM engines get no location: ask() is called without one (llm_runs.py:194), and their 'location' is only the site's meta country label (:181, :227). Nothing applies the ta
+- [partial] Weekly ranks for the 30-50 shortlisted keywords per location :: Only one location is used. save_keyword_set (shortlist.py:97-98) returns the OLD set, with old positions, when the keyword list is unchanged, so non-GSC ranks can go stale. No per-
+- [missing] Ranks come from the Itzfizz keyword rank checker (decision 6) :: No connection to the rank-checker worker, and no owner decision recorded that replaces it.
+- [needs_paras] Weekly Bing snapshot stored immutably (bing_snapshots) :: Bing is not connected for the live site. Someone has to enter the Bing Webmaster API key.
+- [partial] Search Console CTR and position per target query and page :: No CTR is computed anywhere in measure.py, and nothing is computed per target query or page.
+- [missing] CTR compared within the same position bucket :: All of it. The plugin column is always blank.
+- [partial] GA4 sessions and conversions on target pages :: No filter to target pages and no conversions in the weekly report. ve_targets has no writer: dashboard.js:131 only reads it, and grep finds no insert.
+- [partial] Annotations: every applied change marked on a timeline with its date :: There is no timeline overlay, and changes are not linked to weekly rows or deltas. measure.py never reads ve_changes.
+- [missing] Judge a change only on at least 4 weekly runs :: Counting weeks since each change and giving a verdict. The plugin always shows 'too early to judge'.
+- [missing] Output per target: change in citations :: A target map (ve_targets has no writer) and per-target citation deltas vs baseline.
+- [missing] Output per target: change in mentions :: Per-target mention deltas.
+- [missing] Output per target: change in rank :: Per-keyword and per-target rank history and deltas.
+- [missing] Output per target: change in CTR :: Per-target CTR delta within the position bucket.
+- [partial] Output per target: change in clicks :: Per-target clicks, a delta vs baseline, and a link to the change.
+- [partial] Output per target: change in AI referral sessions annotated with what changed :: Per target page, as a delta, linked to the change annotations.
+- [missing] Weekly report stores deltas against baseline :: Deltas vs baseline and vs the previous week, stored in ve_weekly_reports. No web or PDF weekly report with the '4 runs' banner.
+- [missing] Phase 5 done-when: two consecutive weekly reports with deltas against baseline :: A second consecutive week (due after 2026-12-14) and the delta fields.
+- [missing] Automated tests cover Measure :: Tests for measure.build: score weighting, share of voice, the per-engine counts and the missing list.
+
+## Architecture, data model, non-negotiables, decision 9 (verified) {'partial': 9, 'done': 18, 'missing': 1, 'needs_paras': 1}
+- [partial] Vercel API only enqueues engine jobs and returns 202 with a jobId :: Return 202 {jobId}. Add a /api/v1/jobs POST and GET /:id. Move the GSC/GA4/Bing pulls off synchronous Vercel requests and into queued jobs, or record an owner decision. They run on
+- [partial] All snapshots and runs stored immutably for delta reporting :: A guard that rejects updates to snapshots, and a fix for the CSV same-day merge so it inserts a new snapshot.
+- [missing] business_profiles collection (edited by people, versioned) :: The whole collection is missing (services, brand and legal names, locations, competitors, case study URLs), along with an edit UI/API and versioning. Prompts and brand matching can
+- [partial] platform_runs collection: prompt_id, engine, mode, location, run number, cited domains/urls, brands named, our position, raw answer :: There is no run number field: runs are de-duplicated to one per prompt x engine per week (llm_runs.py:173-175, :183). The raw answer is cut at 20,000 characters. Location falls bac
+- [partial] gsc/ga4/bing snapshots: weekly pulls, immutable :: The CSV import mutates an existing snapshot from the same day (bingSite.js:142-145), and there is no DB-level immutability guard. Real GSC/GA4 data also needs Google connected for 
+- [partial] Security: encrypted at rest; check TOKEN_ENCRYPTION_KEY really encrypts .geo-sessions :: Encrypt the .geo-sessions files and profiles, or remove them. Remove the plaintext fallback in sessions.js. TASKS A7 is still marked not done.
+- [partial] Security: ufw allows only 22 and 443 :: Port 80 is open, which goes beyond the spec's 22 and 443. Close it, or record an owner sign-off (it is likely needed for ACME/redirect).
+- [partial] Security: Mongo never exposed :: The Atlas network access list cannot be verified from code. I14 needs Paras to decide between Vercel static IPs, a private endpoint, and 0.0.0.0/0 with auth + TLS.
+- [partial] Phase 1 done-when: acenteus-cca.com run reproduces pilot regex cuts + 50-prompt set Faizan approves :: Code gaps remain: there is no Service-variants cut and no country/date split for the cuts (TASKS B2 shows partial). No business_profile, so brand terms cannot include 'Acenteus CCA
+- [needs_paras] Phase 2 done-when: 50 prompts on 4 engines, citations stored per engine, matches manual spot check of 5 :: The cap for Acenteus has to be raised in ve_cost_caps (admin), or the 50-prompt baseline will never run in one week. Acenteus also has to be connected, the prompt set approved, and
+- [partial] Phase 3 done-when: finds every pilot issue unprompted :: The freshness/facts checks are not built, so the pilot's stale NI threshold and National Living Wage would not be caught. There is no brand-consistency rule for 'Acenteus CCA' beca
+
+## CRITIC extra
+- [missing] DataForSEO keyword ideas (connectors table: 'Ranked keywords, keyword ideas, volume...') :: Nothing calls DataForSEO keyword ideas, suggestions or related keywords. So the shortlist cannot find keywords the site does not already rank for, and nothing tops it up to the 30 
+- [missing] Claude capture rule: record whether web search actually ran :: A per-run flag saying whether the engine really searched, based on the response (for example tool use or annotations present). Today 'web_search' is what was requested, not what ha
+- [missing] Geo-worker run waits until the answer stops changing :: Needed only for the Copilot and UI spot-check browser runs, which are not built (same blocker as the Copilot row).
+- [missing] Honesty rule: correlation is stated as correlation (Measure deltas and copy) :: No correlation-not-causation wording on deltas or annotations. It becomes urgent once per-change deltas exist.
+- [missing] Recommend stage INPUTS: target map, baseline and competitor sources the engines cite feed the recommendations :: Recommendations are not tied to target URLs, the baseline or the cited competitor sources. The engine does not focus on the shortlisted keywords and prompts beyond kw.striking_dist
+- [missing] Pilot step: changed pages verified live after an update :: After apply and purge, fetch the public page and confirm the new title or description is live (catches CDN or cache layers the purge misses), then record the result on ve_changes.
+- [partial] Measure feeds back into Shortlist (keywords, prompts and locations re-chosen from what moved) :: No loop from weekly results to the shortlist. Prompts never regenerate when keywords change or when the measure data shows dead prompts. Locations are not editable.
+- [partial] Security: API keys encrypted at rest (DataForSEO and Anthropic keys on the VPS) :: The VPS provider keys are protected by file permissions only, not encrypted at rest. Accept this or add disk/secret encryption. The spec's 'encrypted at rest' covers keys and cooki
+- [partial] FAQ guidance reflects pilot finding (FAQ rich results gone since 7 May 2026; FAQs only for AI extraction) :: No wording says FAQ markup no longer earns Google rich results and is only for AI extraction. The rule could imply an SEO benefit that no longer exists.
+- [partial] Non-negotiable Evidence: every SCORE points to a URL, selector, query or metric :: The score parts are aggregates with no link to the findings, URLs or queries behind them. The weekly report and scores carry no ruleset_version.
+
+## questionable
+- Stage 4 'LLM writes only narrative and copy' marked done: its own whats_missing says the narrative layer does not exist. The spec's 'LLM writes the narrative' (and report-worker 'Claude for narrative') is unbuilt, so par
+- Share of voice vs competitors appears twice with conflicting statuses: partial in the 'Prompt runs' area, done in 'Stage 5 Measure'. Same code (measure.py:70-73), so it should be one status: partial (site-wide only, depe
+- 'Weekly runs use the same engines' marked done, but Copilot is never run and AIO/AI Mode drop out in weeks with no location. 'Same engines every week' is met only for the 4 LLM engines; partial is arguably more honest ag
+- 'Decision 5: Elementor later' and 'Decision 8: GitHub PR later' are marked missing, but both are deferred by the decision text itself ('later'). They should be decided_against/deferred, not counted as gaps.
+- 'Decision 5: Gutenberg and classic editors supported first' marked partial: meta apply is editor-agnostic and body edits are manual by decision 4, so done is arguably correct.
+- 'Security: API keys and cookies only on the server' marked done: true for location, but the separate 'encrypted at rest' part also fails for VPS provider keys (plaintext .env, mode 600), not only for .geo-sessions.
+- 'Prompts derived from GSC question queries' marked needs_paras: the code is done and the GSC dependency is a connection step, but the Questions filter used (shortlist.py:109) has the same extended word list problem as th
+- 'Phase 2 done-when' marked needs_paras: the budget limit (~20 prompts/week at the $10 cap) and the missing run_number/3-runs mean the criteria cannot be met by human action alone without a cap change. That is an admin da
+- 'Findings collection (evidence on every finding)' is marked done in the Architecture area but partial in Stage 4 for the same requirement (geo.llms_txt_missing has empty metrics, signals.py:102-105). The statuses should 

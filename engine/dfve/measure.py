@@ -70,7 +70,13 @@ def build(site: dict) -> dict:
     brands = Counter(b.lower() for r in runs for b in set(r.get("brands_named") or []))
     ours = sum(1 for r in runs if r.get("mentioned"))
     sov = ours / (ours + sum(c for b, c in brands.items() if not _is_us(b, site))) if (ours or brands) else None
-    top_brands = [{"brand": b, "answers": c} for b, c in brands.most_common(15)]
+    from . import profile
+    comp = profile.competitors(profile.latest(site.get("site_id") or ""))
+    comp_terms = [(c.get("name") or c.get("domain") or "", [t.lower() for t in (c.get("name"), (c.get("domain") or "").split(".")[0]) if t and len(t) >= 3]) for c in comp]
+    def _comp(b):
+        return next((n for n, ts in comp_terms if any(t in b for t in ts)), None)
+    top_brands = [{"brand": b, "answers": c, "competitor": _comp(b)} for b, c in brands.most_common(15)]
+    tracked = [{"competitor": n, "answers": sum(c for b, c in brands.items() if any(t in b for t in ts))} for n, ts in comp_terms]
     if not n:
         missing.append("AI answers (no runs this week)")
 
@@ -121,7 +127,7 @@ def build(site: dict) -> dict:
     doc = {
         "site_id": site_id, "week_start": ws, "created_at": now, "prompt_set_version": ps["version"] if ps else None,
         "runs": n, "runs_checked": checked, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
-        "share_of_voice": round(sov, 4) if sov is not None else None, "engines": per_engine, "top_brands": top_brands,
+        "share_of_voice": round(sov, 4) if sov is not None else None, "engines": per_engine, "top_brands": top_brands, "tracked_competitors": tracked,
         "avg_rank": avg_rank, "keywords_ranked": len(ranked), "keywords_total": len((kw or {}).get("items") or []),
         "gsc_clicks": ((gsc or {}).get("totals") or {}).get("clicks"), "gsc_impressions": ((gsc or {}).get("totals") or {}).get("impressions"),
         "ai_referral_sessions": sum(a.get("sessions") or 0 for a in (ga4 or {}).get("ai_referrals") or []) if ga4 else None,

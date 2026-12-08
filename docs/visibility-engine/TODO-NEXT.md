@@ -1,0 +1,105 @@
+# Visibility Engine: what is left against the PDF (DF-PRODUCT-SPEC-01)
+
+Written 7 Dec 2026. We continue from here tomorrow. Full evidence with file and line numbers: `SPEC-GAP-AUDIT-2026-12-07.txt` in this folder.
+
+Order: work top to bottom. Each block unlocks the next one.
+
+## Block 1. Business profile and locations (base for everything)
+- [ ] 1.1 New `ve_business_profiles` collection, versioned: services, brand name, legal name, old names, competitors, case study URLs, target locations (country + cities), language
+- [ ] 1.2 Profile editor in My Website (new "Business" tab), every save = new version
+- [ ] 1.3 Auto-fill a first draft from the crawl + WP site name (person confirms)
+- [ ] 1.4 Save the chosen location on the site, so weekly runs keep it; support more than one location; language not fixed to English
+- [ ] 1.5 Feed the profile into: brand terms (GSC Non-branded cut, LLM brand match), competitors (share of voice), services (service variant cuts, prompts)
+
+## Block 2. Analyze fixes
+- [ ] 2.1 Send the regex cuts to the GSC API (includingRegex / excludingRegex), RE2-safe, patterns exactly as in the PDF
+- [ ] 2.2 Add the Service variants cut (one per service from the profile), Local cut from the profile's cities, Commercial currency per country
+- [ ] 2.3 GSC split by country and by date
+- [ ] 2.4 Store the sitemaps list (errors, warnings, submitted, indexed) on every pull and show it
+- [ ] 2.5 CSV upload for the GSC generative AI report (AI Overviews / AI Mode)
+- [ ] 2.6 Bing: crawl issues, URL submission after apply, AI Performance CSV upload
+- [ ] 2.7 Playwright render on the VPS for pages flagged as needing JavaScript
+- [ ] 2.8 Blog pagination discovery and a separate blog inventory
+
+## Block 3. Shortlist fixes
+- [ ] 3.1 Enforce 30 to 50 keywords and 30 to 50 prompts; top up with DataForSEO keyword ideas
+- [ ] 3.2 Volume, difficulty, intent and SERP features for every keyword (also GSC-only and hand-added ones), per location
+- [ ] 3.3 Editable scoring weights per site (relevance, volume, winnability 4 to 20, intent); relevance matched to the profile's services
+- [ ] 3.4 Edit in place for keywords and prompts (text, campaign, target URL), keeps metrics; locations editable; every change = new version
+- [ ] 3.5 Prompt fan-out, and use the prompt-set-architect method properly; unique_prompt field
+
+## Block 4. Target stage (mostly missing)
+- [ ] 4.1 Join every keyword and prompt to a crawled page; label "optimise" or "create"; one target URL each; write `ve_targets`
+- [ ] 4.2 "Create a new page" recommendations for unmatched targets
+- [ ] 4.3 Cannibalisation check that also works without GSC (crawl based)
+- [ ] 4.4 Use the Itzfizz keyword rank checker (VPS) for weekly ranks per location
+- [ ] 4.5 Save a frozen baseline: citation and mention rate per engine, rank, CTR and position per query
+
+## Block 5. Recommend: rules engine
+- [ ] 5.1 Move rules into `rules/v1.yaml`; ruleset_version on every output (findings, recs, weekly report, scores)
+- [ ] 5.2 Meta rules: title 50 to 60, keyword first, pipe not dash, no stale year, no unsourced claim; description about 150 and answer first
+- [ ] 5.3 Freshness and facts: old year tokens; versioned facts table per country; flag for review, never auto edit a number
+- [ ] 5.4 Brand consistency (body, meta, schema, tables, data files) using the profile's brand, legal and old names
+- [ ] 5.5 Intent: query cluster vs page type
+- [ ] 5.6 Answer-first: first 100 words answer the top query
+- [ ] 5.7 Evidence: proof or a named source near claims
+- [ ] 5.8 Internal links: money page and cluster links; flag links that go through redirects
+- [ ] 5.9 Citation gap: which sources the engines cite per prompt and what fact or format won
+- [ ] 5.10 Every rec carries the prompt or query and the winning competitor source
+- [ ] 5.11 Wire the 5 skills for copy (serp-gap, citation-reverse-engineer, content-writer, linking, evaluator); copy beyond title/meta
+- [ ] 5.12 Fix the FAQ wording (FAQ rich results gone since 7 May 2026; only for AI extraction)
+- [ ] 5.13 PDF report (recommendations + weekly report)
+- [ ] 5.14 Claude narrative layer: a written summary per report and per page (the PDF says the LLM writes the narrative; today only title/meta copy exists)
+
+## Block 6. AI engine runs
+- [ ] 6.1 3 runs per prompt per engine per week, run_number stored, report as "2 of 3"
+- [ ] 6.2 Record session mode; run each engine from the target location where possible
+- [ ] 6.3 Read the full answer for brand extraction (not only the first 2,000 characters)
+- [ ] 6.4 Record whether Claude/engine web search really ran
+- [ ] 6.5 DataForSEO LLM Mentions for brand and competitors
+- [ ] 6.6 Copilot run on the VPS browser (expand +N chips, map stems to domains)
+- [ ] 6.7 Monthly UI spot check of ChatGPT, Gemini, Claude, Perplexity
+- [ ] 6.8 Share of voice per engine
+
+## Block 7. Plugin and applying changes
+- [ ] 7.1 Resubmit sitemap right after an approved change, and list changed URLs for manual Request Indexing
+- [ ] 7.2 After apply: fetch the live page and confirm the new title or description is live
+- [ ] 7.3 Non-WordPress sites: add by URL + verify (meta tag / file / DNS), checklist CSV export
+
+## Block 8. Measure
+- [ ] 8.1 Deltas vs baseline and vs last week, stored in the weekly report
+- [ ] 8.2 CTR compared within the same position bucket
+- [ ] 8.3 Per-target output: citations, mentions, rank, CTR, clicks, AI referral sessions
+- [ ] 8.4 Timeline with applied changes marked on it
+- [ ] 8.5 Verdict only after 4 weekly runs; "correlation, not cause" wording
+- [ ] 8.6 Measure feeds back into the shortlist (dead prompts, new keywords)
+- [ ] 8.7 Tests for measure
+
+## Block 9. Platform and security
+- [ ] 9.1 API returns 202 + jobId; move the GSC/GA4/Bing pulls into queued jobs
+- [ ] 9.2 Snapshots truly immutable (CSV import inserts a new snapshot, no same-day merge)
+- [ ] 9.3 Encrypt `.geo-sessions`, remove the plaintext fallback
+- [ ] 9.4 Port 80 on the VPS: close it or keep it only for certificates (decide)
+- [ ] 9.5 Evidence check before a finding is saved (no evidence = not saved)
+- [ ] 9.6 Every score part links to the findings, URLs or queries behind it
+- [ ] 9.7 VPS provider keys (DataForSEO, Anthropic) are plaintext .env with file permissions only: encrypt or record a decision
+- [ ] 9.8 AI Overviews / AI Mode runs drop out in weeks with no location: fixed by 1.4, then confirm
+
+## Block 10. Acceptance runs from the PDF (final check)
+- [ ] 10.1 Phase 1: acenteus-cca.com run reproduces the pilot regex cuts + a 50-prompt set Faizan approves
+- [ ] 10.2 Phase 2: 50 prompts on 4 engines, citations per engine, matches a manual spot check of 5
+- [ ] 10.3 Phase 3: finds every issue in the pilot table without being told where to look
+- [ ] 10.4 Phase 4: staging install, apply one meta change, roll it back
+- [ ] 10.5 Phase 5: two weekly reports in a row with deltas against baseline
+
+## Needs Paras (not code)
+- [ ] Connect Google for parasbuilds.in and click "Allow sitemap resubmit"
+- [ ] Paste the Bing Webmaster API key
+- [ ] Raise the DataForSEO cap for Acenteus (50 prompts x 4 engines does not fit in $10)
+- [ ] Staging WP site with Rank Math or Yoast for the apply + rollback test (Phase 4)
+- [ ] Mongo Atlas network access decision
+- [ ] Connect acenteus-cca.com for the Phase 1 to 3 acceptance runs
+
+## Deferred by the PDF itself
+- Elementor support (later)
+- GitHub pull request for coded sites (later)

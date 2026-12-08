@@ -56,7 +56,10 @@ def brand_terms(site: dict) -> list[str]:
     name = ((site.get("meta") or {}).get("site_name") or "").strip()
     if 3 <= len(name) <= 60:
         terms.add(name)
-    return sorted((t for t in terms if len(t) >= 4), key=len, reverse=True)
+    # Names a person typed in the business profile (brand, legal, old names) beat anything guessed.
+    from . import profile
+    terms.update(profile.names(profile.latest(site.get("site_id") or "")))
+    return sorted((t for t in terms if len(t) >= 3), key=len, reverse=True)
 
 
 def prompts_this_week(site: dict, total: int) -> tuple[int, str | None]:

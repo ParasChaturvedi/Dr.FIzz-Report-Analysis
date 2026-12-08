@@ -9,6 +9,8 @@
 //   { action: "analyze", site_id, location_name? } → queue a full analysis now
 //   { action: "shortlist_edit", site_id, remove: [kw], add: [kw] }        → hand edits to the keyword shortlist
 //   { action: "prompts_edit", site_id, remove_ids: [id], add: [{prompt, campaign}] } → new prompt set version
+//   { action: "profile_get", site_id }                                     → business profile (or a draft from the site) + history
+//   { action: "profile_save", site_id, profile: {...} }                    → new business profile version
 //   { action: "bing_connect", site_id, api_key } | { action: "bing_pull" | "bing_disconnect", site_id }
 //   { action: "csv_import", site_id, engine: "google"|"bing", csv }       → Search Console or Bing export
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
@@ -22,6 +24,7 @@ import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing } from "@/lib/plugin/bingSite";
 import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
+import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
 export const runtime = "nodejs";
@@ -32,7 +35,7 @@ const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStor
 // Every website action goes to the admin activity log: who, what, which site, result.
 // Secrets and file contents (Bing key, CSV) are never logged.
 const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
-  decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", prompts_edit: "edited the prompt set",
+  decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
   bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export",
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap" };
 
@@ -124,6 +127,18 @@ async function handle(req, user, body) {
       if (!conn) return json({ error: "Connect Bing Webmaster first." }, 409);
       return json({ ok: true, pull: await pullBing(found.site, conn) });
     }
+  }
+  if (action === "profile_get" || action === "profile_save") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (action === "profile_get") {
+      const profile = await getProfile(found.site.site_id);
+      return json({ ok: true, profile: profile || (await draftProfile(found.site)), history: await profileHistory(found.site.site_id) });
+    }
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    await ensureProfileIndexes();
+    const r = await saveProfile(found.site, body.profile, `app:${String(user.email || "").toLowerCase()}`);
+    return r.ok ? json(r) : json({ error: r.error }, 400);
   }
   if (action === "shortlist_edit" || action === "prompts_edit") {
     const found = await getVisibleSite(user, String(body.site_id || ""));

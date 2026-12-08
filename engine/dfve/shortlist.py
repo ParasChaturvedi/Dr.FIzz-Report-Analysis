@@ -109,9 +109,15 @@ def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) 
     questions = [q for q in (gsc or {}).get("top_queries") or [] if re.match(r"^(how|what|why|when|which|who|where|can|do|does|is|are|should)\b", q.get("query") or "", re.I)][:40]
     kws = [{"keyword": k["keyword"], "url": k.get("url")} for k in kw_set["items"][:50]]
     n = max(30, min(50, len(kws) + len(questions)))
+    from . import profile
+    prof = profile.latest(site.get("site_id") or "")
+    svc, locs = profile.services(prof), profile.locations(prof)
+    market = "; ".join(l["country"] + (f" ({', '.join(l.get('cities') or [])})" if l.get("cities") else "") for l in locs)
     prompt = (
         f"Website: {site.get('site_url')} ({(site.get('meta') or {}).get('site_name') or ''}).\n"
-        f"Write {n} prompts a real buyer or researcher would type into ChatGPT, Gemini, Claude or Perplexity, used to measure whether AI answers cite or name this business.\n"
+        + (f"Services the business sells (from its business profile): {', '.join(svc)}.\n" if svc else "")
+        + (f"Target market: {market}. Phrase prompts as someone in that market would.\n" if market else "")
+        + f"Write {n} prompts a real buyer or researcher would type into ChatGPT, Gemini, Claude or Perplexity, used to measure whether AI answers cite or name this business.\n"
         "Rules: neutral and non-branded (never name this business or any competitor); natural, specific; no em dashes; "
         f"split across three campaigns: {', '.join(CAMPAIGNS)} (commercial buying questions; 'who are the best' questions where brands get named; informational how/what questions). "
         "Base every prompt on one of the given keywords or questions and return it as source_query, plus target_url = the url given with it (or null).\n"

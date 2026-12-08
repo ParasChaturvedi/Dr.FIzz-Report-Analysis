@@ -11,7 +11,7 @@ from bson import ObjectId
 
 from datetime import timedelta
 
-from . import budget, config, copywriter, crawl, dataforseo, google_pull, rules, signals
+from . import budget, config, copywriter, crawl, dataforseo, google_pull, profile, rules, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -27,9 +27,11 @@ LOCALE_COUNTRY = {"IN": "India", "GB": "United Kingdom", "US": "United States", 
                   "SG": "Singapore", "NZ": "New Zealand", "IE": "Ireland", "ZA": "South Africa"}
 
 
-def pick_location(payload: dict, meta: dict) -> tuple[str | None, str]:
+def pick_location(payload: dict, meta: dict, prof: dict | None = None) -> tuple[str | None, str]:
     if payload.get("location_name"):
         return payload["location_name"], "chosen in DoctorFizz"
+    if profile.main_country(prof):
+        return profile.main_country(prof), "business profile"
     tz = (meta or {}).get("timezone") or ""
     if tz in TZ_COUNTRY:
         return TZ_COUNTRY[tz], f"WordPress timezone {tz}"
@@ -106,11 +108,13 @@ def run(job: dict, lease) -> dict:
     # 2. DataForSEO ranked keywords (skipped honestly when not possible)
     keywords, dfs = [], None
     if c["status"] == "ok":
-        loc, loc_src = pick_location(payload, site.get("meta") or {})
+        prof = profile.latest(site_id)
+        loc, loc_src = pick_location(payload, site.get("meta") or {}, prof)
         snap = {"site_id": site_id, "host": host, "kind": "ranked_keywords", "created_at": None, "location_name": loc,
-                "location_source": loc_src, "language_code": payload.get("language_code") or "en", "job_id": str(job["_id"])}
+                "location_source": loc_src, "language_code": payload.get("language_code") or profile.language(prof) or "en",
+                "profile_version": (prof or {}).get("version"), "job_id": str(job["_id"])}
         if not loc:
-            snap.update(status="skipped", error=f"Keyword data was not pulled: {loc_src}. Choose the target country in DoctorFizz.")
+            snap.update(status="skipped", error=f"Keyword data was not pulled: {loc_src}. Add the target country in the Business tab in DoctorFizz.")
         elif not dataforseo.configured():
             snap.update(status="skipped", error="Keyword data was not pulled: DataForSEO is not set up on the engine.")
         else:

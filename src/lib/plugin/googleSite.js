@@ -12,6 +12,7 @@ import { google } from "googleapis";
 import { getOAuthClient } from "@/lib/googleOAuth";
 import { encryptJson, decryptJson } from "@/lib/tokenStore";
 import { getCollection } from "@/lib/cache/mongo";
+import { getProfile } from "@/lib/plugin/businessProfile";
 import { bareHost } from "@/lib/plugin/apiKeys";
 
 export const GOOGLE_SCOPES = [
@@ -140,20 +141,36 @@ export async function connectUserSites(userId, tokens, email) {
 }
 
 // ── regex cuts over the pulled query rows (same idea as GSC includingRegex) ──
-function brandTerms(host) {
+function brandTerms(host, prof) {
   const label = bareHost(host || "").split(".")[0] || "";
-  return label.length >= 3 ? [label] : [];
+  const typed = [prof?.brand_name, prof?.legal_name, ...(prof?.old_names || [])].map((s) => String(s || "").trim().toLowerCase()).filter((s) => s.length >= 3);
+  // A hyphenated domain label (acenteus-cca) is also matched by its first part (acenteus).
+  const parts = label.includes("-") ? [label, label.split("-")[0]] : [label];
+  return [...new Set([...typed, ...parts.filter((t) => t.length >= 3)])];
 }
-export function buildCuts(rows, host) {
-  const brand = brandTerms(host);
+// One stem per service: "Payroll outsourcing" -> "outsourc", so outsource / outsourced / outsourcing group together.
+function serviceStem(service) {
+  const words = String(service || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 4);
+  const w = words.sort((a, b) => b.length - a.length)[0];
+  if (!w) return null;
+  return w.replace(/(ing|ed|es|s|e)$/, "") || w;
+}
+export function buildCuts(rows, host, prof) {
+  const brand = brandTerms(host, prof);
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const cities = [...new Set((prof?.locations || []).flatMap((l) => l.cities || []).map((c) => c.toLowerCase()))];
   const defs = [
     { name: "Questions", regex: "^(how|what|why|when|which|who|where|can|do|does|is|are|should)\\b", mode: "include" },
     { name: "Comparison", regex: "\\b(best|top|vs|versus|compare|comparison|alternative|alternatives|review|reviews)\\b", mode: "include" },
-    { name: "Commercial", regex: "\\b(cost|price|pricing|prices|fee|fees|charges|cheap|affordable|buy|hire|quote)\\b|[₹$£€]", mode: "include" },
-    { name: "Local", regex: "\\b(near me|nearby|in [a-z]+)\\b", mode: "include" },
+    { name: "Commercial", regex: "\\b(cost|price|pricing|prices|fee|fees|charge|charges|cheap|affordable|buy|hire|quote)\\b|[₹$£€]", mode: "include" },
+    { name: "Local", regex: cities.length ? `\\b(near me|nearby|${cities.map(esc).join("|")})\\b` : "\\b(near me|nearby|in [a-z]+)\\b", mode: "include",
+      ...(cities.length ? { from: "cities in the business profile" } : {}) },
   ];
-  if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude" });
+  for (const svc of (prof?.services || []).slice(0, 10)) {
+    const stem = serviceStem(svc);
+    if (stem && stem.length >= 3) defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}[a-z]*`, mode: "include", from: "services in the business profile" });
+  }
+  if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude", ...(prof?.brand_name ? { from: "brand names in the business profile" } : {}) });
   const agg = (list) => {
     const imp = list.reduce((n, r) => n + r.impressions, 0);
     return {
@@ -210,7 +227,7 @@ export async function pullGoogle(site, conn) {
       Object.assign(doc, {
         status: "ok", error: null, row_count: rows.length,
         totals: { clicks: rows.reduce((n, r) => n + r.clicks, 0), impressions: rows.reduce((n, r) => n + r.impressions, 0), queries: queries.length },
-        cuts: buildCuts(rows, site.host), top_queries: queries.slice(0, 2000),
+        cuts: buildCuts(rows, site.host, await getProfile(site.site_id)), top_queries: queries.slice(0, 2000),
         top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 1000),
       });
     } catch (e) {
