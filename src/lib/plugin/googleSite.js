@@ -149,8 +149,10 @@ function brandTerms(host, prof) {
   return [...new Set([...typed, ...parts.filter((t) => t.length >= 3)])];
 }
 // One stem per service: "Payroll outsourcing" -> "outsourc", so outsource / outsourced / outsourcing group together.
-function serviceStem(service) {
-  const words = String(service || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 4);
+const GENERIC = new Set(["service", "services", "company", "agency", "expert", "experts", "professional", "website", "online", "india", "best", "with", "your", "from", "that", "this", "fixed", "prices", "price", "yourself"]);
+function serviceStem(service, locWords) {
+  const words = String(service || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/)
+    .filter((w) => w.length >= 4 && !GENERIC.has(w) && !locWords.has(w));
   const w = words.sort((a, b) => b.length - a.length)[0];
   if (!w) return null;
   return w.replace(/(ing|ed|es|s|e)$/, "") || w;
@@ -166,9 +168,13 @@ export function buildCuts(rows, host, prof) {
     { name: "Local", regex: cities.length ? `\\b(near me|nearby|${cities.map(esc).join("|")})\\b` : "\\b(near me|nearby|in [a-z]+)\\b", mode: "include",
       ...(cities.length ? { from: "cities in the business profile" } : {}) },
   ];
+  const locWords = new Set((prof?.locations || []).flatMap((l) => [l.country, ...(l.cities || [])]).join(" ").toLowerCase().split(/\s+/));
+  const usedStems = new Set();
   for (const svc of (prof?.services || []).slice(0, 10)) {
-    const stem = serviceStem(svc);
-    if (stem && stem.length >= 3) defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}[a-z]*`, mode: "include", from: "services in the business profile" });
+    const stem = serviceStem(svc, locWords);
+    if (!stem || stem.length < 3 || usedStems.has(stem)) continue;
+    usedStems.add(stem);
+    defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}[a-z]*`, mode: "include", from: "services in the business profile" });
   }
   if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude", ...(prof?.brand_name ? { from: "brand names in the business profile" } : {}) });
   const agg = (list) => {
