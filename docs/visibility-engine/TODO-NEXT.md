@@ -62,10 +62,10 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [~] 6.7 Monthly UI spot check of ChatGPT, Gemini, Claude, Perplexity
 - [x] 6.8 Share of voice per engine
 
-## Block 7. Plugin and applying changes
-- [ ] 7.1 Resubmit sitemap right after an approved change, and list changed URLs for manual Request Indexing
-- [ ] 7.2 After apply: fetch the live page and confirm the new title or description is live
-- [ ] 7.3 Non-WordPress sites: add by URL + verify (meta tag / file / DNS), checklist CSV export
+## Block 7. Plugin and applying changes (BUILT 2026-12-08)
+- [x] 7.1 Resubmit sitemap right after an approved change, and list changed URLs for manual Request Indexing
+- [x] 7.2 After apply: fetch the live page and confirm the new title or description is live
+- [x] 7.3 Non-WordPress sites: add by URL + verify (meta tag / file / DNS), checklist CSV export
 
 ## Block 8. Measure
 - [ ] 8.1 Deltas vs baseline and vs last week, stored in the weekly report

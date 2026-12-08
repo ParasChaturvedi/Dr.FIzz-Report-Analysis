@@ -2,6 +2,9 @@
 //   { action: "check",  website }        → what adding this website needs
 //   { action: "link",   website, code }  → link with the 30 s code from WordPress
 //   { action: "unlink", site_id }        → remove from this account (admin: any)
+//   { action: "add_url", website }       → add a non-WordPress website by URL (spec decision 8): returns the
+//                                          verification token and the meta tag, file and DNS TXT options
+//   { action: "verify", site_id }        → check the meta tag, file and DNS TXT; verified sites get their first analysis
 //   { action: "renew",  site_id }        → ask the admin to renew the key
 //   { action: "decide", site_id, id, decision: "approved"|"rejected" }
 //                                        → approve or reject a proposed recommendation
@@ -25,6 +28,7 @@
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
 //   { action: "gtm_list", site_id }      → Tag Manager accounts and containers (read only) + suggested container
 //   { action: "gtm_select", site_id, account_id, container_id | null } → save (or clear) the container, then pull once
+//   { action: "indexing_requested", site_id, ids: [id] }                  → mark Request Indexing rows as requested in Search Console
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
@@ -39,6 +43,8 @@ import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWei
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
 import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContainer } from "@/lib/plugin/gtmSite";
+import { markRequested } from "@/lib/plugin/applyFollowup";
+import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -47,12 +53,12 @@ const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStor
 
 // Every website action goes to the admin activity log: who, what, which site, result.
 // Secrets and file contents (Bing key, Clarity token, CSV) are never logged.
-const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
+const LOGGED = { check: "checked a website", link: "linked a website", add_url: "added a website by URL", verify: "verified a website", unlink: "unlinked a website", renew: "asked for a key renewal",
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
   keyword_edit: "renamed a shortlist keyword", prompt_edit: "changed a prompt", weights_save: "saved the scoring weights",
   bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
-  gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
+  indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
   clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity" };
 
 export async function POST(req) {
@@ -65,7 +71,7 @@ export async function POST(req) {
     let err = null;
     if (res.status >= 400) { try { err = (await res.clone().json()).error; } catch {} }
     const target = body.website || (body.site_id ? await siteHost(body.site_id) : "");
-    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})`
+    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "indexing_requested" ? ` (${Array.isArray(body.ids) ? body.ids.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})`
       : body.action === "keyword_edit" ? ` ("${String(body.from || "").slice(0, 60)}" to "${String(body.to || "").slice(0, 60)}")`
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
       : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
@@ -97,6 +103,15 @@ async function handle(req, user, body) {
     const r = await linkWebsite(user, body.website, body.code);
     return r.ok ? json({ ok: true, site_id: r.site_id }) : json({ error: r.error, state: r.state || null }, r.status || 400);
   }
+  if (action === "add_url") {
+    const r = await addSiteByUrl(user, body.website);
+    return r.ok ? json({ ok: true, site_id: r.site_id, already: !!r.already, verification: r.verification || null }) : json({ error: r.error, state: r.state || null }, r.status || 400);
+  }
+  if (action === "verify") {
+    const r = await verifySite(user, String(body.site_id || ""));
+    return r.ok ? json({ ok: true, site_id: r.site_id, method: r.method, checks: r.checks || [], job_id: r.job_id || null, already: !!r.already })
+      : json({ error: r.error, state: r.state || null, checks: r.checks || [] }, r.status || 400);
+  }
   if (action === "unlink") {
     const ok = await unlinkSite(user, String(body.site_id || ""));
     return ok ? json({ ok: true }) : json({ error: "Website not found." }, 404);
@@ -110,6 +125,7 @@ async function handle(req, user, body) {
     if (!["approved", "rejected"].includes(decision)) return json({ error: "Choose approve or reject." }, 400);
     const found = await getVisibleSite(user, String(body.site_id || ""));
     if (!found) return json({ error: "Website not found." }, 404);
+    if (isOtherSite(found.site)) return json({ error: "This website is not on WordPress, so DoctorFizz cannot apply changes to it. Download the checklist CSV and make the changes on your website by hand." }, 409);
     if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
     if (!siteLiveness(found.site).live) return json({ error: "The plugin on this website is not connected." }, 409);
     let _id;
@@ -126,7 +142,7 @@ async function handle(req, user, body) {
     const found = await getVisibleSite(user, String(body.site_id || ""));
     if (!found) return json({ error: "Website not found." }, 404);
     if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
-    if (!siteLiveness(found.site).live) return json({ error: "The plugin on this website is not connected." }, 409);
+    if (!siteLiveness(found.site).live) return json({ error: isOtherSite(found.site) ? "Verify this website first." : "The plugin on this website is not connected." }, 409);
     const loc = body.location_name ? String(body.location_name) : null;
     if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
@@ -163,6 +179,12 @@ async function handle(req, user, body) {
       const r = await submitBingUrls(found.site, urls, { reason: "manual" });
       return r.ok ? json({ ok: true, ...r }) : json({ error: r.error }, 409);
     }
+  }
+  if (action === "indexing_requested") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const r = await markRequested(found.site.site_id, body.ids, `app:${String(user.email || "").toLowerCase()}`);
+    return r.error ? json({ error: r.error }, 400) : json(r);
   }
   if (action.startsWith("clarity_")) {
     const found = await getVisibleSite(user, String(body.site_id || ""));

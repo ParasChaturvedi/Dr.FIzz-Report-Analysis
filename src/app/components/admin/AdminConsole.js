@@ -123,7 +123,7 @@ function SiteCard({ s, onOpenSite }) {
     <Card title={<span>{s.host} <span style={{ fontWeight: 400, color: "#6B7280", fontSize: 12.5 }}>{s.site_name || ""}</span></span>}
       right={<button onClick={() => onOpenSite(s.site_id)} style={btn(false)}>Open in My Website</button>}>
       <div className="flex gap-2 flex-wrap" style={{ marginBottom: 6 }}>
-        {s.live ? <Pill tone="ok">plugin live</Pill> : s.status === "connected" ? <Pill tone="warn">plugin silent</Pill> : <Pill tone="bad">{s.status}</Pill>}
+        {s.live ? <Pill tone="ok">{s.platform === "other" ? "verified, no plugin" : "plugin live"}</Pill> : s.status === "connected" ? <Pill tone="warn">plugin silent</Pill> : <Pill tone="bad">{s.status}</Pill>}
         {s.key && <Pill tone={s.key.state === "active" ? "ok" : "bad"}>key {s.key.state}</Pill>}
         {s.google ? <Pill tone="ok">Google connected</Pill> : <Pill>Google not connected</Pill>}
         {s.bing ? <Pill tone="ok">Bing connected</Pill> : <Pill>Bing not connected</Pill>}
@@ -372,7 +372,7 @@ function SitesTable({ sites, onOpenSite, actions }) {
         <td className={td}><button onClick={() => onOpenSite(s.site_id)} style={{ fontWeight: 600, textDecoration: "underline", textAlign: "left" }}>{s.host}</button>
           <div style={{ color: "#6B7280", fontSize: 12 }}>{s.site_name || ""}{s.pages != null ? ` · ${s.pages} pages` : ""}</div>
           <div style={{ color: "#9CA3AF", fontSize: 11.5 }}>connected {stamp(s.connected_at || s.created_at)}</div></td>
-        <td className={td}>{s.live ? <Pill tone="ok">live</Pill> : s.status === "connected" ? <Pill tone="warn">silent</Pill> : <Pill tone="bad">{s.status}</Pill>}
+        <td className={td}>{s.live ? <Pill tone="ok">{s.platform === "other" ? "verified" : "live"}</Pill> : s.status === "connected" ? <Pill tone="warn">silent</Pill> : <Pill tone="bad">{s.status}</Pill>}
           <div style={{ color: "#6B7280", fontSize: 12, marginTop: 2 }}>v{s.plugin_version || "?"}, seen {when(s.last_seen_at)}</div></td>
         <td className={td}>{s.linked_email ? <><div>{s.linked_email}</div><div style={{ color: "#9CA3AF", fontSize: 11.5 }}>since {stamp(s.linked_at)}</div></> : <span style={{ color: "#9CA3AF" }}>not linked{s.unlinked_by ? ` (unlinked by ${s.unlinked_by})` : ""}</span>}</td>
         <td className={td}>{s.key ? <><Pill tone={s.key.state === "active" ? "ok" : "bad"}>{s.key.state}</Pill><div style={{ color: "#6B7280", fontSize: 12 }}>{s.key.client_name || s.key.prefix}, until {stamp(s.key.expires_at).split(",")[0]}</div></> : ""}</td>

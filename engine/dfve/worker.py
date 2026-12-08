@@ -13,20 +13,24 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, clarity_pull, config, geo, jobs, paid_cache, ranks, ui_check
+from . import analyze, apply_followup, clarity_pull, config, geo, jobs, paid_cache, ranks, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
 HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
             "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run}
 SCHEDULE_EVERY = 300
+FOLLOWUP_EVERY = 60  # after-apply live checks and batched sitemap submits (apply_followup)
 
 
 def live_sites():
     cutoff = datetime.now(timezone.utc) - timedelta(days=3)
     keys = {k["key_id"]: k for k in col("plugin_api_keys").find({}, {"key_id": 1, "status": 1, "expires_at": 1})}
     now = datetime.now(timezone.utc)
-    for s in col("plugin_sites").find({"status": "connected", "last_seen_at": {"$gte": cutoff}}):
+    # WordPress sites are live while the plugin checks in; sites added by URL
+    # (platform "other", no plugin) are live once their ownership is verified.
+    q = {"status": "connected", "$or": [{"last_seen_at": {"$gte": cutoff}}, {"platform": "other", "verified": True}]}
+    for s in col("plugin_sites").find(q):
         k = keys.get(s.get("key_id"))
         if not k or k.get("status") != "active":
             continue
@@ -124,7 +128,16 @@ def main() -> None:
     worker_id = f"{socket.gethostname()}:{os.getpid()}"
     ensure_indexes()
     last_sched = 0.0
+    last_follow = 0.0
     while True:
+        if not a.once and time.time() - last_follow > FOLLOWUP_EVERY:
+            try:
+                f = apply_followup.tick()
+                if f.get("status") != "idle":
+                    log.info("after-apply follow up %s", f)
+            except Exception:  # noqa: BLE001
+                log.error("after-apply follow up: %s", traceback.format_exc())
+            last_follow = time.time()
         if not a.no_schedule and time.time() - last_sched > SCHEDULE_EVERY:
             try:
                 jobs.reap()

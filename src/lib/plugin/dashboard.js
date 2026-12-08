@@ -15,6 +15,8 @@ import { clarityDashboard } from "@/lib/plugin/claritySite";
 import { gtmDashboard } from "@/lib/plugin/gtmSite";
 import { getWeights, promptIdOf } from "@/lib/plugin/shortlistEdit";
 import { buildEngineCards } from "@/lib/plugin/engineCards";
+import { afterApplyDashboard } from "@/lib/plugin/applyFollowup";
+import { isOtherSite, platformOf } from "@/lib/plugin/siteVerify";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -196,7 +198,11 @@ export async function buildDashboard(site, key) {
   const siteId = site.site_id;
 
   // Raw inventory from the plugin's own sync (measurements, not findings).
-  let inventory = { status: "missing", note: "No page sync has completed yet. Click Sync pages now.", items: [], total: null };
+  // Websites added by URL (not WordPress) have no plugin page sync; the DoctorFizz crawl reads their pages.
+  const other = isOtherSite(site);
+  let inventory = other
+    ? { status: "missing", note: "This website is not on WordPress, so there is no plugin page sync. DoctorFizz reads its pages with its own crawl.", items: [], total: null }
+    : { status: "missing", note: "No page sync has completed yet. Click Sync pages now.", items: [], total: null };
   if (site.last_inventory?.sync_id) {
     const col = await inventoryCol();
     const batches = col ? await col.find({ site_id: siteId, sync_id: site.last_inventory.sync_id }).sort({ batch: 1 }).toArray() : [];
@@ -271,6 +277,11 @@ export async function buildDashboard(site, key) {
   const recentRuns = runsCol ? await runsCol.find(runQuery).sort({ captured_at: -1 }).limit(100).toArray() : [];
   const recs = await list(VE.recommendations, { site_id: siteId, status: { $ne: "resolved" } }, { priority: 1, created_at: -1 }, 1000);
   const changes = await list(VE.changes, { site_id: siteId }, { at: -1 }, 200);
+  // After apply (Stage 06): Request Indexing list, sitemap resubmit state, pending live checks.
+  //   { gsc_property, indexing: [{id, url, change_id, reason, added_at, requested_at, requested_by, url_inspection}],
+  //     sitemap: null | {pending, pending_changes, last_submit_at, next_submit_at, last_result}, live_checks_pending }
+  // Each change carries live_check {status, seen_value, error, checked_at, attempts, final, next_check_at?} once checked.
+  const afterApply = await afterApplyDashboard(siteId, gsc, gconn?.gsc_property || null).catch(() => null);
   const weeks = await list(VE.weekly, { site_id: siteId }, { week_start: -1 }, 26);
   // Written page summaries (Claude narrative layer); newest per URL only.
   const narrDocs = await list(VE.pageNarratives, { site_id: siteId }, { created_at: -1 }, 2000);
@@ -374,6 +385,8 @@ export async function buildDashboard(site, key) {
     site: {
       site_id: siteId, host: site.host, site_url: site.site_url, connected_at: iso(site.connected_at),
       last_seen_at: iso(site.last_seen_at), meta: site.meta || {},
+      // "wordpress" (plugin) or "other" (added by URL, ownership verified by meta tag, file or DNS TXT).
+      platform: platformOf(site), verified_at: iso(site.verified_at), verify_method: site.verify_method || null,
     },
     key: key ? { prefix: key.prefix, client_name: key.client_name, expires_at: iso(key.expires_at) } : null,
     // Is this site linked to a DoctorFizz account? The plugin hides its link code once it is.
@@ -439,6 +452,10 @@ export async function buildDashboard(site, key) {
       shortlist_weights: true,
       manual_change_log: false,
       checklist_export: true,
+      // Applying, rolling back and the WordPress page sync need the plugin.
+      apply: !other,
+      wp_inventory: !other,
+      plugin_note: other ? "This website is not on WordPress, so DoctorFizz cannot apply or roll back changes on it. Recommendations still show here: download the checklist CSV and make the changes by hand." : null,
     },
     limits: {
       cost_cap_usd: budget?.cost_cap_usd ?? null,
@@ -560,6 +577,7 @@ export async function buildDashboard(site, key) {
     ui_checks: uiChecks,
     engine_cards: engineCards,
     changes: changes.map(strip),
+    after_apply: afterApply,
   };
 }
 

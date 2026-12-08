@@ -22,6 +22,7 @@ import { getCollection } from "@/lib/cache/mongo";
 import { decryptJson } from "@/lib/tokenStore";
 import { bareHost, isKeyAdmin, keyHosts, keysCol, keyState } from "@/lib/plugin/apiKeys";
 import { hostOf, normalizeSiteUrl, sitesCol } from "@/lib/plugin/sites";
+import { isOtherSite, PENDING, platformOf } from "@/lib/plugin/siteVerify";
 
 export const LINK_STEP_SECONDS = 30;
 const MAX_TRIES = 5;        // wrong codes per account per LOCK_MINUTES
@@ -81,6 +82,12 @@ const uid = (user) => String(user?._id || "");
 export const STALE_DAYS = 3;
 export function siteLiveness(s) {
   if (!s) return { live: false, offline_reason: "not_found" };
+  // Non-WordPress sites have no plugin to check in: verified ownership is what makes them live.
+  if (isOtherSite(s)) {
+    if (s.status === PENDING) return { live: false, offline_reason: "unverified" };
+    if (s.status !== "connected" || !s.verified) return { live: false, offline_reason: "disconnected" };
+    return { live: true, offline_reason: null };
+  }
   if (s.status !== "connected") {
     return { live: false, offline_reason: s.revoked_by === "plugin_deactivated" ? "deactivated" : s.revoked_by === "replaced" ? "replaced" : "disconnected" };
   }
@@ -95,6 +102,9 @@ function siteSummary(s, k, user) {
     host: s.host,
     site_url: s.site_url,
     status: s.status,
+    platform: platformOf(s),
+    verified: isOtherSite(s) ? !!s.verified : null,
+    verify_method: s.verify_method || null,
     ...siteLiveness(s),
     // Still connected but the access period ended: the account must reach the
     // renewal screen, not the install popup (heartbeats stop while expired).
@@ -109,7 +119,7 @@ function siteSummary(s, k, user) {
     key_state: k ? keyState(k) : "unknown",
     expires_at: k?.expires_at || null,
     linked: !!s.linked_user_id,
-    linked_to_you: !!s.linked_user_id && s.linked_user_id === uid(user),
+    linked_to_you: (!!s.linked_user_id && s.linked_user_id === uid(user)) || (s.status === PENDING && s.pending_user_id === uid(user)),
     linked_email: isKeyAdmin(user) ? s.linked_email || null : undefined,
     linked_at: s.linked_at || null,
     meta: s.meta || {},
@@ -121,7 +131,8 @@ export async function listVisibleSites(user) {
   const sc = await sitesCol();
   const kc = await keysCol();
   if (!sc || !kc) return null;
-  const q = isKeyAdmin(user) ? {} : { linked_user_id: uid(user) };
+  // A non-WordPress site waiting for verification is visible to the account that added it.
+  const q = isKeyAdmin(user) ? {} : { $or: [{ linked_user_id: uid(user) }, { pending_user_id: uid(user), status: PENDING }] };
   const sites = await sc.find(q).sort({ connected_at: -1 }).limit(2000).toArray();
   const keys = await kc.find({ key_id: { $in: [...new Set(sites.map((s) => s.key_id).filter(Boolean))] } }).toArray();
   const byId = new Map(keys.map((k) => [k.key_id, k]));
@@ -132,14 +143,19 @@ export async function listVisibleSites(user) {
 }
 
 // One site the user may open. { site, key } | null.
-export async function getVisibleSite(user, siteId) {
+// A website added by URL and not verified yet is only returned with
+// includePending (its page shows the verification steps); every other action
+// (Google, Bing, Clarity, keywords, prompts, reports) treats it as not found.
+export async function getVisibleSite(user, siteId, { includePending = false } = {}) {
   if (!siteId || typeof siteId !== "string") return null;
   const sc = await sitesCol();
   const kc = await keysCol();
   if (!sc || !kc) return null;
   const site = await sc.findOne({ site_id: siteId });
   if (!site) return null;
-  if (!isKeyAdmin(user) && site.linked_user_id !== uid(user)) return null;
+  if (site.status === PENDING && !includePending) return null;
+  const pendingMine = site.status === PENDING && site.pending_user_id === uid(user);
+  if (!isKeyAdmin(user) && site.linked_user_id !== uid(user) && !pendingMine) return null;
   const key = site.key_id ? await kc.findOne({ key_id: site.key_id }) : null;
   return { site, key };
 }
@@ -266,8 +282,18 @@ export async function linkWebsite(user, website, code) {
 export async function unlinkSite(user, siteId) {
   const sc = await sitesCol();
   if (!sc) return false;
-  const q = isKeyAdmin(user) ? { site_id: siteId } : { site_id: siteId, linked_user_id: uid(user) };
-  const r = await sc.updateOne(q, { $unset: { linked_user_id: "", linked_email: "", linked_at: "" }, $set: { unlinked_at: new Date(), unlinked_by: norm(user.email) } });
+  const q = isKeyAdmin(user) ? { site_id: siteId } : { site_id: siteId, $or: [{ linked_user_id: uid(user) }, { pending_user_id: uid(user), status: PENDING }] };
+  const doc = await sc.findOne(q, { projection: { platform: 1, cms: 1 } });
+  if (!doc) return false;
+  // A non-WordPress site exists only through its verified owner: removing it
+  // closes the record, so engine jobs stop and adding it again needs a new check.
+  const closeOther = isOtherSite(doc)
+    ? { status: "revoked", revoked_at: new Date(), revoked_by: "unlinked", verified: false }
+    : {};
+  const r = await sc.updateOne(q, {
+    $unset: { linked_user_id: "", linked_email: "", linked_at: "", ...(isOtherSite(doc) ? { pending_user_id: "", pending_email: "" } : {}) },
+    $set: { unlinked_at: new Date(), unlinked_by: norm(user.email), ...closeOther },
+  });
   return r.matchedCount > 0;
 }
 

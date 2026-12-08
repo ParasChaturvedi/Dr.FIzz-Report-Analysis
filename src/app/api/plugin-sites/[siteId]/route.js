@@ -3,10 +3,12 @@
 // shows). Linked account or key admin only (404 otherwise). When the key has
 // expired a non-admin gets { expired: true } and a renewal option, no data.
 // When the plugin is not live a non-admin gets { not_connected: true }.
+// A website added by URL and not verified yet gets { unverified: true, verification }.
 import { NextResponse } from "next/server";
 import { getVisibleSite, renewalsCol, sessionUser, siteLiveness } from "@/lib/plugin/access";
 import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { buildDashboard } from "@/lib/plugin/dashboard";
+import { PENDING, isOtherSite, verificationInfo } from "@/lib/plugin/siteVerify";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,8 +18,15 @@ export async function GET(req, { params }) {
   const user = await sessionUser(req);
   if (!user) return NextResponse.json({ error: "Please log in first." }, { status: 401, headers: noStore });
   const { siteId } = await params;
-  const found = await getVisibleSite(user, siteId);
+  const found = await getVisibleSite(user, siteId, { includePending: true });
   if (!found) return NextResponse.json({ error: "Website not found." }, { status: 404, headers: noStore });
+  // A website added by URL that is not verified yet: only the verification steps.
+  if (isOtherSite(found.site) && found.site.status === PENDING) {
+    return NextResponse.json({
+      unverified: true, site_id: found.site.site_id, host: found.site.host, site_url: found.site.site_url,
+      verification: verificationInfo(found.site),
+    }, { headers: noStore });
+  }
   const state = keyState(found.key);
   if (state !== "active" && !isKeyAdmin(user)) {
     const rc = await renewalsCol();

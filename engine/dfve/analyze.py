@@ -29,7 +29,7 @@ LOCALE_COUNTRY = {"IN": "India", "GB": "United Kingdom", "US": "United States", 
                   "SG": "Singapore", "NZ": "New Zealand", "IE": "Ireland", "ZA": "South Africa"}
 
 
-def pick_location(payload: dict, meta: dict, prof: dict | None = None) -> tuple[str | None, str]:
+def pick_location(payload: dict, meta: dict, prof: dict | None = None, platform: str | None = None) -> tuple[str | None, str]:
     if payload.get("location_name"):
         return payload["location_name"], "chosen in DoctorFizz"
     if profile.main_country(prof):
@@ -42,6 +42,9 @@ def pick_location(payload: dict, meta: dict, prof: dict | None = None) -> tuple[
     # en_US is WordPress's default language, so it says nothing about the country.
     if m and loc != "en_US" and m.group(1) in LOCALE_COUNTRY:
         return LOCALE_COUNTRY[m.group(1)], f"WordPress language {loc}"
+    if platform == "other":
+        # Added by URL: there is no WordPress timezone or language to read.
+        return None, "No country is set for this website. Choose one when you run the analysis, or set the main country in the business profile"
     return None, f"WordPress timezone ({tz or 'not set'}) and language ({loc or 'not set'}) do not name a country"
 
 
@@ -172,7 +175,7 @@ def run(job: dict, lease) -> dict:
     keywords, dfs = [], None
     if c["status"] == "ok":
         prof = profile.latest(site_id)
-        loc, loc_src = pick_location(payload, site.get("meta") or {}, prof)
+        loc, loc_src = pick_location(payload, site.get("meta") or {}, prof, platform=site.get("platform"))
         ms = budget.month_start()
         snap = {"site_id": site_id, "host": host, "kind": "ranked_keywords", "created_at": None, "location_name": loc,
                 "location_source": loc_src, "language_code": payload.get("language_code") or profile.language(prof) or "en",

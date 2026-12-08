@@ -60,7 +60,9 @@ async function siteRows(filter = {}) {
     const bud = budgets?.get?.(String(s.host || "").toLowerCase().replace(/^www\./, "")) || null;
     return {
       site_id: s.site_id, host: s.host, site_url: s.site_url, cms: s.cms || "wordpress", status: s.status,
-      live: s.status === "connected" && s.last_seen_at && now - new Date(s.last_seen_at).getTime() < LIVE_MS,
+      // Websites added by URL have no plugin: verified ownership makes them live.
+      live: s.platform === "other" ? s.status === "connected" && !!s.verified : s.status === "connected" && s.last_seen_at && now - new Date(s.last_seen_at).getTime() < LIVE_MS,
+      platform: s.platform === "other" ? "other" : "wordpress", verify_method: s.verify_method || null,
       created_at: s.created_at || null, connected_at: s.connected_at || null, last_seen_at: s.last_seen_at || null,
       plugin_version: s.meta?.plugin_version || null, wp_version: s.meta?.wp_version || null, site_name: s.meta?.site_name || null,
       linked_email: s.linked_email || null, linked_user_id: s.linked_user_id || null, linked_at: s.linked_at || null,

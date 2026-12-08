@@ -11,9 +11,12 @@ import { ObjectId } from "mongodb";
 import { verifySignedRequest } from "@/lib/plugin/sites";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
+import { afterChange } from "@/lib/plugin/applyFollowup";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+// after() work (sitemap submit, one 15 s page fetch) runs inside this limit.
+export const maxDuration = 60;
 
 const s = (v, n) => (v == null ? null : String(v).slice(0, n));
 // WordPress sanitises text (tags, extra whitespace, a lone < becomes &lt;), so compare normalised.
@@ -116,6 +119,13 @@ export async function POST(req) {
         if (await getBingConn(site.site_id)) await submitBingUrls(site, [url], { reason: "applied", change_id: changeId });
       } catch { /* Bing is optional */ }
     });
+  }
+  // Applied or rolled back: resubmit the sitemap to Google (at most once an hour,
+  // batched), put the URL on the Request Indexing list, and check the public page
+  // shows the new text (again at +10 min and +1 h, run by the engine worker).
+  if (doc.url) {
+    const site = v.site;
+    after(async () => { try { await afterChange(site, doc); } catch { /* never fails the change record */ } });
   }
   return NextResponse.json({ ok: true });
 }

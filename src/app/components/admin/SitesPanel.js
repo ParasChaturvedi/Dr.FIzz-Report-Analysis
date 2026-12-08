@@ -47,16 +47,15 @@ function NarrativeCard({ n, title = "Written summary" }) {
   );
 }
 
-// Checklist CSV of recommendations (for edits made by hand or on non-WordPress pages).
-function downloadChecklist(host, items) {
-  const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const ev = (r) => { const x = recRefs(r); return [x.query && `Query: ${x.query}`, x.prompt && `Prompt: ${x.prompt}`, x.source && `Winning source: ${x.source}`].filter(Boolean).join("; "); };
-  const rows = [["Priority", "Page", "Rule", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]]
-    .concat(items.map((r) => [`P${r.priority ?? ""}`, r.url, r.rule_id || r.family || "", r.problem, ev(r), r.fix, r.copy || "", r.status]));
-  const blob = new Blob([rows.map((r) => r.map(cell).join(",")).join("\r\n")], { type: "text/csv;charset=utf-8" });
+// Checklist CSV of open recommendations (for edits made by hand or on non-WordPress
+// sites), built on the server: UTF-8 with BOM so Excel reads it correctly.
+async function downloadChecklist(siteId) {
+  const r = await fetch(`/api/plugin-sites/checklist?site_id=${encodeURIComponent(siteId)}`, { cache: "no-store" });
+  if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || "Could not build the checklist."); }
+  const blob = await r.blob();
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `doctorfizz-checklist-${host}.csv`;
+  a.download = (r.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "doctorfizz-checklist.csv";
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
@@ -183,6 +182,17 @@ function AddWebsite({ onLinked, inGate = false }) {
     } catch (err) { setError(err.message); }
     setBusy(false);
   };
+  // Not on WordPress (spec decision 8): add the site by URL, then verify it with a meta tag, file or DNS TXT record.
+  const doAddUrl = async () => {
+    if (!website.trim()) { setError("Enter your website address first."); return; }
+    setBusy(true); setError("");
+    try {
+      const d = await act({ action: "add_url", website });
+      setCheck(null); setWebsite("");
+      onLinked(d.site_id);
+    } catch (err) { setError(err.message); }
+    setBusy(false);
+  };
   const install = () => {
     const a = document.createElement("a");
     a.href = PLUGIN_ZIP; a.download = "doctorfizz-visibility.zip";
@@ -199,6 +209,11 @@ function AddWebsite({ onLinked, inGate = false }) {
         </label>
         <button type="submit" disabled={busy} style={{ ...btn(true), opacity: busy ? 0.7 : 1 }}>{busy && !check ? "Checking…" : "Check website"}</button>
       </form>
+      <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 8 }}>
+        Not on WordPress?{" "}
+        <button type="button" onClick={doAddUrl} disabled={busy} style={{ color: RUST, fontWeight: 600, textDecoration: "underline", background: "none", border: "none", padding: 0, fontSize: 12.5 }}>Add a site by URL</button>
+        {" "}and verify it with a meta tag, a file or a DNS record. Recommendations come as a checklist you apply by hand.
+      </div>
       {error && <div className="rounded-lg px-3 py-2 mt-3" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13 }}>{error}</div>}
 
       {check?.state === "not_connected" && (
@@ -235,6 +250,69 @@ function AddWebsite({ onLinked, inGate = false }) {
       {check && !["not_connected", "code_needed"].includes(check.state) && (
         <div className="rounded-lg px-3 py-2 mt-3" style={{ background: "#FFF7ED", color: "#9A3412", fontSize: 13 }}>{check.message}</div>
       )}
+    </div>
+  );
+}
+
+/* ---------------- verify a website added by URL ---------------- */
+const VERIFY_METHOD = { meta: "Meta tag", file: "File", dns: "DNS TXT record" };
+
+function CopyBox({ label, value }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => { try { await navigator.clipboard.writeText(value); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* select by hand */ } };
+  return (
+    <div className="mt-2">
+      {label && <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 3 }}>{label}</div>}
+      <div className="flex gap-2 items-start">
+        <code style={{ flex: 1, minWidth: 0, fontSize: 12.5, background: "#F7F7F9", border: "1px solid #ECECEF", borderRadius: 8, padding: "7px 10px", wordBreak: "break-all", color: "#111" }}>{value}</code>
+        <button type="button" onClick={copy} style={{ ...btn(false), padding: "6px 10px", fontSize: 12.5 }}>{copied ? "Copied" : "Copy"}</button>
+      </div>
+    </div>
+  );
+}
+
+function VerifyPanel({ res, siteId, onVerified, onRemove }) {
+  const v = res.verification || {};
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [checks, setChecks] = useState(v.last_verify?.checks || null);
+  const verify = async () => {
+    setBusy(true); setError("");
+    try {
+      const r = await fetch("/api/plugin-sites/actions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "verify", site_id: siteId }) });
+      const d = await r.json().catch(() => ({}));
+      if (d.checks) setChecks(d.checks);
+      if (!r.ok) throw new Error(d.error || "Request failed.");
+      onVerified();
+    } catch (e) { setError(e.message); }
+    setBusy(false);
+  };
+  const step = (n, title, body) => (
+    <li className="flex gap-3 mt-4">
+      <span className="grid place-items-center shrink-0" style={{ width: 26, height: 26, borderRadius: 999, background: "#FFF4E5", color: RUST, fontWeight: 700, fontSize: 13 }}>{n}</span>
+      <div className="min-w-0 flex-1"><div style={{ fontWeight: 600, fontSize: 14, color: "#111" }}>{title}</div>{body}</div>
+    </li>
+  );
+  return (
+    <div className="rounded-xl p-5" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div style={{ fontWeight: 700, fontSize: 17, color: "#111" }}>Verify that {res.host} is yours</div>
+      <div style={{ fontSize: 13.5, color: "#4B5563", marginTop: 4 }}>This website is not on WordPress, so DoctorFizz checks ownership instead of a plugin. Do any one of the three below, then click Verify. Analysis starts on its own once it is verified.</div>
+      <ol>
+        {step(1, "Meta tag on your home page", <><div style={{ fontSize: 13, color: "#4B5563" }}>Paste this inside the &lt;head&gt; of {v.home_url}.</div><CopyBox value={v.meta_tag} /></>)}
+        {step(2, "Or a file on your website", <><div style={{ fontSize: 13, color: "#4B5563" }}>Create a text file named <b>{v.file_name}</b> at the root of the website, containing only the token, so that it opens at the address below.</div><CopyBox label="File address" value={v.file_url} /><CopyBox label="File content" value={v.file_content} /></>)}
+        {step(3, "Or a DNS TXT record", <><div style={{ fontSize: 13, color: "#4B5563" }}>At your domain provider add a TXT record on <b>{v.dns_name}</b> (host @). DNS changes can take a few hours to show.</div><CopyBox label="TXT value" value={v.dns_value} /></>)}
+      </ol>
+      {error && <div className="rounded-lg px-3 py-2 mt-4" style={{ background: "#FEF2F2", color: "#B91C1C", fontSize: 13 }}>{error}</div>}
+      {checks?.length ? (
+        <div className="mt-3" style={{ fontSize: 12.5, color: "#4B5563" }}>
+          <div style={{ fontWeight: 600, color: "#111" }}>Last check{v.last_verify?.at && !error ? ` ${when(v.last_verify.at)}` : ""}</div>
+          {checks.map((c) => <div key={c.method}><Pill tone={c.ok ? "ok" : "bad"}>{c.ok ? "found" : "not found"}</Pill> {VERIFY_METHOD[c.method] || c.method}: {c.detail}</div>)}
+        </div>
+      ) : null}
+      <div className="flex gap-2 mt-4 flex-wrap">
+        <button onClick={verify} disabled={busy} style={{ ...btn(true), opacity: busy ? 0.7 : 1 }}>{busy ? "Checking…" : "Verify"}</button>
+        <button onClick={onRemove} disabled={busy} style={btn(false)}>Remove</button>
+      </div>
     </div>
   );
 }
@@ -431,7 +509,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
       )}
       {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
       {g.last_sitemap_submit && !msg && <div className="mt-2" style={{ fontSize: 12.5, color: "#6B7280" }}>
-        Sitemap last sent to Google {when(g.last_sitemap_submit.at)} ({g.last_sitemap_submit.reason === "auto" ? "automatically, after pages changed" : "by hand"}): {(g.last_sitemap_submit.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : "failed"}`).join(", ")}.
+        Sitemap last sent to Google {when(g.last_sitemap_submit.at)} ({g.last_sitemap_submit.reason === "auto" ? "automatically, after pages changed" : g.last_sitemap_submit.reason === "after_apply" ? "automatically, after an approved change" : "by hand"}): {(g.last_sitemap_submit.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : "failed"}`).join(", ")}.
       </div>}
       {g.last_pull && !msg && [g.last_pull.gsc, g.last_pull.ga4].filter((x) => x && x.status !== "ok").map((x, i) => <div key={i} className="mt-2" style={{ fontSize: 12.5, color: "#9A3412" }}>{x.error}</div>)}
 
@@ -1541,6 +1619,78 @@ function BusinessTab({ d, siteId, act, canRun }) {
   );
 }
 
+/* ---------------- After apply (Stage 06) ---------------- */
+// Sitemap resubmit state and the Request Indexing list. Google has no public API
+// to request indexing of normal pages, so each URL is submitted by hand in Search
+// Console URL Inspection and then marked requested here (logged).
+const LIVE_TEXT = { live: ["ok", "Live"], old_still_served: ["warn", "Old text still served"], different: ["warn", "Different text served"], fetch_failed: ["bad", "Could not fetch"] };
+function LiveCheckCell({ c }) {
+  const lc = c.live_check;
+  if (!lc) return <span style={{ fontSize: 12, color: "#9CA3AF" }}>{c.url ? "Not checked yet" : "No URL"}</span>;
+  const [tone, label] = LIVE_TEXT[lc.status] || ["idle", lc.status];
+  return (
+    <div style={{ fontSize: 12, color: "#6B7280" }}>
+      <Pill tone={tone}>{label}</Pill>
+      <div className="mt-1">Check {lc.attempts} of 3, {when(lc.checked_at)}{lc.next_check_at && !lc.final ? `. Next check ${date(lc.next_check_at)} ${new Date(lc.next_check_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}.</div>
+      {lc.status !== "live" && lc.seen_value != null && <div className="mt-1" style={{ color: "#374151" }}>Page shows: {lc.seen_value || "(empty)"}</div>}
+      {lc.error && <div className="mt-1">{lc.error}</div>}
+    </div>
+  );
+}
+function inspectHref(property, url) {
+  return `https://search.google.com/search-console/inspect?${property ? `resource_id=${encodeURIComponent(property)}&` : ""}id=${encodeURIComponent(url)}`;
+}
+function AfterApplyCard({ a, siteId, act, reload }) {
+  const [msg, setMsg] = useState(null);
+  const [working, setWorking] = useState(false);
+  if (!a || (!a.indexing.length && !a.sitemap)) return null;
+  const open = a.indexing.filter((r) => !r.requested_at);
+  const done = a.indexing.filter((r) => r.requested_at);
+  const copy = (text, what) => navigator.clipboard.writeText(text).then(() => setMsg(`${what} copied.`)).catch(() => setMsg("Copy failed. Select the text and copy it by hand."));
+  const mark = async (ids) => {
+    setWorking(true); setMsg(null);
+    try { const r = await act({ action: "indexing_requested", site_id: siteId, ids }); setMsg(`Marked ${r.marked} URL${r.marked === 1 ? "" : "s"} as requested.`); reload(true); }
+    catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const sm = a.sitemap, lr = sm?.last_result;
+  const smLine = !sm ? "No approved change has been applied yet, so the sitemap has not been resubmitted after an apply."
+    : lr?.status === "needs_permission" ? lr.note
+    : lr?.status === "no_google" ? lr.note
+    : lr?.status === "submitted" ? `Sitemap resubmitted to Google ${when(lr.at)}: ${(lr.results || []).map((x) => `${x.engine === "bing" ? "Bing " : ""}${x.path} ${x.ok ? "accepted" : `failed (${x.error})`}`).join(", ")}.`
+    : lr?.status === "error" ? `Sitemap resubmit failed ${when(lr.at)}: ${lr.note || (lr.results || []).filter((x) => !x.ok).map((x) => `${x.path} (${x.error})`).join(", ")}. It is tried again within the hour.`
+    : lr?.status === "batched" ? `Sitemap was sent less than an hour ago, so changes are batched.` : "Sitemap resubmit not run yet.";
+  return (
+    <div className="rounded-xl p-3 mb-3" style={{ background: "#fff", border: "1px solid #ECECEF", fontSize: 13, color: "#374151" }}>
+      <div style={{ fontWeight: 700, fontSize: 14, color: "#111" }}>After apply</div>
+      <div className="mt-1">{smLine}{sm?.pending ? ` ${sm.pending_changes} change${sm.pending_changes === 1 ? "" : "s"} waiting for the next resubmit${sm.next_submit_at ? `, due at ${new Date(sm.next_submit_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}.` : ""} Sitemaps are resubmitted at most once an hour per website. Bing gets each changed URL directly when Bing Webmaster is connected.</div>
+      {lr?.status === "needs_permission" && <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={{ ...btn(false), display: "inline-block", marginTop: 8, padding: "5px 10px", textDecoration: "none" }}>Allow sitemap resubmit</a>}
+      {a.live_checks_pending > 0 && <div className="mt-1" style={{ color: "#6B7280" }}>{a.live_checks_pending} live check{a.live_checks_pending === 1 ? "" : "s"} still scheduled (pages are checked right away, then after 10 minutes and after 1 hour while a page cache serves the old text).</div>}
+      <div className="mt-3" style={{ fontWeight: 600, color: "#111" }}>Request Indexing ({open.length} to request)</div>
+      <div style={{ fontSize: 12.5, color: "#6B7280" }}>Google has no public API to request indexing for normal pages. Open each URL in Search Console URL Inspection, click Request indexing, then mark it requested here.</div>
+      {open.length > 0 && <div className="mt-2 flex flex-wrap gap-2">
+        <button onClick={() => copy(open.map((r) => r.url).join("\n"), "All URLs")} style={{ ...btn(false), padding: "5px 10px" }}>Copy all URLs</button>
+        <button disabled={working} onClick={() => mark(open.map((r) => r.id))} style={{ ...btn(false), padding: "5px 10px" }}>Mark all requested</button>
+      </div>}
+      {msg && <div className="mt-2" style={{ fontSize: 12.5, color: "#4B5563" }}>{msg}</div>}
+      {a.indexing.length > 0 && <div className="mt-2"><Table head={["Page", "Why", "Google says", "Added", "Requested", ""]} rows={[...open, ...done].map((r) => (
+        <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}>
+          <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{r.url}</td>
+          <td className={td}>{r.reason || ""}</td>
+          <td className={td} style={{ fontSize: 12 }}>{r.url_inspection ? <>{r.url_inspection.coverage || r.url_inspection.verdict || "No verdict"}{r.url_inspection.last_crawl ? <div style={{ color: "#9CA3AF" }}>Last crawled {date(r.url_inspection.last_crawl)}</div> : null}</> : <span style={{ color: "#9CA3AF" }}>No URL Inspection data</span>}</td>
+          <td className={td}>{when(r.added_at)}</td>
+          <td className={td}>{r.requested_at ? <><Pill tone="ok">Requested</Pill><div style={{ fontSize: 11.5, color: "#9CA3AF" }}>{when(r.requested_at)}{r.requested_by ? ` by ${String(r.requested_by).replace(/^app:/, "")}` : ""}</div></> : <Pill tone="warn">Not yet</Pill>}</td>
+          <td className={td} style={{ whiteSpace: "nowrap" }}>
+            <button onClick={() => copy(r.url, "URL")} style={{ ...btn(false), padding: "4px 8px", fontSize: 12 }}>Copy</button>{" "}
+            <a href={inspectHref(a.gsc_property, r.url)} target="_blank" rel="noopener noreferrer" style={{ ...btn(false), padding: "4px 8px", fontSize: 12, textDecoration: "none" }}>Open URL Inspection</a>{" "}
+            {!r.requested_at && <button disabled={working} onClick={() => mark([r.id])} style={{ ...btn(false), padding: "4px 8px", fontSize: 12 }}>Mark requested</button>}
+          </td>
+        </tr>
+      ))} /></div>}
+    </div>
+  );
+}
+
 function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const [res, setRes] = useState(null);
   const [error, setError] = useState("");
@@ -1599,7 +1749,8 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   };
   const renew = async () => { try { await act({ action: "renew", site_id: siteId }); load(); } catch (e) { setError(e.message); } };
   const unlink = async () => {
-    if (!window.confirm("Remove this website from your account? You can link it again with a new code from WordPress.")) return;
+    const byUrl = res?.unverified || res?.data?.site?.platform === "other";
+    if (!window.confirm(byUrl ? "Remove this website from your account? Adding it again needs a new verification." : "Remove this website from your account? You can link it again with a new code from WordPress.")) return;
     try { await act({ action: "unlink", site_id: siteId }); onUnlinked(); } catch (e) { setError(e.message); }
   };
 
@@ -1621,6 +1772,10 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
     );
   }
 
+  if (res.unverified) {
+    return <VerifyPanel res={res} siteId={siteId} onVerified={() => { load(); onLinked(siteId); }} onRemove={unlink} />;
+  }
+
   if (res.not_connected) {
     return <NotConnectedGate onLinked={onLinked} offline={{ reason: res.offline_reason, host: res.host, last_seen_at: res.last_seen_at }} />;
   }
@@ -1628,18 +1783,20 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const d = res.data;
   const inv = d.inventory;
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
-  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["targets", `Targets${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  // Websites added by URL have no plugin: no page sync tab, no apply (capabilities from the server).
+  const byUrl = d.site.platform === "other";
+  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["targets", `Targets${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ...(byUrl ? [] : [["pages", "Pages the plugin sent"]]), ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
       <div className="rounded-xl p-4 flex flex-wrap items-center gap-x-6 gap-y-2" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
         <div className="min-w-0" style={{ flex: "1 1 220px" }}>
           <a href={d.site.site_url} target="_blank" rel="noopener noreferrer" style={{ fontWeight: 700, fontSize: 17, color: "#111" }}>{d.site.host}</a>
-          <div style={{ fontSize: 12.5, color: "#6B7280" }}>{d.key?.client_name ? `${d.key.client_name}, ` : ""}WordPress {d.site.meta?.wp_version || "?"}, plugin {d.site.meta?.plugin_version || "?"}</div>
+          <div style={{ fontSize: 12.5, color: "#6B7280" }}>{d.key?.client_name ? `${d.key.client_name}, ` : ""}{byUrl ? `Not WordPress, added by URL${d.site.verify_method ? `, verified by ${VERIFY_METHOD[d.site.verify_method] || d.site.verify_method}` : ""}` : `WordPress ${d.site.meta?.wp_version || "?"}, plugin ${d.site.meta?.plugin_version || "?"}`}</div>
         </div>
-        <div style={{ fontSize: 13, color: "#4B5563" }}>Plugin <Pill tone={d.live ? "ok" : "bad"}>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill></div>
-        <div style={{ fontSize: 13, color: "#4B5563" }}>Last seen <b style={{ color: "#111" }}>{when(d.site.last_seen_at)}</b></div>
-        <div style={{ fontSize: 13, color: "#4B5563" }}>Pages <b style={{ color: "#111" }}>{inv.total == null ? "not synced yet" : inv.total}</b>{inv.synced_at ? `, synced ${when(inv.synced_at)}` : ""}</div>
+        <div style={{ fontSize: 13, color: "#4B5563" }}>{byUrl ? <>Ownership <Pill tone={d.live ? "ok" : "bad"}>{d.live ? `Verified ${date(d.site.verified_at)}` : OFFLINE_LABEL[d.offline_reason] || "Not verified"}</Pill></> : <>Plugin <Pill tone={d.live ? "ok" : "bad"}>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill></>}</div>
+        {!byUrl && <div style={{ fontSize: 13, color: "#4B5563" }}>Last seen <b style={{ color: "#111" }}>{when(d.site.last_seen_at)}</b></div>}
+        {!byUrl && <div style={{ fontSize: 13, color: "#4B5563" }}>Pages <b style={{ color: "#111" }}>{inv.total == null ? "not synced yet" : inv.total}</b>{inv.synced_at ? `, synced ${when(inv.synced_at)}` : ""}</div>}
         {d.key?.expires_at && <div style={{ fontSize: 13, color: "#4B5563" }}>Access until <b style={{ color: "#111" }}>{date(d.key.expires_at)}</b></div>}
         <div className="flex gap-2">
           <button onClick={load} style={btn(false)}>Refresh</button>
@@ -1748,12 +1905,12 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
             return (
             <>
               <div className="flex items-center gap-3 flex-wrap" style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.{d.recommend.copy_note ? ` ${d.recommend.copy_note}` : ""}</div>
+                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>{d.capabilities?.apply === false ? `${d.capabilities.plugin_note} ` : "Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. "}Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.{d.recommend.copy_note ? ` ${d.recommend.copy_note}` : ""}</div>
                 <select value={recView} onChange={(e) => setRecView(e.target.value)} style={inputStyle} aria-label="Which recommendations">
                   <option value="all">All ({d.recommend.items.length})</option>
                   <option value="gaps">Citation gaps ({gaps.length})</option>
                 </select>
-                <button onClick={() => downloadChecklist(d.site.host, d.recommend.items)} style={btn(false)}>Download checklist (CSV)</button>
+                <button onClick={() => downloadChecklist(siteId).catch((e) => setError(e.message))} style={btn(false)} title="Open recommendations with the exact fix and suggested text, for changes made by hand">Download checklist (CSV)</button>
               </div>
               {recView === "gaps" && !gaps.length ? <Empty title="No citation gaps open" why="A citation gap is a prompt where the AI engines cite another source instead of this site. None are open right now, or the AI answer checks have not run yet." /> : (
               <Table head={["Priority", "Page", "Problem", "Query or prompt", "Winning source", "Evidence", "Exact fix", "Suggested text", "Status"]} rows={shown.map((r) => { const x = recRefs(r); return (
@@ -1778,7 +1935,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                     : r.status === "proposed" && r.copy_pending && d.recommend.copy_next_at ? <span style={{ fontSize: 11.5, color: "#9CA3AF" }}>Written with the monthly update on {date(d.recommend.copy_next_at)}</span> : ""}</td>
                   <td className={td}>
                     <Pill tone={r.status === "proposed" ? "warn" : r.status === "rejected" ? "idle" : "ok"}>{r.status}</Pill>
-                    {r.status === "proposed" && d.live && d.key_state === "active" && (
+                    {r.status === "proposed" && d.live && d.key_state === "active" && d.capabilities?.apply !== false && (
                       <div className="flex gap-1.5 mt-2">
                         <button disabled={busy} onClick={() => decide(r.id, "approved")} style={{ ...btn(true), padding: "4px 10px", fontSize: 12.5 }}>Approve</button>
                         <button disabled={busy} onClick={() => decide(r.id, "rejected")} style={{ ...btn(false), padding: "4px 10px", fontSize: 12.5 }}>Reject</button>
@@ -1806,17 +1963,9 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
 
       {tab === "changes" && (
         <div className="mt-3">
-          {d.changes.some((c) => c.action === "applied") && (() => {
-            const urls = [...new Set(d.changes.filter((c) => c.action === "applied" && c.url).map((c) => c.url))];
-            return (
-              <div className="rounded-xl p-3 mb-3" style={{ background: "#fff", border: "1px solid #ECECEF", fontSize: 13, color: "#374151" }}>
-                <b>Request indexing by hand:</b> Google has no public API for this on normal pages, so submit these {urls.length} changed URL{urls.length === 1 ? "" : "s"} in Search Console (URL Inspection, Request indexing).
-                <button onClick={() => navigator.clipboard.writeText(urls.join("\n")).catch(() => {})} style={{ ...btn(false), marginLeft: 10, padding: "5px 10px" }}>Copy all URLs</button>
-              </div>
-            );
-          })()}
-          {!d.changes.length ? <Empty title="No changes yet" why="Changes applied from WordPress appear here with the before and after, who made them and when." /> : (
-            <Table head={["When", "Action", "Page", "Field", "Before", "After", "Applied by", "Approved by"]} rows={d.changes.map((c, i) => (
+          <AfterApplyCard a={d.after_apply} siteId={siteId} act={act} reload={load} />
+          {!d.changes.length ? <Empty title="No changes yet" why={byUrl ? d.capabilities?.plugin_note : "Changes applied from WordPress appear here with the before and after, who made them and when."} /> : (
+            <Table head={["When", "Action", "Page", "Field", "Before", "After", "Live on the page", "Applied by", "Approved by"]} rows={d.changes.map((c, i) => (
               <tr key={c.id || i} style={{ borderTop: "1px solid #F1F1F4" }}>
                 <td className={td}>{date(c.at)}</td>
                 <td className={td}><Pill tone={c.action === "applied" ? "ok" : "idle"}>{c.action === "applied" ? "Applied" : "Rolled back"}</Pill></td>
@@ -1824,6 +1973,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                 <td className={td}>{c.field === "seo_title" ? "SEO title" : "Meta description"}</td>
                 <td className={td}>{c.before || "(empty)"}</td>
                 <td className={td}>{c.after || "(empty)"}</td>
+                <td className={td}><LiveCheckCell c={c} /></td>
                 <td className={td}>{String(c.by || "").replace(/^wordpress:/, "")}</td>
                 <td className={td}>{String(c.approved_by || "").replace(/^wordpress:/, "")}</td>
               </tr>
@@ -1869,7 +2019,7 @@ function offlineText(reason, host, lastSeen) {
   return `The DoctorFizz plugin on ${h} was disconnected. Connect it again to see your data.`;
 }
 
-const OFFLINE_LABEL = { deactivated: "Plugin deactivated", silent: "Plugin not responding", replaced: "Replaced by a new connection", disconnected: "Disconnected" };
+const OFFLINE_LABEL = { deactivated: "Plugin deactivated", silent: "Plugin not responding", replaced: "Replaced by a new connection", disconnected: "Disconnected", unverified: "Waiting for verification" };
 
 function NotConnectedGate({ onLinked, offline = null }) {
   const steps = [
@@ -1927,7 +2077,8 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = 
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { setError(d.error || "Could not load your websites."); return; }
       // Connected websites first, then by most recent connection.
-      const ok = (x) => x.live || x.needs_renewal;
+      // A website added by URL and waiting for verification is shown too, so its steps can be opened.
+      const ok = (x) => x.live || x.needs_renewal || (x.platform === "other" && x.offline_reason === "unverified");
       setSites([...d.sites].sort((x, y) => (ok(x) ? 0 : 1) - (ok(y) ? 0 : 1)));
       setSelected((cur) => cur || d.sites.find(ok)?.site_id || d.sites[0]?.site_id || null);
     } catch { setError("Network error."); }
@@ -1936,7 +2087,7 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = 
   // Live = connected AND checked in recently. A removed plugin brings the gate
   // back. A site whose access ended stays reachable for the renewal screen, and
   // the admin always sees the list.
-  const live = isAdmin || !!sites?.some((x) => x.live || x.needs_renewal);
+  const live = isAdmin || !!sites?.some((x) => x.live || x.needs_renewal || (x.platform === "other" && x.offline_reason === "unverified"));
   const lastOffline = !live ? sites?.find((x) => x.linked_to_you) : null;
   useEffect(() => {
     if (asPage) return undefined;
@@ -1959,7 +2110,7 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = 
         <div className={`flex items-center justify-between px-6 py-4 ${asPage ? "sticky top-0 z-10" : ""}`} style={{ background: "#fff", borderBottom: "1px solid #ECECEF" }}>
           <div>
             <div style={{ fontSize: 18, fontWeight: 700, color: "#111" }}>{isAdmin ? "Connected websites" : "My websites"}</div>
-            <div style={{ fontSize: 12.5, color: "#6B7280" }}>{isAdmin ? "Every website with the DoctorFizz plugin, and what each one has sent" : "Websites linked to your account through the DoctorFizz WordPress plugin"}</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280" }}>{isAdmin ? "Every website with the DoctorFizz plugin, and what each one has sent" : "Websites linked to your account through the DoctorFizz WordPress plugin, or added by URL and verified"}</div>
           </div>
           {asPage
             ? <button onClick={onClose} className="rounded-lg h-9 px-3 inline-flex items-center gap-1.5 hover:bg-[#F3F4F6]" style={{ border: "1px solid #E5E7EB", color: "#374151", fontSize: 13.5, fontWeight: 600 }}><span aria-hidden>←</span> Back</button>
@@ -1983,7 +2134,7 @@ export default function SitesPanel({ onClose, isAdmin, initialSiteId, variant = 
                     style={{ background: selected === s.site_id ? "#111" : "#fff", color: selected === s.site_id ? "#fff" : "#111", border: "1px solid #ECECEF" }}>
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{s.host}</div>
                     <div style={{ fontSize: 12, opacity: 0.75 }}>
-                      {s.needs_renewal ? `Access ${s.key_state}` : !s.live ? OFFLINE_LABEL[s.offline_reason] || "Disconnected" : s.key_state !== "active" ? `Access ${s.key_state}` : `${s.pages == null ? "Pages not synced yet" : `${s.pages} pages`}, ${when(s.last_seen_at)}`}
+                      {s.needs_renewal ? `Access ${s.key_state}` : !s.live ? OFFLINE_LABEL[s.offline_reason] || "Disconnected" : s.key_state !== "active" ? `Access ${s.key_state}` : s.platform === "other" ? "Added by URL, verified" : `${s.pages == null ? "Pages not synced yet" : `${s.pages} pages`}, ${when(s.last_seen_at)}`}
                     </div>
                     {isAdmin && <div style={{ fontSize: 11.5, opacity: 0.7 }}>{[s.client_name, s.linked_email ? `linked: ${s.linked_email}` : "not linked"].filter(Boolean).join(", ")}</div>}
                   </button>

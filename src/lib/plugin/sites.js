@@ -160,13 +160,16 @@ export async function issueSiteCredentials({ keyId, siteUrl, meta = {} }) {
         site_url: siteUrl,
         host,
         cms: "wordpress",
+        platform: "wordpress",
         secret_enc: encryptJson({ secret }),
         status: "connected",
         connected_at: now,
         updated_at: now,
         meta: sanitizeMeta(meta),
       },
-      $unset: { revoked_at: "", revoked_by: "" },
+      // A non-WordPress record of the same key and host (added by URL) becomes
+      // this plugin site: its verification fields no longer apply.
+      $unset: { revoked_at: "", revoked_by: "", verify_token: "", verify_token_created_at: "", verified: "", pending_user_id: "", pending_email: "" },
       $setOnInsert: { created_at: now },
     },
     { upsert: true }
@@ -259,6 +262,7 @@ export async function verifySignedRequest(req, opts = {}) {
   const site = await col.findOne({ site_id: siteId });
   if (!site) return { error: "unknown site", status: 401 };
   if (site.status !== "connected") return { error: "site connection revoked", status: 401, code: "revoked" };
+  if (site.platform === "other" || !site.secret_enc) return { error: "this website was added by URL and has no plugin connection", status: 401, code: "no_plugin" };
   // The API key this site connected with must still be active and in its period.
   const kc = await keysCol();
   const key = kc && site.key_id ? await kc.findOne({ key_id: site.key_id }, { projection: { status: 1, expires_at: 1 } }) : null;
