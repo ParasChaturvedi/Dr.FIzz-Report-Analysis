@@ -276,6 +276,72 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     if (pages.length > 60) para(`${pages.length - 60} more page summaries are on the My Website page.`, { size: 9, color: MUTED });
   }
 
+  // ---------- tracking: Tag Manager and Microsoft Clarity ----------
+  heading("Tracking and visitor behaviour");
+  const gt = d.gtm || { state: "not_connected" };
+  const gs = gt.snapshot;
+  sub("Google Tag Manager (read only)");
+  const gtState = { not_connected: "Not connected (Google is not connected).", unavailable: "Not switched on.", needs_reconnect: "Google must be connected again to allow Tag Manager.", choose_container: "Allowed, no container chosen yet." }[gt.state];
+  if (gt.state !== "connected" || !gt.container) empty(gtState || "Not connected.");
+  else {
+    const c = gt.container;
+    kv([
+      ["Container", `${c.public_id}${c.container_name ? ` (${c.container_name})` : ""}, account ${c.account_name || c.account_id}`],
+      ["Last read", fmtDate(c.last_pull_at)],
+      ...(!gs ? [["Live version", "not read yet"]] : gs.status !== "ok" ? [["Last read result", gs.error || "failed"]] : [
+        ["Live version", gs.no_live_version ? "never published, no live tags" : `${gs.live_version_name || gs.live_version_id}, ${num(gs.tag_count)} tags (${num(gs.paused_count)} paused), ${num(gs.trigger_count)} triggers`],
+        ["GA4 IDs in tags", (gs.ga4_measurement_ids || []).join(", ") || "none"],
+        ["Unpublished changes", gs.unpublished_changes == null ? "could not be read" : String(gs.unpublished_changes)],
+      ]),
+    ]);
+  }
+  const os = gt.on_site;
+  para(os ? `On the website (page HTML of ${os.pages_checked} crawled pages): Tag Manager ${(os.ids_on_site || []).join(", ") || "none"}; gtag.js ${(os.gtag_ids_on_site || []).join(", ") || "none"}${gt.container && os.pages_with_container != null ? `; container ${gt.container.public_id} on ${os.pages_with_container} of ${os.pages_checked} pages` : ""}.` : "Tag ids on the website: not checked yet (read by the next crawl).", { size: 9, color: MUTED });
+  sub("Microsoft Clarity");
+  const cl = d.clarity || { status: "not_connected" };
+  const ct = cl.tag;
+  const tagText = !ct ? "not checked yet" : ct.found ? `found on ${ct.pages_with_tag ?? "?"} of ${ct.pages_checked ?? "?"} crawled pages${ct.project_ids?.length ? ` (project ${ct.project_ids.join(", ")})` : ""}` : `not found in the page HTML of ${ct.pages_checked ?? "?"} crawled pages`;
+  if (cl.status !== "connected") { empty(cl.status === "error" ? cl.note || "Clarity data could not be read." : "Not connected."); para(`Clarity tag on the website: ${tagText}.`, { size: 9, color: MUTED }); }
+  else {
+    const cd = d.clarity_data;
+    kv([["Project", String(cl.project_id)], ["Last read", fmtDate(cl.last_pull_at)], ["Tag on the website", tagText],
+      ["Data window", cd ? `${cd.window.from} to ${cd.window.to}, ${cd.window.days} days, all devices` : "no data yet"]]);
+    const cp = (v) => (v == null ? "not sent" : `${v}%`);
+    if (cd?.pages?.length) table(["Page", "Sessions", "Scroll", "Rage", "Dead", "Quick backs", "JS errors"],
+      cd.pages.slice(0, 15).map((p) => [p.url, String(p.sessions), cp(p.scroll_depth), cp(p.rage_clicks_pct), cp(p.dead_clicks_pct), cp(p.quick_backs_pct), cp(p.js_errors_pct)]),
+      [4, 1, 1, 1, 1, 1.1, 1]);
+  }
+
+  // ---------- ChatGPT, Bing, Copilot ----------
+  heading("ChatGPT, Bing and Copilot");
+  const ec = d.engine_cards || {};
+  const rl = (t) => (t ? `${t.runs} runs, ${t.answered} answered, cited in ${t.cited} (${pct(t.citation_rate)}), named in ${t.mentioned} (${pct(t.mention_rate)})` : "no runs");
+  const gpt = ec.chatgpt;
+  sub("ChatGPT");
+  if (!gpt || gpt.status === "error") empty(gpt?.note || "No ChatGPT data.");
+  else kv([
+    ["AI answers", gpt.status === "ok" ? `${gpt.label || "month unknown"}${gpt.is_current_month === false ? " (cached)" : ""}: ${rl(gpt.totals)}` : gpt.note || "no answers checked yet"],
+    ...(gpt.prompts_cited_label ? [["Prompts", gpt.prompts_cited_label]] : []),
+    ["Share of voice", gpt.sov ? pct(gpt.sov.sov) : gpt.sov_note || "not available"],
+    ["LLM mentions (DataForSEO)", gpt.llm_mentions?.rows?.length ? `${monthName(gpt.llm_mentions.month_start || gpt.llm_mentions.period) || "month unknown"}, monthly: ${gpt.llm_mentions.rows.map((r) => `${r.is_brand ? "this site" : r.name || r.target?.value || "competitor"} ${r.mentions ?? "no count"}`).join(", ")}` : gpt.llm_mentions_note || "no data"],
+  ]);
+  const bg = ec.bing;
+  sub("Bing");
+  if (!bg || bg.status === "error") empty(bg?.note || "No Bing data.");
+  else kv([
+    ["Bing ranks (DataForSEO, monthly)", bg.ranks ? `${bg.ranks.label || "month unknown"}: found for ${bg.ranks.summary.found} of ${bg.ranks.summary.checked} keywords, ${bg.ranks.summary.top10} in the top 10${bg.ranks.summary.avg_rank != null ? `, average rank ${bg.ranks.summary.avg_rank}` : ""}` : bg.ranks_note || "no data"],
+    ["Bing Webmaster", bg.webmaster?.totals ? `${bg.webmaster.window || "last pull"}: ${num(bg.webmaster.totals.clicks)} clicks, ${num(bg.webmaster.totals.impressions)} impressions` : bg.webmaster?.error || bg.webmaster?.note || "no data"],
+  ]);
+  const cop = ec.copilot;
+  sub("Copilot");
+  if (!cop || cop.status === "error") empty(cop?.note || "No Copilot data.");
+  else if (cop.status !== "ok") empty(cop.note || "Not connected.");
+  else kv([
+    ["Source", cop.source === "csv" ? `AI Performance CSV, uploaded ${fmtDate(cop.last_import_at)}` : "Copilot browser checks"],
+    ...(cop.citations_by_page?.length ? [["Most cited pages", cop.citations_by_page.slice(0, 5).map((x) => `${x.page} ${x.citations ?? x.answers ?? x.impressions ?? ""}`.trim()).join("; ")]] : []),
+    ...(cop.browser ? [["Browser checks", `${cop.browser.label || "month unknown"}: ${rl(cop.browser.totals)}`]] : []),
+  ]);
+
   // ---------- targets ----------
   heading("Targets");
   const t = d.target || {};

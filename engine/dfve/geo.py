@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import traceback
 
-from . import budget, llm_mentions, llm_runs, measure, shortlist, target
+from . import bing_ranks, budget, llm_mentions, llm_runs, measure, shortlist, target
 from .db import col
 
 
@@ -69,6 +69,18 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("llm mentions failed: %s", traceback.format_exc())
         notes.append(f"LLM mentions were not checked: {type(e).__name__}.")
 
+    # Bing ranks for the main location's shortlisted keywords, once a month (paid_cache), also before the AI answers.
+    bing = None
+    if kw:
+        lease.progress("bing_ranks", "checking Bing ranks for the shortlisted keywords")
+        try:
+            bing = bing_ranks.run(site, job["_id"])
+            if bing.get("note"):
+                notes.append(bing["note"])
+        except Exception as e:  # noqa: BLE001 - Bing ranks must not stop the AI runs and the weekly report
+            logging.getLogger("dfve").error("bing ranks failed: %s", traceback.format_exc())
+            notes.append(f"Bing ranks were not checked: {type(e).__name__}.")
+
     # C3: AI answers, 3 runs per prompt per engine per month, at most one pass per weekly job;
     # once the month's runs are done the stored runs are used and no engine is asked.
     runs = None
@@ -89,4 +101,4 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
     return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
-            "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}
+            "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}

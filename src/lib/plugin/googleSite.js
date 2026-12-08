@@ -8,6 +8,12 @@
 // to Google is resubmitting the site's own sitemaps (automatic after WordPress
 // pages change, or from the button). Connections made before this keep working
 // read only until the user allows the extra access.
+// Tag Manager is read only (tagmanager.readonly), asked with incremental auth
+// (include_granted_scopes), so a site connected before it keeps working and is
+// shown a "reconnect to add Tag Manager" state (see gtmSite.js canReadGtm).
+// It is asked only when DFVE_GTM_SCOPE=on (set it after the Tag Manager API is
+// enabled and the scope is on the OAuth consent screen), so a deploy can never
+// put an unlisted scope in front of a Search Console / GA4 connect.
 import { google } from "googleapis";
 import { getOAuthClient } from "@/lib/googleOAuth";
 import { encryptJson, decryptJson } from "@/lib/tokenStore";
@@ -15,9 +21,12 @@ import { getCollection } from "@/lib/cache/mongo";
 import { getProfile } from "@/lib/plugin/businessProfile";
 import { bareHost } from "@/lib/plugin/apiKeys";
 
+export const TAGMANAGER_SCOPE = "https://www.googleapis.com/auth/tagmanager.readonly";
+export const gtmScopeEnabled = () => String(process.env.DFVE_GTM_SCOPE || "").trim().toLowerCase() === "on";
 export const GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/analytics.readonly",
   "https://www.googleapis.com/auth/webmasters",
+  ...(gtmScopeEnabled() ? [TAGMANAGER_SCOPE] : []),
   "openid", "email", "profile",
 ];
 export const WRITE_SCOPE = "https://www.googleapis.com/auth/webmasters";
@@ -43,13 +52,13 @@ export async function saveGoogleTokens(siteId, tokens, email, by) {
     site_id: siteId, provider: "google", status: keep ? "connected" : "choose_property",
     token_enc: encryptJson({ refresh_token: tokens.refresh_token }), scope: tokens.scope || null,
     google_email: email || null, gsc_property: keep?.gsc_property || null, ga4_property: keep?.ga4_property || null, ga4_name: keep?.ga4_name || null,
-    last_sitemap_submit: keep?.last_sitemap_submit || null,
+    last_sitemap_submit: keep?.last_sitemap_submit || null, gtm: keep?.gtm || null,
     connected_by: by || null, created_at: now, updated_at: now,
   });
   return { ok: true };
 }
 
-function authFor(conn) {
+export function authFor(conn) {
   const client = getOAuthClient();
   const { refresh_token } = decryptJson(conn.token_enc);
   client.setCredentials({ refresh_token });
@@ -402,6 +411,8 @@ export async function pullGoogle(site, conn) {
         totals: { sessions: sources.reduce((n, s) => n + s.sessions, 0) },
         ai_referrals: ai, ai_note: "AI referrals undercount: many AI clicks arrive with no referrer.",
       });
+      // Web stream measurement IDs (G-...) of the property, for the Tag Manager checks. Free, analytics.readonly.
+      Object.assign(doc, await ga4WebStreams(auth, conn.ga4_property));
     } catch (e) {
       Object.assign(doc, { status: "error", error: `GA4: ${e?.message || "request failed"}`.slice(0, 300) });
     }
@@ -421,6 +432,19 @@ export async function pullGoogle(site, conn) {
   }
   await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_pull_at: new Date(), last_pull: out } });
   return out;
+}
+
+// GA4 Admin API dataStreams.list: the web streams of the property and their
+// measurement IDs. A failure is recorded on its own and never fails the GA4 pull.
+export async function ga4WebStreams(auth, propertyId) {
+  try {
+    const r = await google.analyticsadmin({ version: "v1beta", auth }).properties.dataStreams.list({ parent: `properties/${propertyId}`, pageSize: 200 });
+    const streams = (r.data.dataStreams || []).filter((d) => d.type === "WEB_DATA_STREAM" && d.webStreamData?.measurementId)
+      .map((d) => ({ measurement_id: d.webStreamData.measurementId, default_uri: d.webStreamData.defaultUri || null, name: d.displayName || null }));
+    return { web_streams: streams, measurement_ids: [...new Set(streams.map((x) => x.measurement_id))], web_streams_error: null };
+  } catch (e) {
+    return { web_streams: null, measurement_ids: null, web_streams_error: `GA4 data streams: ${apiError(e)}`.slice(0, 300) };
+  }
 }
 
 // Resubmit the site's sitemaps to Search Console: the ones already in Search

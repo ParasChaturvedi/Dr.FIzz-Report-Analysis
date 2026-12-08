@@ -37,5 +37,8 @@ def ensure_indexes() -> None:
     col("ve_baselines").create_index([("site_id", ASCENDING), ("keyword_set_version", ASCENDING), ("prompt_set_version", ASCENDING), ("complete", ASCENDING)])
     col("ve_llm_month_plans").create_index([("site_id", ASCENDING), ("month_start", ASCENDING), ("prompt_set_version", ASCENDING)])
     col("ve_platform_runs").create_index([("site_id", ASCENDING), ("month_start", ASCENDING)])
+    col("ve_bing_ranks").create_index([("site_id", ASCENDING), ("month_start", ASCENDING), ("keyword", ASCENDING), ("location", ASCENDING)], unique=True)
+    col("ve_clarity_daily").create_index([("site_id", ASCENDING), ("device", ASCENDING), ("date", DESCENDING)])
+    col("ve_clarity_pulls").create_index([("site_id", ASCENDING), ("project_id", ASCENDING), ("date", DESCENDING)])
     from . import paid_cache
     paid_cache.ensure_indexes()

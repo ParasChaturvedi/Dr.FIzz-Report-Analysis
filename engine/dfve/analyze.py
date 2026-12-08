@@ -267,6 +267,7 @@ def run(job: dict, lease) -> dict:
         "crawl_notes": list((c.get("discovery") or {}).get("notes") or [])[:20],
         "blog_inventory": {"count": len(c.get("blog_inventory") or []), "items": (c.get("blog_inventory") or [])[:500]},
         "issues": rules.summary(findings), "families": fam["status"], "job_id": str(job["_id"]),
+        "clarity_tag": crawl.clarity_summary(ok_pages) if c["status"] == "ok" else None,
     })
 
     # 4. recommendations: new ones only; open ones that no longer fire are resolved

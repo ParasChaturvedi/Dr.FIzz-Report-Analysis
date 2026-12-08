@@ -708,3 +708,106 @@ families:
         priority: 3
         problem: "{count} internal link(s) on this page point to a URL that redirects."
         fix: "Change each link to its final URL: {pairs}."
+
+  # ---- clarity (dfve/families/clarity.py): Microsoft Clarity behaviour on money and target pages.
+  # Rates are Clarity's "sessions with the event" percentages (0 to 100), weighted by sessions
+  # over the last 28 days of daily pulls (ve_clarity_daily, device "all"). Free data.
+  clarity:
+    thresholds:
+      min_sessions: 100                 # a page needs at least this many sessions in the window
+      rage_pct: 3                       # % of sessions with rage clicks
+      rage_high_pct: 8
+      dead_pct: 15                      # % of sessions with dead clicks
+      dead_high_pct: 30
+      scroll_low: 35                    # average scroll depth (%) below this is low
+      scroll_very_low: 20
+      scroll_min_words: 400             # short pages are fully visible without scrolling: not checked
+      quick_back_pct: 15                # % of sessions with a quick back
+      quick_back_high_pct: 30
+      js_error_pct: 5                   # % of sessions with a script error
+      js_error_high_pct: 15
+    money_kinds: ["service", "product", "software", "pricing", "home", "contact"]
+    rules:
+      clarity.rage_clicks:
+        name: "Visitors rage click on a money page"
+        family: "Engagement"
+        priority: 2
+        problem: "{pct}% of {sessions} Clarity sessions on this page had rage clicks (repeated fast clicks on one spot) in the last {days} days (flag at {rage_pct}%)."
+        fix: "Open the click heatmap and recordings for this page in Clarity ({link}, filter by URL {page_url}) and fix the element people keep clicking: a button that does not respond, a slow form, or text that looks like a link."
+      clarity.dead_clicks:
+        name: "Visitors click things that do nothing"
+        family: "Engagement"
+        priority: 2
+        problem: "{pct}% of {sessions} Clarity sessions on this page had dead clicks (clicks with no effect) in the last {days} days (flag at {dead_pct}%)."
+        fix: "Check the click heatmap in Clarity ({link}, filter by URL {page_url}). Make the clicked images, icons or headings link where visitors expect, or style them so they no longer look clickable."
+      clarity.low_scroll:
+        name: "Visitors do not scroll far on a money page"
+        family: "Engagement"
+        priority: 3
+        problem: "Visitors scroll on average {scroll}% of this page ({sessions} Clarity sessions, last {days} days; below {scroll_low}%), so most never reach the content further down."
+        fix: "Look at the scroll heatmap in Clarity ({link}, filter by URL {page_url}). Move the key offer, proof and call to action higher, and shorten or split what sits above them."
+      clarity.quick_backs:
+        name: "Visitors leave a money page quickly"
+        family: "Engagement"
+        priority: 2
+        problem: "{pct}% of {sessions} Clarity sessions on this page went back within seconds (quick backs) in the last {days} days (flag at {quick_back_pct}%)."
+        fix: "Compare the page's title, description and first screen with the searches and links that bring people in (Clarity {link}, filter by URL {page_url}). Make the first screen answer that need straight away."
+      clarity.js_errors:
+        name: "Script errors on a money page"
+        family: "Technical"
+        priority: 1
+        problem: "{pct}% of {sessions} Clarity sessions on this page had a JavaScript error in the last {days} days (flag at {js_error_pct}%)."
+        fix: "Open the sessions with script errors in Clarity ({link}, filter by URL {page_url}) to see the error, then fix the failing script or plugin. Errors can stop forms, buttons and tracking from working."
+
+  # ---- gtm (dfve/families/gtm.py): Google Tag Manager, read only. Reads the latest
+  # ve_gtm_snapshots doc (weekly app pull of the live container version), the GA4
+  # web stream measurement IDs on the GA4 snapshot, and the gtm_ids / gtag_ids the
+  # crawl found in each page's server HTML. Skipped when Tag Manager is not connected.
+  gtm:
+    thresholds:
+      max_listed: 10                    # pages, tags or IDs named in one finding
+      min_unpublished_changes: 1
+      ga4_tag_types: [gaawc, googtag]   # GA4 configuration tag and Google tag (gaawe events send to the same stream)
+    rules:
+      gtm.container_missing:
+        name: "Connected Tag Manager container is not on the site"
+        family: "Tracking"
+        priority: 1
+        problem: "The connected container {public_id} was not found in the HTML of any of the {pages_checked} crawled pages. {found_note}"
+        fix: "Add the {public_id} container snippet to every page (in the head, plus the noscript part after the opening body tag), or connect the container that is installed on the site."
+      gtm.container_partial:
+        name: "Tag Manager container missing on some pages"
+        family: "Tracking"
+        priority: 2
+        problem: "The container {public_id} is on {pages_with} of {pages_checked} crawled pages; it is missing on: {pages}."
+        fix: "Add the {public_id} snippet to those pages (usually a page template or builder layout that does not load the site header)."
+      gtm.ga4_tag_missing:
+        name: "No GA4 tag in Tag Manager or on the page"
+        family: "Tracking"
+        priority: 1
+        problem: "The live version {version} of {public_id} has no active GA4 or Google tag with a G- measurement ID, and no page loads gtag.js with one. GA4 gets no page views from this site."
+        fix: "In Tag Manager add a Google tag with the GA4 measurement ID{expected_note}, fire it on All Pages (or Initialization), then submit and publish the container."
+      gtm.ga4_id_mismatch:
+        name: "GA4 tag sends data to a different property"
+        family: "Tracking"
+        priority: 1
+        problem: "The site sends GA4 hits to {found}, but the connected GA4 property ({property}) uses {expected}. Its reports miss this site's traffic."
+        fix: "Change the measurement ID in the GA4 tag to {expected} (or connect the GA4 property that owns {found}), then publish the container."
+      gtm.ga4_duplicate:
+        name: "GA4 counted twice (double tagging)"
+        family: "Tracking"
+        priority: 1
+        problem: "Each page view can be sent twice to GA4: {items}."
+        fix: "Keep one GA4 tag per measurement ID. Remove the hard coded gtag.js snippet (theme, plugin such as Site Kit or MonsterInsights) when Tag Manager sends GA4, or delete or pause the extra Tag Manager tag, then publish."
+      gtm.unpublished_changes:
+        name: "Tag Manager has unpublished changes"
+        family: "Tracking"
+        priority: 3
+        problem: "{count} change(s) in Tag Manager workspaces are not published, so they are not live: {workspaces}."
+        fix: "Review the workspace changes in Tag Manager, then submit and publish them, or discard the ones that are not wanted."
+      gtm.paused_tags:
+        name: "Paused tags in the live Tag Manager version"
+        family: "Tracking"
+        priority: 3
+        problem: "{count} tag(s) are paused in the live version and never fire: {tags}."
+        fix: "Unpause the tags that should collect data, or delete the ones that are no longer used, then publish."

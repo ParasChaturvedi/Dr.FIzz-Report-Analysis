@@ -279,7 +279,46 @@ def _text_words(soup: BeautifulSoup) -> int:
     return len(re.findall(r"\w+", body.get_text(" ", strip=True)))
 
 
+# Tag ids in the server HTML (gtm family). GTM: the container snippet or noscript
+# iframe. gtag: a Google tag loaded or configured on the page itself (not through
+# GTM), so a GA4 ID here and in a GTM tag means each hit is counted twice.
+_GTM_ID = re.compile(r"""(?:gtm\.js\?id=|ns\.html\?id=|['"])(GTM-[A-Z0-9]{4,10})(?![A-Z0-9])""")
+_GTAG_ID = re.compile(r"""gtag/js\?id=((?:G|GT)-[A-Z0-9]{4,15})(?![A-Z0-9])|gtag\(\s*['"]config['"]\s*,\s*['"]((?:G|GT)-[A-Z0-9]{4,15})['"]""")
+TAG_FIELDS = ("gtm_ids", "gtag_ids")
+
+
+def extract_tag_ids(html: str) -> dict:
+    """gtm_ids: GTM container ids; gtag_ids: G- and GT- ids of gtag.js loaded or configured in the HTML."""
+    gtm = list(dict.fromkeys(m.group(1) for m in _GTM_ID.finditer(html or "")))[:10]
+    gtag = list(dict.fromkeys(m.group(1) or m.group(2) for m in _GTAG_ID.finditer(html or "")))[:10]
+    return {"gtm_ids": gtm, "gtag_ids": gtag}
+
+
+# Microsoft Clarity tag: the loader URL www.clarity.ms/tag/<id>, or the standard snippet that
+# passes the id as its last argument: (window, document, "clarity", "script", "<id>").
+_CLARITY_SRC = re.compile(r"clarity\.ms/tag/([a-z0-9]{6,20})\b", re.I)
+_CLARITY_SNIPPET = re.compile(r"""["']clarity["']\s*,\s*["']script["']\s*,\s*["']([a-z0-9]{6,20})["']""", re.I)
+
+
+def clarity_tag(html: str) -> tuple[bool, str | None]:
+    """(tag found, project id or None) from the page HTML. A tag added only through a tag manager is not seen."""
+    text = html or ""
+    m = _CLARITY_SRC.search(text) or _CLARITY_SNIPPET.search(text)
+    if m:
+        return True, m.group(1).lower()
+    return "clarity.ms/tag/" in text.lower(), None
+
+
+def clarity_summary(pages: list[dict]) -> dict:
+    """Site level: was the Clarity tag seen on any fetched page (stored on the crawl, shown in the app)."""
+    checked = [p for p in pages if "clarity_tag" in p]
+    with_tag = [p for p in checked if p.get("clarity_tag")]
+    ids = sorted({p["clarity_project_id"] for p in with_tag if p.get("clarity_project_id")})
+    return {"found": bool(with_tag), "project_ids": ids[:5], "pages_with_tag": len(with_tag), "pages_checked": len(checked)}
+
+
 def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
+    tag_ids = extract_tag_ids(html)
     soup = BeautifulSoup(html, "html.parser")
     head_title = soup.title.get_text(" ", strip=True) if soup.title else None
 
@@ -325,6 +364,7 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
     entity = extract_entity_text(soup)  # JSON-LD names, tables and footer text for the brand and facts families
     words = _text_words(soup)
     main = extract_main_content(soup, final_url, host)  # opening text and paragraphs for the answer first and evidence families
+    clarity_found, clarity_id = clarity_tag(html)
     return {
         "title": head_title, "meta_description": meta("description"), "meta_robots": robots or None,
         "noindex": "noindex" in robots, "canonical": canonical,
@@ -336,8 +376,10 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
         "viewport": bool(soup.find("meta", attrs={"name": re.compile("^viewport$", re.I)})),
         "og_title": meta(prop="og:title"),
         "needs_render": words < 50 and scripts >= 5,
+        "clarity_tag": clarity_found, "clarity_project_id": clarity_id,
         **main,
         **entity,
+        **tag_ids,
     }
 
 
@@ -576,6 +618,8 @@ def render_flagged(pages: list[dict], host: str, max_n: int = config.RENDER_MAX,
         if r.get("html"):
             parsed = parse_page(p["url"], key, r["html"], host)
             still_thin = parsed.pop("needs_render")
+            for k in TAG_FIELDS:  # keep the server HTML tag ids: after rendering, tags injected by GTM would look hard coded
+                parsed.pop(k, None)
             html_words = p.get("word_count")
             p.update(parsed)
             p.update(needs_render=True, rendered=True, html_word_count=html_words, thin_after_render=still_thin, render_error=None)

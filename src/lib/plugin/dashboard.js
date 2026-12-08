@@ -11,7 +11,10 @@ import { bareHost } from "@/lib/plugin/apiKeys";
 import { getBudget } from "@/lib/plugin/budget";
 import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
 import { getGoogleConn } from "@/lib/plugin/googleSite";
+import { clarityDashboard } from "@/lib/plugin/claritySite";
+import { gtmDashboard } from "@/lib/plugin/gtmSite";
 import { getWeights, promptIdOf } from "@/lib/plugin/shortlistEdit";
+import { buildEngineCards } from "@/lib/plugin/engineCards";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -39,6 +42,9 @@ export const VE = {
   uiSpotChecks: "ve_ui_spot_checks",
   jobs: "ve_jobs",
   monthPlans: "ve_llm_month_plans",
+  clarityDaily: "ve_clarity_daily",
+  clarityPulls: "ve_clarity_pulls",
+  gtm: "ve_gtm_snapshots",
 };
 export const veCol = (name) => getCollection(name);
 
@@ -81,6 +87,18 @@ function monthFilter(k, dateField) {
   return { $or: [{ month_start: from }, { month_start: { $exists: false }, [dateField]: { $gte: from, $lt: to } }] };
 }
 
+// Tag Manager and gtag ids the latest crawl found in the page HTML. Pages of
+// crawls made before tag ids were read have no gtm_ids field and are not counted.
+async function gtmOnSite(crawl, publicId) {
+  if (!crawl?._id) return null;
+  const c = await veCol("ve_crawl_pages");
+  if (!c) return null;
+  const pages = await c.find({ crawl_id: crawl._id, gtm_ids: { $exists: true } }, { projection: { _id: 0, gtm_ids: 1, gtag_ids: 1 } }).limit(5000).toArray();
+  if (!pages.length) return null;
+  const uniq = (f) => [...new Set(pages.flatMap((p) => p[f] || []))].sort();
+  return { checked_at: iso(crawl.created_at), pages_checked: pages.length, ids_on_site: uniq("gtm_ids"), gtag_ids_on_site: uniq("gtag_ids"),
+    pages_with_container: publicId ? pages.filter((p) => (p.gtm_ids || []).includes(publicId)).length : null };
+}
 async function latest(colName, siteId, sort = { created_at: -1 }) {
   const c = await veCol(colName);
   return c ? c.findOne({ site_id: siteId }, { sort }) : null;
@@ -210,6 +228,10 @@ export async function buildDashboard(site, key) {
     latestAnalyze(siteId),
   ]);
   const gconn = await getGoogleConn(siteId);
+  const gtmSnap = gconn?.gtm?.container_id ? await latest(VE.gtm, siteId) : null;
+  const gtmSite = await gtmOnSite(crawl, gconn?.gtm?.public_id || null).catch(() => null);
+  // Microsoft Clarity: connection (never the token), tag seen by the crawl, last 28 days per URL.
+  const clarityOut = await clarityDashboard(siteId, crawl).catch(() => ({ clarity: { status: "error", note: "Clarity data could not be read." }, clarity_data: null }));
   // AI report uploads (not in either API yet) and Bing URL submissions.
   const [gscAi, bingAi, bingSubs] = await Promise.all([
     latest(VE.gscAi, siteId), latest(VE.bingAi, siteId), list(VE.bingSubmissions, { site_id: siteId }, { created_at: -1 }, 10),
@@ -334,6 +356,9 @@ export async function buildDashboard(site, key) {
   const weights = await getWeights(siteId);
   const mentions = await llmMentions(siteId);
   const uiChecks = await uiCheckStatus(siteId, monthRuns, monthOf, latestMonth);
+  // Per engine cards (ChatGPT, Bing, Copilot); shapes documented in engineCards.js.
+  const engineCards = await buildEngineCards({ siteId, host, monthRuns, monthOf, monthKey, monthName, paidStamp, lastWeek, isCited, isMentioned,
+    bing, bingConn: conn("bing"), copilotStatus: uiChecks.copilot });
   const aiPeriod = await aiPeriodOf(siteId, prSet, monthRuns.filter((r) => monthOf(r) === latestMonth), latestMonth, curMonth);
   // Newest paid metrics fetch on the keyword set (set level, else per item).
   const metricsAt = kwSet ? (kwSet.metrics_fetched_at || (kwSet.items || []).reduce((m, i) => (i?.metrics_fetched_at && (!m || new Date(i.metrics_fetched_at) > new Date(m)) ? i.metrics_fetched_at : m), null)) : null;
@@ -370,11 +395,27 @@ export async function buildDashboard(site, key) {
       can_manage: String(gconn.scope || "").split(/\s+/).includes("https://www.googleapis.com/auth/webmasters"),
       last_sitemap_submit: gconn.last_sitemap_submit ? { ...gconn.last_sitemap_submit, at: iso(gconn.last_sitemap_submit.at) } : null,
     } : { status: "not_connected" },
+    // gtm (Tag Manager, read only, on the Google connection): see gtmDashboard in gtmSite.js.
+    //   { state: "not_connected"|"needs_reconnect"|"choose_container"|"connected"|"unavailable",
+    //     container: null | { account_id, account_name, container_id, public_id, container_name, selected_at, last_pull_at, last_pull },
+    //     snapshot: null | { status, error, fetched_at, public_id, live_version_id, live_version_name, no_live_version, published_at,
+    //       published_at_source, tag_count, paused_count, trigger_count, variables: {count, by_type, built_in}, ga4_measurement_ids,
+    //       unpublished_changes (null = unknown), workspaces: [{workspace_id, name, changes, conflicts, changed[]}] | null, workspaces_error,
+    //       tags: [{tag_id, name, type, paused, firing_triggers[], measurement_id?, google_tag_id?, measurement_id_ref?}] (first 100) } }
+    //   on_site: null | { checked_at, pages_checked, ids_on_site[], gtag_ids_on_site[], pages_with_container (null when no container chosen) }
+    //     (server HTML of the latest crawl; null before a crawl that read tag ids)
+    gtm: { ...gtmDashboard(gconn, gtmSnap), on_site: gtmSite },
     bing: conn("bing") ? { status: "connected", site_url: conn("bing").bing_site_url || null, last_pull_at: iso(conn("bing").last_pull_at), last_pull: conn("bing").last_pull || null } : { status: "not_connected" },
     bing_data: bing && bing.status === "ok" ? { source: bing.source || null, window: bing.window || null, totals: bing.totals || null, created_at: iso(bing.created_at), top_queries: (bing.top_queries || []).slice(0, 50) } : null,
     // Bing crawl issues from the latest API pull (null when never pulled; error when the call failed).
     bing_crawl: bing && (bing.crawl_issues || bing.crawl_issues_error) ? { created_at: iso(bing.created_at), error: bing.crawl_issues_error || null,
       total: bing.crawl_issues ? bing.crawl_issues.length : null, items: (bing.crawl_issues || []).slice(0, 100) } : null,
+    // clarity: { status: "connected"|"not_connected", project_id?, dashboard_url?, last_pull_at?, last_pull?, calls_today?, calls_per_day?,
+    //   tag: { found, project_ids, pages_with_tag, pages_checked, checked_at } | null (null before the first crawl that checked it) }
+    // clarity_data: null | { window: {from, to, days}, pages: [{url, days, sessions, scroll_depth, engagement_active_s, rage_clicks_pct,
+    //   dead_clicks_pct, quick_backs_pct, excessive_scroll_pct, js_errors_pct}] (top 100 by sessions, last 28 days), devices: [{device, sessions}] }
+    clarity: clarityOut.clarity,
+    clarity_data: clarityOut.clarity_data,
     bing_submissions: bingSubs.map(({ _id, site_id, ...x }) => ({ ...x, created_at: iso(x.created_at) })),
     csv_google_ai: aiCsv(gscAi),
     csv_bing_ai: aiCsv(bingAi),
@@ -382,7 +423,8 @@ export async function buildDashboard(site, key) {
     google_data: {
       gsc: gsc && gsc.status === "ok" ? { window: gsc.window, property: gsc.property, totals: gsc.totals, top_queries: (gsc.top_queries || []).slice(0, 150), top_pages: (gsc.top_pages || []).slice(0, 60),
         by_country: gsc.by_country || null, by_country_error: gsc.by_country_error || null, by_date: gsc.by_date || null, by_date_error: gsc.by_date_error || null } : null,
-      ga4: ga4 && ga4.status === "ok" ? { window: ga4.window, property: ga4.property, totals: ga4.totals, ai_referrals: ga4.ai_referrals || [], ai_note: ga4.ai_note || null, landing_pages: (ga4.landing_pages || []).slice(0, 60) } : null,
+      ga4: ga4 && ga4.status === "ok" ? { window: ga4.window, property: ga4.property, totals: ga4.totals, ai_referrals: ga4.ai_referrals || [], ai_note: ga4.ai_note || null, landing_pages: (ga4.landing_pages || []).slice(0, 60),
+        measurement_ids: ga4.measurement_ids || null, web_streams: ga4.web_streams || null, web_streams_error: ga4.web_streams_error || null } : null,
     },
     // What exists today. The UI only offers or promises what is true here.
     capabilities: {
@@ -391,6 +433,8 @@ export async function buildDashboard(site, key) {
       sitemap_resubmit: true,
       csv_upload: true,
       bing_connect: true,
+      clarity_connect: true,
+      gtm_connect: true,
       shortlist_editing: true,
       shortlist_weights: true,
       manual_change_log: false,
@@ -514,6 +558,7 @@ export async function buildDashboard(site, key) {
     },
     llm_mentions: mentions,
     ui_checks: uiChecks,
+    engine_cards: engineCards,
     changes: changes.map(strip),
   };
 }

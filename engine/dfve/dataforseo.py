@@ -132,3 +132,24 @@ def llm_mentions(target: dict, location_name: str, language_code: str, *, platfo
              host=host, site_id=site_id, job_id=job_id, estimate=LLM_MENTIONS_ESTIMATE)
     res = (t.get("result") or [{}])[0] or {}
     return {"aggregated_metrics": res.get("aggregated_metrics"), "cost_usd": t.get("cost")}
+
+
+BING_SERP_DEPTH = 30           # results asked for per keyword (3 SERP pages of 10)
+# DataForSEO SERP API pricing (Dec 2026): Bing organic, live mode, USD 0.002 per SERP of 10 results.
+# Billing is per 10 results, so the estimate counts every page asked for; the real charge is the response's cost.
+BING_SERP_ESTIMATE = round(0.002 * (BING_SERP_DEPTH // 10), 4)
+
+
+def bing_organic(keyword: str, location_name: str, language_code: str, *, host: str, site_id: str, job_id,
+                 depth: int = BING_SERP_DEPTH) -> dict:
+    """The Bing organic results for one keyword in one location (DataForSEO SERP API,
+    serp/bing/organic/live/regular). Returns the organic items only, in order, with
+    rank_group (position among organic results), rank_absolute, url and domain."""
+    t = post("serp/bing/organic/live/regular",
+             {"keyword": keyword[:700], "location_name": location_name, "language_code": language_code, "depth": depth},
+             host=host, site_id=site_id, job_id=job_id, estimate=round(0.002 * max(1, -(-depth // 10)), 4))
+    res = (t.get("result") or [{}])[0] or {}
+    items = [{"rank_group": it.get("rank_group"), "rank_absolute": it.get("rank_absolute"), "url": it.get("url"),
+              "domain": it.get("domain"), "title": (it.get("title") or "")[:200] or None}
+             for it in res.get("items") or [] if isinstance(it, dict) and it.get("type") == "organic"]
+    return {"items": items, "se_results_count": res.get("se_results_count"), "check_url": res.get("check_url"), "cost_usd": t.get("cost")}

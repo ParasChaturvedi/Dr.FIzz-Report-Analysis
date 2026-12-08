@@ -20,7 +20,11 @@
 //   { action: "csv_import", site_id, engine: "google"|"bing"|"google_ai"|"bing_ai", csv }
 //                                        → Search Console or Bing export, Search Console generative AI
 //                                          report, or Bing AI Performance (always a new snapshot)
+//   { action: "clarity_connect", site_id, project_id, api_token } | { action: "clarity_pull" | "clarity_disconnect", site_id }
+//                                        → Microsoft Clarity Data Export (token stored encrypted, never returned)
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
+//   { action: "gtm_list", site_id }      → Tag Manager accounts and containers (read only) + suggested container
+//   { action: "gtm_select", site_id, account_id, container_id | null } → save (or clear) the container, then pull once
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
@@ -30,9 +34,11 @@ import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBingUrls } from "@/lib/plugin/bingSite";
+import { connectClarity, disconnectClarity, getClarityConn, pullClarity } from "@/lib/plugin/claritySite";
 import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
+import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContainer } from "@/lib/plugin/gtmSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,12 +46,14 @@ const noStore = { "cache-control": "no-store" };
 const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStore });
 
 // Every website action goes to the admin activity log: who, what, which site, result.
-// Secrets and file contents (Bing key, CSV) are never logged.
+// Secrets and file contents (Bing key, Clarity token, CSV) are never logged.
 const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
   keyword_edit: "renamed a shortlist keyword", prompt_edit: "changed a prompt", weights_save: "saved the scoring weights",
   bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
-  google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap" };
+  google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
+  gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
+  clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity" };
 
 export async function POST(req) {
   const user = await sessionUser(req);
@@ -60,12 +68,21 @@ export async function POST(req) {
     const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})`
       : body.action === "keyword_edit" ? ` ("${String(body.from || "").slice(0, 60)}" to "${String(body.to || "").slice(0, 60)}")`
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
+      : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
       : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
       detail: `${what}${extra}${target ? ` ${target}` : ""}${err ? `, failed: ${err}` : ""}`.slice(0, 300),
       ua: req.headers.get("user-agent"), ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null });
   }
   return res;
+}
+
+// GTM container ids the latest DoctorFizz crawl found in the site's HTML (to suggest the container).
+async function siteGtmIds(siteId) {
+  try {
+    const crawl = await (await getCollection("ve_crawls")).findOne({ site_id: siteId, status: "ok" }, { sort: { created_at: -1 }, projection: { _id: 1 } });
+    return crawl ? await (await getCollection("ve_crawl_pages")).distinct("gtm_ids", { site_id: siteId, crawl_id: crawl._id }) : [];
+  } catch { return []; }
 }
 
 async function siteHost(siteId) {
@@ -147,6 +164,22 @@ async function handle(req, user, body) {
       return r.ok ? json({ ok: true, ...r }) : json({ error: r.error }, 409);
     }
   }
+  if (action.startsWith("clarity_")) {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const sid = found.site.site_id;
+    if (action === "clarity_disconnect") return json(await disconnectClarity(sid));
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    if (action === "clarity_connect") {
+      const r = await connectClarity(found.site, body.project_id, body.api_token, `app:${String(user.email || "").toLowerCase()}`);
+      return r.error ? json({ error: r.error }, 400) : json(r);
+    }
+    if (action === "clarity_pull") {
+      const conn = await getClarityConn(sid);
+      if (!conn) return json({ error: "Connect Microsoft Clarity first." }, 409);
+      return json({ ok: true, pull: await pullClarity(found.site, conn, "manual") });
+    }
+  }
   if (action === "profile_get" || action === "profile_save") {
     const found = await getVisibleSite(user, String(body.site_id || ""));
     if (!found) return json({ error: "Website not found." }, 404);
@@ -221,10 +254,33 @@ async function handle(req, user, body) {
       }
       if (action === "google_pull") {
         if (conn.status !== "connected") return json({ error: "Choose the Search Console and GA4 properties first." }, 409);
-        return json({ ok: true, pull: await pullGoogle(found.site, conn) });
+        const pull = await pullGoogle(found.site, conn);
+        if (gtmState(conn) === "connected") pull.gtm = await pullGtm(found.site, conn);
+        return json({ ok: true, pull });
       }
     } catch (e) {
       return json({ error: `Google: ${String(e?.message || e).slice(0, 200)}` }, 502);
+    }
+  }
+  if (action === "gtm_list" || action === "gtm_select") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const sid = found.site.site_id;
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    const conn = await getGoogleConn(sid);
+    if (!conn) return json({ error: "Connect Google first." }, 409);
+    if (gtmState(conn) === "needs_reconnect") return json({ error: "Connect Google again to add Tag Manager (read only).", state: "needs_reconnect" }, 409);
+    try {
+      if (action === "gtm_list") {
+        const r = await listGtmContainers(conn);
+        return json({ ok: true, ...r, selected: conn.gtm || null, suggested: guessContainer(r.accounts, await siteGtmIds(sid)) });
+      }
+      const r = await selectGtmContainer(conn, { account_id: body.account_id, container_id: body.container_id ? String(body.container_id) : null });
+      if (r.error) return json({ error: r.error }, 400);
+      if (r.cleared) return json({ ok: true, gtm: null });
+      return json({ ok: true, gtm: r.gtm, pull: await pullGtm(found.site, await getGoogleConn(sid)) });
+    } catch (e) {
+      return json({ error: `Tag Manager: ${String(e?.message || e).slice(0, 200)}` }, 502);
     }
   }
   return json({ error: "Unsupported request." }, 400);

@@ -1,10 +1,11 @@
 // POST /api/engine/google-pull  { site_id }   header X-DFVE-Engine: <engine secret>
-// The engine (VPS) asks for the weekly Search Console + GA4 (+ Bing Webmaster) pull of one site.
+// The engine (VPS) asks for the weekly Search Console + GA4 (+ Tag Manager, Bing Webmaster) pull of one site.
 // The pull runs here because this server holds the Google client secret.
 import { NextResponse } from "next/server";
-import { engineSecretOk, getGoogleConn, pullGoogle } from "@/lib/plugin/googleSite";
+import { engineSecretOk, getGoogleConn, gtmScopeEnabled, pullGoogle } from "@/lib/plugin/googleSite";
 import { sitesCol } from "@/lib/plugin/sites";
 import { getBingConn, pullBing } from "@/lib/plugin/bingSite";
+import { gtmState, pullGtm } from "@/lib/plugin/gtmSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,6 +23,11 @@ export async function POST(req) {
   const skipped = [];
   try {
     if (conn?.status === "connected") Object.assign(result, await pullGoogle(site, conn)); else skipped.push("Google is not connected for this site.");
+    // Tag Manager (read only, free): only with a chosen container; needs no Search Console or GA4 property.
+    if (conn && gtmState(conn) === "connected") {
+      try { result.gtm = await pullGtm(site, conn); } catch (e) { result.gtm = { status: "error", error: String(e?.message || e).slice(0, 200) }; }
+    } else if (conn) skipped.push(gtmState(conn) !== "needs_reconnect" ? "No Tag Manager container chosen."
+      : gtmScopeEnabled() ? "Tag Manager needs Google to be connected again." : "Tag Manager reading is not switched on.");
     if (bconn) result.bing = await pullBing(site, bconn); else skipped.push("Bing Webmaster is not connected.");
     return NextResponse.json({ ok: true, result, skipped: skipped.join(" ") || null });
   } catch (e) {

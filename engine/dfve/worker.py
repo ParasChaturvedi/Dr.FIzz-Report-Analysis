@@ -13,12 +13,12 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, config, geo, jobs, paid_cache, ranks, ui_check
+from . import analyze, clarity_pull, config, geo, jobs, paid_cache, ranks, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
 HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
-            "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job}
+            "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run}
 SCHEDULE_EVERY = 300
 
 
@@ -43,6 +43,7 @@ def schedule() -> int:
     for s in live_sites():
         n += schedule_ranks(s, due)
         n += schedule_ui(s)
+        n += schedule_clarity(s)
         last = col("ve_jobs").find_one({"type": "analyze", "site_id": s["site_id"]}, sort=[("created_at", -1)])
         if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
             continue
@@ -60,6 +61,18 @@ def schedule_ranks(s: dict, due: datetime) -> int:
     if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
         return 0
     jobs.enqueue("ranks", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
+    return 1
+
+
+def schedule_clarity(s: dict) -> int:
+    """Daily Microsoft Clarity pull (free API): only when Clarity is connected for the
+    site, at most once per site per UTC day, counted from job creation."""
+    if not clarity_pull.connected(s["site_id"]):
+        return 0
+    last = col("ve_jobs").find_one({"type": "clarity", "site_id": s["site_id"]}, sort=[("created_at", -1)])
+    if last and (last["status"] in jobs.OPEN or last["created_at"] >= clarity_pull.day_start()):
+        return 0
+    jobs.enqueue("clarity", s["site_id"], s.get("host"), requested_by="engine", reason="daily")
     return 1
 
 

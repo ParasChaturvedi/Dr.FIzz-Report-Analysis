@@ -23,7 +23,10 @@ def engine_secret() -> str:
 
 
 def connected(site_id: str) -> bool:
-    return bool(col("ve_connections").find_one({"site_id": site_id, "provider": {"$in": ["google", "bing"]}, "status": "connected"}))
+    # A Google connection still choosing its Search Console / GA4 property counts when a Tag Manager container is chosen.
+    return bool(col("ve_connections").find_one({"site_id": site_id, "$or": [
+        {"provider": {"$in": ["google", "bing"]}, "status": "connected"},
+        {"provider": "google", "status": "choose_property", "gtm.container_id": {"$nin": [None, ""]}}]}, {"_id": 1}))
 
 
 def pull(site_id: str) -> dict:

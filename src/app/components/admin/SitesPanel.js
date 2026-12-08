@@ -472,6 +472,224 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
   );
 }
 
+/* ---------------- Tag Manager (read only, on the Google connection) and Microsoft Clarity ---------------- */
+// Open recommendations of one rule family (rule ids look like "gtm.paused_tags").
+const recsOf = (d, prefix) => (d.recommend?.items || []).filter((r) => String(r.rule_id || "").startsWith(prefix));
+function FamilyRecs({ items, title }) {
+  if (!items.length) return null;
+  return (
+    <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+      <div style={{ fontWeight: 600, color: "#111" }}>{title} ({items.length})</div>
+      {items.slice(0, 10).map((r) => (
+        <div key={r.id || `${r.rule_id}${r.url}`} className="flex gap-2 items-start mt-1">
+          <Pill tone={r.priority === 1 ? "bad" : r.priority === 2 ? "warn" : "idle"}>P{r.priority ?? "?"}</Pill>
+          <span>{r.problem}{r.url ? <span style={{ color: "#9CA3AF", wordBreak: "break-all" }}> {r.url}</span> : null}</span>
+        </div>
+      ))}
+      {items.length > 10 && <div style={{ color: "#6B7280", marginTop: 2 }}>{items.length - 10} more in Recommendations.</div>}
+    </div>
+  );
+}
+const GTM_TAG_TYPES = { gaawc: "GA4 configuration", gaawe: "GA4 event", googtag: "Google tag", html: "Custom HTML", img: "Custom image", awct: "Google Ads conversion", sp: "Google Ads remarketing", gclidw: "Conversion linker", flc: "Floodlight counter", fls: "Floodlight sales", ua: "Universal Analytics" };
+const ids = (a) => (a?.length ? a.join(", ") : "none");
+
+function GtmCard({ d, siteId, act, reload, canRun }) {
+  const g = d.gtm || { state: "not_connected" };
+  const c = g.container, s = g.snapshot, site = g.on_site;
+  const [list, setList] = useState(null);
+  const [pick, setPick] = useState("");
+  const [msg, setMsg] = useState("");
+  const [working, setWorking] = useState(false);
+  const asked = useRef(false);
+  const load = useCallback(() => act({ action: "gtm_list", site_id: siteId }).then((r) => {
+    setList(r);
+    const sel = r.selected?.container_id ? r.selected : r.suggested;
+    setPick(sel ? `${sel.account_id}|${sel.container_id}` : "");
+  }).catch((e) => setMsg(e.message)), [act, siteId]);
+  useEffect(() => {
+    if (g.state !== "choose_container" || !canRun || list || asked.current) return;
+    asked.current = true;
+    load();
+  }, [g.state, canRun, list, load]);
+  const run = async (payload, done) => {
+    setWorking(true); setMsg("");
+    try { const r = await act({ site_id: siteId, ...payload }); setMsg(done(r)); setList(null); reload(); } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const pullText = (r) => (!r.pull ? "Saved." : r.pull.status === "ok"
+    ? `Tag Manager read: ${r.pull.tags ?? 0} tags in the live version${r.pull.unpublished_changes != null ? `, ${r.pull.unpublished_changes} unpublished changes` : ""}.`
+    : r.pull.error || "The container could not be read.");
+  const [pa, pc] = pick.split("|");
+  const reconnect = `/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`;
+  const choosing = canRun && (g.state === "choose_container" || list);
+  const recs = recsOf(d, "gtm.");
+  const ga4Ids = d.google_data?.ga4?.measurement_ids || null;
+  const text = {
+    not_connected: "Tag Manager is read with the same Google sign in as Search Console and GA4. Connect Google above first; DoctorFizz only reads the container, it never changes tags.",
+    unavailable: "Reading Tag Manager is not switched on for DoctorFizz yet.",
+    needs_reconnect: "Google was connected before Tag Manager was added. Connect Google again once to allow read only Tag Manager access. Your Search Console and GA4 choices stay when you use the same Google account.",
+    choose_container: "Tag Manager is allowed. Choose this website's container; DoctorFizz only reads it, it never changes tags.",
+    connected: c ? `Container ${c.public_id}${c.container_name ? ` (${c.container_name})` : ""}, account ${c.account_name || c.account_id}. Last read ${when(c.last_pull_at)}. Read again every week.` : "",
+  }[g.state] || "";
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div className="flex flex-wrap items-center gap-3 justify-between">
+        <div className="min-w-0">
+          <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Google Tag Manager <span style={{ fontWeight: 500, fontSize: 12.5, color: "#6B7280" }}>read only</span></div>
+          <div style={{ fontSize: 12.5, color: "#6B7280" }}>{text}</div>
+        </div>
+        {canRun && (
+          <div className="flex gap-2 flex-wrap">
+            {g.state === "needs_reconnect" && <a href={reconnect} style={{ ...btn(true), textDecoration: "none" }}>Connect Google again</a>}
+            {g.state === "connected" && c && !list && <>
+              <button disabled={working} onClick={() => run({ action: "gtm_select", account_id: c.account_id, container_id: c.container_id }, pullText)} style={btn(true)}>{working ? "Reading…" : "Read now"}</button>
+              <button disabled={working} onClick={() => { setMsg(""); load(); }} style={btn(false)}>Change container</button>
+              <button disabled={working} onClick={() => window.confirm("Stop reading this Tag Manager container? Stored snapshots stay; new reads stop.") && run({ action: "gtm_select", account_id: c.account_id, container_id: null }, () => "Tag Manager container cleared.")} style={btn(false)}>Stop reading</button>
+            </>}
+          </div>
+        )}
+      </div>
+      {choosing && (
+        <div className="mt-3 flex flex-wrap gap-2 items-end">
+          {!list ? <span style={{ fontSize: 13, color: "#6B7280" }}>Loading your Tag Manager containers…</span> : <>
+            {list.accounts?.some((a) => a.containers.length) ? <>
+              <label style={{ fontSize: 12.5, color: "#374151" }}>Account and container<br />
+                <select value={pick} onChange={(e) => setPick(e.target.value)} style={{ ...inputStyle, minWidth: 300 }}>
+                  <option value="">Choose a container</option>
+                  {list.accounts.filter((a) => a.containers.length).map((a) => (
+                    <optgroup key={a.account_id} label={a.name || a.account_id}>
+                      {a.containers.map((x) => <option key={x.container_id} value={`${a.account_id}|${x.container_id}`}>{x.public_id || x.container_id}{x.name ? ` ${x.name}` : ""}{x.usage_context?.length && !x.usage_context.includes("web") ? ` (${x.usage_context.join(", ")})` : ""}</option>)}
+                    </optgroup>
+                  ))}
+                </select></label>
+              <button disabled={working || !pc} onClick={() => run({ action: "gtm_select", account_id: pa, container_id: pc }, pullText)} style={btn(true)}>{working ? "Saving and reading…" : "Save and read container"}</button>
+              {list.suggested && <div style={{ fontSize: 12, color: "#6B7280", width: "100%" }}>Suggested: {list.suggested.public_id}, the container the crawl found on this website.</div>}
+            </> : <div style={{ fontSize: 13, color: "#6B7280" }}>This Google account has no Tag Manager containers it can read.</div>}
+            {g.state === "connected" && <button disabled={working} onClick={() => setList(null)} style={btn(false)}>Cancel</button>}
+            {(list.errors || []).map((e, i) => <div key={i} style={{ fontSize: 12, color: "#9A3412", width: "100%" }}>{e}</div>)}
+          </>}
+        </div>
+      )}
+      {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
+
+      <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+        {!site ? <div>Tag ids on the website: not checked yet. The next crawl reads them from the page HTML.</div> : <div>
+          On the website ({site.pages_checked} crawled pages, page HTML only, {when(site.checked_at)}): Tag Manager {ids(site.ids_on_site)}; gtag.js {ids(site.gtag_ids_on_site)}.
+          {c && site.pages_with_container != null ? <> Container {c.public_id} is on {site.pages_with_container} of {site.pages_checked} pages{" "}
+            {site.pages_with_container === site.pages_checked ? <Pill tone="ok">on every page</Pill> : site.pages_with_container ? <Pill tone="warn">missing on some pages</Pill> : <Pill tone="bad">not found</Pill>}.</> : null}
+          {" "}A tag added by JavaScript after load is not seen here.
+        </div>}
+      </div>
+
+      {g.state === "connected" && (!s ? <div className="mt-3"><Empty title="Not read yet" why="The container has not been read yet. Use Read now, or wait for the weekly read." /></div>
+        : s.status !== "ok" ? <div className="mt-3" style={{ fontSize: 12.5, color: "#9A3412" }}>Last read {when(s.fetched_at)} failed: {s.error}</div>
+        : (
+          <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+            {s.no_live_version ? <div>Read {when(s.fetched_at)}: the container has never been published, so it has no live tags.</div> : <div>
+              Live version {s.live_version_name || s.live_version_id}{s.published_at ? `, saved ${date(s.published_at)}` : ""}: {s.tag_count ?? 0} tags{s.paused_count ? ` (${s.paused_count} paused)` : ""}, {s.trigger_count ?? 0} triggers, {s.variables?.count ?? 0} variables. Read {when(s.fetched_at)}.
+            </div>}
+            <div>GA4 measurement IDs in the live tags: {ids(s.ga4_measurement_ids)}. {ga4Ids ? `Connected GA4 property web streams: ${ids(ga4Ids)}.` : d.google_data?.ga4?.web_streams_error ? `GA4 web streams could not be read: ${d.google_data.ga4.web_streams_error}` : "No GA4 property chosen, so the IDs are not compared."}</div>
+            <div>Unpublished changes: {s.unpublished_changes == null ? `could not be read${s.workspaces_error ? ` (${s.workspaces_error})` : ""}` : `${s.unpublished_changes} in ${(s.workspaces || []).length} workspace${(s.workspaces || []).length === 1 ? "" : "s"}`}
+              {(s.workspaces || []).filter((w) => w.changes).map((w) => <span key={w.workspace_id}>. {w.name || w.workspace_id}: {w.changes} change{w.changes === 1 ? "" : "s"}{w.conflicts ? `, ${w.conflicts} conflicts` : ""}</span>)}.</div>
+            {s.tags?.length > 0 && (
+              <details className="mt-2">
+                <summary style={{ cursor: "pointer", fontWeight: 600, color: "#111" }}>Tags in the live version ({s.tag_count ?? s.tags.length}){s.tag_count > s.tags.length ? `, first ${s.tags.length} shown` : ""}</summary>
+                <div className="mt-2"><Table head={["Tag", "Type", "Fires on", "Measurement ID", "Status"]} rows={s.tags.map((t) => (
+                  <tr key={t.tag_id} style={{ borderTop: "1px solid #F1F1F4" }}>
+                    <td className={td}>{t.name}</td>
+                    <td className={td}>{GTM_TAG_TYPES[t.type] || t.type}</td>
+                    <td className={td} style={{ maxWidth: 220 }}>{t.firing_triggers?.length ? t.firing_triggers.join(", ") : grey("no trigger")}</td>
+                    <td className={td}>{t.measurement_id || t.google_tag_id || (t.measurement_id_ref ? <span title="A variable that is not a constant, so its value is not known here" style={{ color: "#9CA3AF" }}>{t.measurement_id_ref}</span> : "")}</td>
+                    <td className={td}>{t.paused ? <Pill tone="warn">Paused</Pill> : <Pill tone="ok">Active</Pill>}</td>
+                  </tr>))} /></div>
+              </details>
+            )}
+          </div>
+        ))}
+      <FamilyRecs items={recs} title="Tag Manager issues" />
+    </div>
+  );
+}
+
+const cpct = (v) => (v == null ? grey("not sent") : `${v}%`);
+function ClarityCard({ d, siteId, act, reload, canRun }) {
+  const cl = d.clarity || { status: "not_connected" };
+  const cd = d.clarity_data;
+  const [pid, setPid] = useState("");
+  const [token, setToken] = useState("");
+  const [msg, setMsg] = useState("");
+  const [working, setWorking] = useState(false);
+  const run = async (payload, done) => {
+    setWorking(true); setMsg("");
+    try { const r = await act({ site_id: siteId, ...payload }); setMsg(done(r)); reload(); } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const pullText = (p) => (!p ? "Saved." : p.status === "ok" ? `Clarity: ${p.rows} rows read for ${p.date}.` : p.status === "already" ? "Already read today. Clarity allows only a few export calls a day, so the next read is tomorrow." : p.error || "The Clarity read did not return data.");
+  const tag = cl.tag;
+  const lp = cl.last_pull;
+  const recs = recsOf(d, "clarity.");
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div className="flex flex-wrap items-center gap-3 justify-between">
+        <div className="min-w-0">
+          <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Microsoft Clarity</div>
+          <div style={{ fontSize: 12.5, color: "#6B7280" }}>
+            {cl.status === "connected" ? `Project ${cl.project_id}. Last read ${when(cl.last_pull_at)}. Read once a day; ${cl.calls_today ?? 0} of ${cl.calls_per_day ?? 2} DoctorFizz calls used today (Clarity allows 10 export calls per project per day).`
+              : cl.status === "error" ? cl.note || "Clarity data could not be read."
+              : "Connect Clarity to see how visitors use each page: scroll depth, rage clicks, dead clicks, quick backs and JavaScript errors. Read once a day. Find the project ID in Clarity, Settings, Overview, and create a token in Settings, Data Export, Generate new API token (project admins only)."}
+          </div>
+        </div>
+        {canRun && cl.status === "connected" && (
+          <div className="flex gap-2 flex-wrap">
+            <button disabled={working} onClick={() => run({ action: "clarity_pull" }, (r) => pullText(r.pull))} style={btn(true)}>{working ? "Reading…" : "Read now"}</button>
+            {cl.dashboard_url && <a href={cl.dashboard_url} target="_blank" rel="noopener noreferrer" style={{ ...btn(false), textDecoration: "none" }}>Open Clarity</a>}
+            <button disabled={working} onClick={() => window.confirm("Disconnect Clarity from this website? The stored token is deleted; stored data stays and new reads stop.") && run({ action: "clarity_disconnect" }, () => "Clarity disconnected. The token was deleted.")} style={btn(false)}>Disconnect</button>
+          </div>
+        )}
+      </div>
+      {canRun && cl.status === "not_connected" && (
+        <form className="flex gap-2 flex-wrap items-center mt-3" onSubmit={(e) => { e.preventDefault(); run({ action: "clarity_connect", project_id: pid.trim(), api_token: token.trim() }, (r) => { setToken(""); setPid(""); return `Clarity connected (project ${r.project_id}). ${pullText(r.pull)}`; }); }}>
+          <input value={pid} onChange={(e) => setPid(e.target.value)} autoComplete="off" spellCheck={false} placeholder="Clarity project ID" maxLength={40} style={{ ...inputStyle, minWidth: 170 }} />
+          <input type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} placeholder="Clarity Data Export API token" style={{ ...inputStyle, minWidth: 280 }} />
+          <button type="submit" disabled={working || pid.trim().length < 4 || token.trim().length < 16} style={btn(true)}>{working ? "Connecting…" : "Connect Clarity"}</button>
+        </form>
+      )}
+      {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
+      {lp && !msg && !["ok", "already"].includes(lp.status) && <div className="mt-2" style={{ fontSize: 12.5, color: "#9A3412" }}>Last read ({lp.date || when(cl.last_pull_at)}): {lp.error || lp.status}</div>}
+
+      <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+        Tag on the website: {!tag ? "not checked yet. The next crawl looks for it in the page HTML."
+          : tag.found ? <><Pill tone={cl.status === "connected" && tag.project_ids?.length && !tag.project_ids.includes(cl.project_id) ? "warn" : "ok"}>Found</Pill> on {tag.pages_with_tag ?? "?"} of {tag.pages_checked ?? "?"} crawled pages{tag.project_ids?.length ? `, project ${tag.project_ids.join(", ")}` : ""}{cl.status === "connected" && tag.project_ids?.length && !tag.project_ids.includes(cl.project_id) ? `, not the connected project ${cl.project_id}` : ""}.</>
+          : <><Pill tone="bad">Not found</Pill> in the page HTML of {tag.pages_checked ?? "?"} crawled pages. A tag added only through Tag Manager is not seen by the crawl.</>}
+        {tag?.checked_at ? ` Checked ${when(tag.checked_at)}.` : ""}
+      </div>
+
+      {cl.status === "connected" && (!cd ? <div className="mt-3"><Empty title="No Clarity data yet" why="The first daily read has not returned rows yet. Clarity only exports the last 1 to 3 days, so the history builds up day by day." /></div> : (
+        <div className="mt-3">
+          <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 6 }}>
+            {cd.window.days} day{cd.window.days === 1 ? "" : "s"} of data, {cd.window.from} to {cd.window.to}, all devices. Sessions are summed; rates are the share of sessions with that event, weighted by sessions.
+            {cd.devices?.length ? ` Sessions by device: ${cd.devices.map((x) => `${x.device} ${x.sessions.toLocaleString()}`).join(", ")}.` : ""}
+          </div>
+          {cd.pages.length ? <Table head={["Page", "Sessions", "Scroll depth", "Active time", "Rage clicks", "Dead clicks", "Quick backs", "JS errors", ""]} rows={cd.pages.slice(0, 50).map((p) => (
+            <tr key={p.url} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td} style={{ fontSize: 12, wordBreak: "break-all", maxWidth: 280 }}>{p.url}{p.days ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{p.days} day{p.days === 1 ? "" : "s"}</div> : null}</td>
+              <td className={td} style={{ textAlign: "right" }}>{p.sessions.toLocaleString()}</td>
+              <td className={td} style={{ textAlign: "right" }}>{cpct(p.scroll_depth)}</td>
+              <td className={td} style={{ textAlign: "right" }}>{p.engagement_active_s == null ? grey("not sent") : `${Math.round(p.engagement_active_s)} s`}</td>
+              <td className={td} style={{ textAlign: "right" }}>{cpct(p.rage_clicks_pct)}</td>
+              <td className={td} style={{ textAlign: "right" }}>{cpct(p.dead_clicks_pct)}</td>
+              <td className={td} style={{ textAlign: "right" }}>{cpct(p.quick_backs_pct)}</td>
+              <td className={td} style={{ textAlign: "right" }}>{cpct(p.js_errors_pct)}</td>
+              <td className={td} style={{ whiteSpace: "nowrap" }}>{cl.dashboard_url ? <a href={cl.dashboard_url} target="_blank" rel="noopener noreferrer" title={`Opens the Clarity project. In Heatmaps, filter by ${p.url}`} style={{ color: "#111", fontWeight: 600, textDecoration: "underline" }}>Open heatmap</a> : null}</td>
+            </tr>))} /> : <Empty title="No pages in the Clarity data" why="Clarity returned no URL rows for this window." />}
+          <div style={{ fontSize: 12, color: "#9CA3AF", marginTop: 4 }}>{cd.pages.length > 50 ? `Top 50 of ${cd.pages.length} pages by sessions. ` : ""}Clarity has no documented link to one page's heatmap, so Open heatmap opens the project; choose Heatmaps there and filter by the page URL.</div>
+        </div>
+      ))}
+      <FamilyRecs items={recs} title="Clarity issues" />
+    </div>
+  );
+}
+
 /* ---------------- analysis (engine job, crawl, keywords) ---------------- */
 const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data", google: "Pulling Search Console and GA4", rules: "Checking every page", copy: "Writing suggested text" };
 /* ---------------- SEO & GEO: scores, AI answers, shortlist, weekly ---------------- */
@@ -596,6 +814,135 @@ function UiChecks({ ui }) {
         )))} />}
         <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Month {s.month}. A sample of prompts is asked in each engine's web app and compared with the API answer for the same prompt on whether the site is cited and named. Spot checks are not counted in the scores.</div>
       </>}
+  </>);
+}
+
+/* ---------------- Engine cards: ChatGPT, Bing, Copilot (shapes in src/lib/plugin/engineCards.js) ---------------- */
+function EngineBox({ title, sub, children }) {
+  return (
+    <div className="rounded-xl p-4 mt-3" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>{title}</div>
+      {sub ? <div style={{ fontSize: 12.5, color: "#6B7280" }}>{sub}</div> : null}
+      {children}
+    </div>
+  );
+}
+const smallNote = (t) => <div style={{ fontSize: 12, color: "#6B7280", marginTop: 6 }}>{t}</div>;
+const monthTag = (label, isCurrent) => (label ? `${label}${isCurrent === false ? " (cached, not this month)" : ""}` : "month unknown");
+const runsLine = (t) => (t ? `${t.runs} runs, ${t.answered} answered${t.no_answer ? ` (${t.no_answer} without an answer)` : ""}, cited in ${t.cited} of ${t.answered} (${pct(t.citation_rate) || "no data"}), named in ${t.mentioned} of ${t.answered} (${pct(t.mention_rate) || "no data"})` : "");
+const domainList = (list) => (list?.length ? list.map((x, i) => <span key={x.domain}>{i ? ", " : ""}{x.is_own ? <b>{x.domain}</b> : x.domain} {x.answers}</span>) : grey("none"));
+
+function ChatgptCard({ c }) {
+  if (!c || c.status === "error") return <EngineBox title="ChatGPT"><div className="mt-2"><Empty title="ChatGPT card not available" why={c?.note || "No ChatGPT data in this payload."} /></div></EngineBox>;
+  const lm = c.llm_mentions;
+  return (
+    <EngineBox title="ChatGPT" sub={c.status === "ok" ? `AI answers of ${monthTag(c.label, c.is_current_month)}. Paid check, asked 3 times per prompt per month and cached until the 1st.` : null}>
+      {c.status !== "ok" ? <div className="mt-2"><Empty title="No ChatGPT answers checked yet" why={c.note || "ChatGPT answers are checked once the prompt set is built."} /></div> : <>
+        <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{runsLine(c.totals)}.{c.prompts_cited_label ? ` ${c.prompts_cited_label}.` : ""}</div>
+        <div style={{ fontSize: 12.5, color: "#374151", marginTop: 4 }}>
+          {c.sov ? <>Share of voice <b>{pct(c.sov.sov) || "not available"}</b>: this site named in {c.sov.brand_mentions ?? 0} of {c.sov.total_mentions ?? 0} brand mentions (weekly report of {date(c.sov.week_start)}).{c.sov.note ? ` ${c.sov.note}` : ""}</> : <span style={{ color: "#6B7280" }}>Share of voice: {c.sov_note}</span>}
+        </div>
+        <div style={{ fontSize: 12.5, color: "#374151", marginTop: 4 }}>Domains ChatGPT cited most: {domainList(c.top_cited_domains)}.</div>
+        {c.per_prompt?.length > 0 && (
+          <details className="mt-2">
+            <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 600, color: "#111" }}>Prompt by prompt ({c.per_prompt.length})</summary>
+            <div className="mt-2"><Table head={["Prompt", "Cited", "Named", "No answer"]} rows={c.per_prompt.map((p, i) => (
+              <tr key={p.prompt_id || i} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td} style={{ maxWidth: 420 }}>{p.prompt_code ? <span style={{ color: "#9CA3AF" }}>{p.prompt_code} </span> : null}{p.prompt || grey("prompt text not stored")}</td>
+                <td className={td}>{p.cited_label == null ? grey("no answer") : p.cited ? <Pill tone="ok">{p.cited_label}</Pill> : p.cited_label}</td>
+                <td className={td}>{p.mentioned_label == null ? grey("no answer") : p.mentioned ? <Pill tone="warn">{p.mentioned_label}</Pill> : p.mentioned_label}</td>
+                <td className={td}>{p.no_answer || ""}</td>
+              </tr>))} /></div>
+          </details>
+        )}
+        {c.trend?.length > 1 ? <div className="mt-2"><Table head={["Month", "Answered", "Cited", "Named", "Citation rate", "Mention rate"]} rows={c.trend.map((m) => (
+          <tr key={m.month_start} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{m.label || monthLabel(m.month_start)}</td><td className={td}>{m.answered}</td><td className={td}>{m.cited}</td><td className={td}>{m.mentioned}</td><td className={td}>{pct(m.citation_rate) || grey("no data")}</td><td className={td}>{pct(m.mention_rate) || grey("no data")}</td></tr>))} /></div>
+          : c.trend_note ? smallNote(c.trend_note) : null}
+      </>}
+      <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>ChatGPT mentions (DataForSEO LLM Mentions)</div>
+        {lm?.rows?.length ? <>
+          {lm.rows.map((r, i) => <div key={i}>{r.is_brand ? <b>This site</b> : r.name || r.target?.value || "competitor"}{r.target ? ` (${r.target.type === "domain" ? "domain" : "name"} ${r.target.value})` : ""}: {r.mentions == null ? "no mention count" : `${r.mentions} mentions`}{r.ai_search_volume != null ? `, AI search volume ${r.ai_search_volume}` : ""}{r.location ? `, ${r.location}` : ""}.</div>)}
+          {smallNote(`${monthLabel(lm.month_start || lm.period) || "Month unknown"}, pulled once a month (paid) and reused until the 1st.`)}
+        </> : <div style={{ color: "#6B7280" }}>{c.llm_mentions_note || "No ChatGPT mention data."}</div>}
+      </div>
+    </EngineBox>
+  );
+}
+
+function BingEngineCard({ c }) {
+  if (!c || c.status === "error") return <EngineBox title="Bing"><div className="mt-2"><Empty title="Bing card not available" why={c?.note || "No Bing data in this payload."} /></div></EngineBox>;
+  const r = c.ranks, w = c.webmaster || {};
+  return (
+    <EngineBox title="Bing" sub="Bing results also feed Copilot and ChatGPT search.">
+      <div className="mt-2" style={{ fontSize: 12.5, color: "#374151" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>Bing ranks for the shortlist</div>
+        {!r ? <div style={{ color: "#6B7280" }}>{c.ranks_note}</div> : <>
+          <div>{monthTag(r.label, r.paid?.is_current_month)}{r.location ? `, ${r.location}` : ""}, top {r.depth ?? 30} results: found for {r.summary.found} of {r.summary.checked} keywords, {r.summary.top3} in the top 3, {r.summary.top10} in the top 10{r.summary.avg_rank != null ? `, average rank ${r.summary.avg_rank}` : ""}.{r.summary.errors ? ` ${r.summary.errors} could not be checked and are retried.` : ""}</div>
+          {smallNote(`From DataForSEO, checked once a month (paid). ${paidLine(r.paid)}`)}
+          {r.items?.length > 0 && <div className="mt-2"><Table head={["Keyword", "Bing rank", "Page", "Top domains"]} rows={r.items.slice(0, 30).map((x, i) => (
+            <tr key={`${x.keyword}${i}`} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td}>{x.keyword}</td>
+              <td className={td}>{x.status === "error" ? <span title={x.error || ""} style={{ color: "#B91C1C" }}>not checked</span> : x.rank != null ? <b>#{x.rank}</b> : grey(`not in top ${r.depth ?? 30}`)}</td>
+              <td className={td} style={{ fontSize: 12, wordBreak: "break-all", maxWidth: 260 }}>{x.url || ""}</td>
+              <td className={td} style={{ fontSize: 12, maxWidth: 260 }}>{x.top_domains?.length ? x.top_domains.join(", ") : grey("none")}</td>
+            </tr>))} /></div>}
+        </>}
+      </div>
+      <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>Bing Webmaster Tools</div>
+        {w.error && <div style={{ color: "#9A3412" }}>{w.error}</div>}
+        {w.totals ? <div>{w.site_url || "Connected"}{w.window ? `, ${w.window}` : ""}: {w.totals.clicks ?? 0} clicks, {w.totals.impressions ?? 0} impressions, {w.totals.queries ?? 0} searches. Pulled {when(w.created_at)} (free, weekly).</div> : null}
+        {w.note && <div style={{ color: "#6B7280" }}>{w.note}</div>}
+        {w.top_queries?.length > 0 && <div className="mt-2"><Table head={["Bing search", "Impressions", "Clicks", "Position"]} rows={w.top_queries.slice(0, 10).map((q, i) => (
+          <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{q.query}</td><td className={td}>{q.impressions ?? ""}</td><td className={td}>{q.clicks ?? ""}</td><td className={td}>{q.position ?? ""}</td></tr>))} /></div>}
+        {w.crawl_issues && <div className="mt-1">{w.crawl_issues.error ? `Crawl issues could not be read: ${w.crawl_issues.error}` : w.crawl_issues.total ? `Bing crawl issues: ${w.crawl_issues.total} URLs (${Object.entries(w.crawl_issues.by_issue || {}).map(([k, n]) => `${k} ${n}`).join(", ") || "no issue type given"}).` : "Bing reports no crawl issues."}</div>}
+      </div>
+    </EngineBox>
+  );
+}
+
+const SRC_NAMES = { api: "Bing Webmaster API", csv: "AI Performance CSV upload", browser: "Copilot browser checks" };
+function CopilotCard({ c }) {
+  if (!c || c.status === "error") return <EngineBox title="Copilot"><div className="mt-2"><Empty title="Copilot card not available" why={c?.note || "No Copilot data in this payload."} /></div></EngineBox>;
+  const b = c.browser, csv = c.csv;
+  const cites = (rows, key, head) => <div className="mt-2"><Table head={[head, "Citations", "Impressions", "Clicks"]} rows={rows.slice(0, 15).map((x, i) => (
+    <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ fontSize: 12, wordBreak: "break-all", maxWidth: 360 }}>{x[key]}</td><td className={td}>{na(x.citations)}</td><td className={td}>{na(x.impressions)}</td><td className={td}>{na(x.clicks)}</td></tr>))} /></div>;
+  return (
+    <EngineBox title="Copilot" sub={c.status === "ok" ? `Main source: ${SRC_NAMES[c.source] || c.source}.` : null}>
+      <div className="mt-2" style={{ fontSize: 12.5, color: "#374151" }}>
+        {(c.sources || []).map((s) => (
+          <div key={s.source} className="flex gap-2 items-start mt-1">
+            <Pill tone={s.available ? "ok" : "idle"}>{s.available ? "in use" : "not available"}</Pill>
+            <span><b>{SRC_NAMES[s.source] || s.source}</b>{s.last_import_at ? `, last upload ${when(s.last_import_at)}` : ""}{s.last_run_at ? `, last run ${when(s.last_run_at)}` : ""}{s.note ? `. ${s.note}` : ""}</span>
+          </div>
+        ))}
+      </div>
+      {c.status !== "ok" && <div className="mt-3"><Empty title="Copilot: not connected" why={c.note} /></div>}
+      {csv && <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>Copilot citations from the AI Performance CSV</div>
+        <div style={{ color: "#6B7280" }}>{csv.queries_import_at ? `Queries file uploaded ${date(csv.queries_import_at)}. ` : "No queries file uploaded. "}{csv.pages_import_at ? `Pages file uploaded ${date(csv.pages_import_at)}.` : "No pages file uploaded."}</div>
+        {csv.by_page?.length > 0 && cites(csv.by_page, "page", "Cited page")}
+        {csv.by_query?.length > 0 && cites(csv.by_query, "query", "Grounding query")}
+      </div>}
+      {b && <div className="mt-3" style={{ fontSize: 12.5, color: "#374151" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>Copilot browser checks, {monthTag(b.label)}</div>
+        <div>{runsLine(b.totals)}. Domains cited most: {domainList(b.top_cited_domains)}.</div>
+        {b.by_page?.length > 0 && <div className="mt-2"><Table head={["Page of this site cited", "Answers"]} rows={b.by_page.slice(0, 15).map((x) => (
+          <tr key={x.page} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{x.page}</td><td className={td}>{x.answers}</td></tr>))} /></div>}
+      </div>}
+    </EngineBox>
+  );
+}
+
+function EngineCards({ cards }) {
+  return (<>
+    <H>ChatGPT, Bing and Copilot</H>
+    {!cards ? <Empty title="No engine cards yet" why="The per engine cards are built from stored data after the first analysis." /> : <>
+      <ChatgptCard c={cards.chatgpt} />
+      <BingEngineCard c={cards.bing} />
+      <CopilotCard c={cards.copilot} />
+    </>}
   </>);
 }
 
@@ -735,6 +1082,7 @@ function GeoTab({ d, siteId, act, reload }) {
       </>)}
       <LlmMentions lm={d.llm_mentions} />
       <UiChecks ui={d.ui_checks} />
+      <EngineCards cards={d.engine_cards} />
 
       <H>Keyword shortlist</H>
       {msg && <div style={{ fontSize: 12.5, color: "#374151", margin: "6px 0" }}>{msg}</div>}
@@ -988,7 +1336,9 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
       </div>
 
       <GoogleCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
+      <GtmCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
       <BingCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
+      <ClarityCard d={d} siteId={siteId} act={act} reload={reload} canRun={canRun} />
 
       <div>
         <H>What the crawl found</H>

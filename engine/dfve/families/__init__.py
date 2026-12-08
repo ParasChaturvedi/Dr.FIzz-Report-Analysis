@@ -128,11 +128,40 @@ def _latest_runs(site_id: str, prompt_set_version) -> tuple[list, object]:
     return list(col("ve_platform_runs").find({**q, **llm_runs.month_query(month)}).sort("captured_at", -1)), month
 
 
+def _gtm_snapshot(site_id: str) -> dict | None:
+    """Newest ok ve_gtm_snapshots doc of the container that is chosen now on the site's Google
+    connection. None when no container is chosen (cleared, or Google disconnected), so a
+    stopped or changed container never keeps old findings alive."""
+    from ..db import col
+    conn = col("ve_connections").find_one({"site_id": site_id, "provider": "google", "status": {"$in": ["choose_property", "connected"]}},
+                                           {"gtm": 1}, sort=[("updated_at", -1)])
+    cid = ((conn or {}).get("gtm") or {}).get("container_id")
+    snap = _latest_snapshot("ve_gtm_snapshots", site_id) if cid else None
+    return snap if snap and str(snap.get("container_id")) == str(cid) else None
+
+
+CLARITY_DAYS = 28
+
+
+def _clarity(site_id: str, now: datetime) -> dict | None:
+    """Microsoft Clarity for the families: None when Clarity is not connected, else the project and
+    the per URL daily rows (device "all") of the last CLARITY_DAYS days, as the app stored them."""
+    from ..db import col
+    conn = col("ve_connections").find_one({"site_id": site_id, "provider": "clarity", "status": "connected"},
+                                           {"clarity_project_id": 1}, sort=[("updated_at", -1)])
+    if not conn or not conn.get("clarity_project_id"):
+        return None
+    since = (now - timedelta(days=CLARITY_DAYS)).date().isoformat()
+    rows = list(col("ve_clarity_daily").find({"site_id": site_id, "project_id": conn["clarity_project_id"], "device": "all", "date": {"$gte": since}},
+                                             {"_id": 0, "raw_metric_names": 0, "pull_id": 0}).limit(60000))
+    return {"project_id": conn["clarity_project_id"], "since": since, "days": CLARITY_DAYS, "rows": rows}
+
+
 _UNSET = object()
 
 
 def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNSET, ga4=_UNSET, bing=_UNSET, inventory=None,
-              profile=_UNSET, ruleset: dict | None = None) -> dict:
+              profile=_UNSET, ruleset: dict | None = None, clarity=_UNSET, gtm=_UNSET) -> dict:
     """Everything a family may read. Values already loaded by analyze can be passed in;
     the rest is read from the database here. Missing data stays None or empty and is
     named in ctx["missing"]; nothing is filled in."""
@@ -150,7 +179,10 @@ def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNS
     gsc = _latest_snapshot("ve_gsc_snapshots", site_id) if gsc is _UNSET else gsc
     ga4 = _latest_snapshot("ve_ga4_snapshots", site_id) if ga4 is _UNSET else ga4
     bing = _latest_snapshot("ve_bing_snapshots", site_id) if bing is _UNSET else bing
+    gtm = _gtm_snapshot(site_id) if gtm is _UNSET else gtm
     dfs = _latest_dfs(site_id)
+    now = datetime.now(timezone.utc)
+    clarity = _clarity(site_id, now) if clarity is _UNSET else clarity
     ranked = list(keywords) if keywords else list((dfs.get("ranked_keywords") or {}).get("items") or [])
     ok_pages = [p for p in pages if _ok_page(p)]
     by_url = {}
@@ -172,12 +204,16 @@ def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNS
         "keyword_set": kw_set, "keywords": list((kw_set or {}).get("items") or []),
         "prompt_set": ps, "prompts": prompts,
         "gsc": gsc, "ga4": ga4, "bing": bing,
+        # Tag Manager: None (not connected, or no ok pull in 8 days) or the newest ve_gtm_snapshots doc (live version summary).
+        "gtm": gtm,
         "dfs": dfs, "ranked_keywords": ranked,
         # platform_runs_week is kept for older readers; it holds the same month start.
         "platform_runs": runs, "platform_runs_month": runs_month, "platform_runs_week": runs_month,
         "inventory": list(inventory or []),
         "ruleset": rs, "ruleset_version": rs["version"],
-        "missing": missing, "now": datetime.now(timezone.utc),
+        # Microsoft Clarity: None (not connected) or {project_id, since, days, rows: [ve_clarity_daily docs, device "all"]}.
+        "clarity": clarity,
+        "missing": missing, "now": now,
     }
 
 
