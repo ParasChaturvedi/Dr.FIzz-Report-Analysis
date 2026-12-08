@@ -4,23 +4,32 @@ AI Overviews and AI Mode through DataForSEO SERP, and store
 each real answer: the sources it cited, the brands it named, and whether this
 site was cited or mentioned.
 
-Decision 2: every prompt runs 3 times per engine per week (run_number 1..3) and
-is reported as a rate ("cited in 2 of 3 runs"). All 3 runs happen inside the
-weekly geo job, one full pass of every prompt and engine per run number, so a
-retried or re-run job only fills the run numbers that are still missing. Each
-call is a new stateless API request (a fresh, logged-out chat every time).
+Decision 2, as changed by the owner on 2026-12-08: every prompt runs 3 times per
+engine per calendar MONTH (UTC), not per week, so the runs fit the USD 10 per
+site per month DataForSEO limit. Each stored run carries run_number 1..3 and
+month_start (week_start is kept for history). The weekly geo job starts at most
+one new pass per week: run 1 in the month's first geo job, run 2 at least
+PASS_GAP later, run 3 a week after that; later geo jobs of the month make no AI
+calls and every reader uses the month's runs cached in the database. A retried
+job in the same week only fills the (prompt, engine, run_number) rows still
+missing from the current pass. Each call is a new stateless API request (a
+fresh, logged-out chat every time).
 
-Cost: every call checks the site's monthly DataForSEO limit first and the real
-charge is written to the ledger. How many prompts run this week, and how many
-times each, is set by the money left this month (3 runs cost 3 times as much),
-so the weekly runs fit inside the limit. When money is short the engine keeps 3
-runs on fewer prompts first, and only drops to 2 or 1 run when 3 runs would
-leave too few prompts; the note says which happened."""
+Cost: the month's prompt list is planned once, at run 1, and stored in
+ve_llm_month_plans; runs 2 and 3 reuse that list. It is sized so that all the
+month's passes fit in the money left for AI runs: the money left this month,
+after LLM Mentions (run first in the geo job) and after a reserve for the weekly
+analysis DataForSEO calls still to come this month (see other_weekly_usd).
+Fewer prompts with 3 runs come first; only when that would leave fewer than
+MIN_PROMPTS prompts does the plan drop to 2 or 1 run, and the note says so.
+Every call still checks the monthly limit first and the real charge is written
+to the ledger."""
 from __future__ import annotations
 
 import json
 import logging
 import re
+import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -45,7 +54,15 @@ SERP_ENGINES = {
 ALL_ENGINES = {**ENGINES, **SERP_ENGINES}
 PER_PROMPT = sum(e[2] for e in ALL_ENGINES.values())  # one run of one prompt on every engine
 MIN_PROMPTS = 5
-RUNS_PER_WEEK = 3  # spec decision 2
+RUNS_PER_MONTH = 3  # spec decision 2, per calendar month (owner decision 2026-12-08)
+PASS_GAP = timedelta(days=6)  # a new pass starts at most once a week (weekly geo job, a day of slack)
+MONTH_PLANS = "ve_llm_month_plans"
+# Floor for the weekly DataForSEO spend outside the AI checks (USD). One analysis week pulls ranked
+# keywords (limit 300: about 0.011 + 0.00011 x 300 = 0.044), keyword ideas for the shortlist (limit 200:
+# about 0.03) and keyword overview for keywords still missing metrics, about 0.01 to 0.02 per location
+# for up to 3 locations (about 0.06). That is about 0.13 a week; 0.15 leaves a little slack.
+OTHER_WEEKLY_FLOOR_USD = 0.15
+AI_ENDPOINT_PREFIXES = ("ai_optimization/",) + tuple(v[0] for v in SERP_ENGINES.values())
 
 # Session mode (spec decision 3). DataForSEO calls are stateless API requests with no
 # account or chat history, so every run is a fresh logged-out session.
@@ -59,10 +76,50 @@ NO_LOCATION_NOTE = "engine API has no location parameter"
 STORE_ANSWER_CHARS = 20000  # stored for audit; brands and mentions are read from the full answer
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def week_start(d: datetime | None = None) -> datetime:
-    d = d or datetime.now(timezone.utc)
+    d = d or _now()
     d = d.replace(hour=0, minute=0, second=0, microsecond=0)
     return d - timedelta(days=d.weekday())
+
+
+def month_start(d: datetime | None = None) -> datetime:
+    """First instant of the calendar month (UTC): the AI run period."""
+    return budget.month_start(d or _now())
+
+
+def next_month_start(d: datetime | None = None) -> datetime:
+    m = month_start(d)
+    return (m + timedelta(days=32)).replace(day=1)
+
+
+def month_label(m: datetime | None) -> str | None:
+    return f"{m.year:04d}-{m.month:02d}" if m else None
+
+
+def month_query(m: datetime) -> dict:
+    """Mongo filter for the AI runs of the month starting at m. Runs stored before month_start
+    existed count by captured_at when they carry a week_start (UI spot checks carry neither)."""
+    m = month_start(m)
+    return {"$or": [{"month_start": m},
+                    {"month_start": {"$exists": False}, "week_start": {"$ne": None},
+                     "captured_at": {"$gte": m, "$lt": next_month_start(m)}}]}
+
+
+def run_month(r: dict) -> datetime | None:
+    """The month a stored run belongs to (month_start, else its captured_at for older runs)."""
+    if r.get("month_start"):
+        m = r["month_start"]
+    elif r.get("week_start") and r.get("captured_at"):
+        m = r["captured_at"]
+    else:
+        return None
+    if m.tzinfo is None:
+        m = m.replace(tzinfo=timezone.utc)
+    return month_start(m)
 
 
 def _host(u: str) -> str:
@@ -83,37 +140,77 @@ def brand_terms(site: dict) -> list[str]:
     return sorted((t for t in terms if len(t) >= 3), key=len, reverse=True)
 
 
-def plan_this_week(site: dict, total: int) -> tuple[int, int, str | None]:
-    """(prompts, runs per prompt, note) that fit in this week's share of the money left this month.
-    3 runs per prompt cost 3 times one run. Fewer prompts with 3 runs come first; 2 or 1 run
-    only when 3 runs would leave fewer than MIN_PROMPTS prompts. Never silent: any cut has a note."""
+def other_weekly_usd(host: str, now: datetime | None = None) -> tuple[float, str]:
+    """(USD, how it was worked out): what one week of DataForSEO calls outside the AI checks costs
+    this site (ranked keywords in the weekly analysis, keyword ideas and overview for the shortlist).
+    The most any of the last 5 weeks spent on those endpoints, from the ledger, and never less than
+    OTHER_WEEKLY_FLOOR_USD."""
+    now = now or _now()
+    rows = col("ve_cost_ledger").find({"host": budget.bare_host(host), "provider": "dataforseo",
+                                       "at": {"$gte": week_start(now) - timedelta(days=28)}}, {"usd": 1, "endpoint": 1, "at": 1})
+    weeks: dict = {}
+    for r in rows:
+        if str(r.get("endpoint") or "").startswith(AI_ENDPOINT_PREFIXES):
+            continue
+        at = r["at"] if r["at"].tzinfo else r["at"].replace(tzinfo=timezone.utc)
+        weeks[week_start(at)] = weeks.get(week_start(at), 0.0) + float(r.get("usd") or 0)
+    seen = max(weeks.values(), default=0.0)
+    if seen > OTHER_WEEKLY_FLOOR_USD:
+        return round(seen, 4), f"the most a recent week spent on other DataForSEO calls (USD {seen:.2f}, from the ledger)"
+    return OTHER_WEEKLY_FLOOR_USD, (f"the estimate for one week of other DataForSEO calls (USD {OTHER_WEEKLY_FLOOR_USD:.2f}: ranked keywords, "
+                                    f"keyword ideas and keyword overview; the ledger shows USD {seen:.2f} at most)")
+
+
+def weeks_left_after(now: datetime) -> int:
+    """Weeks of analysis still to pay for this month after the current one, counted with one week of
+    slack: ceil(days left / 7), so a weekly job that drifts a day later is still covered."""
+    days = (next_month_start(now) - now).total_seconds() / 86400
+    return max(0, math.ceil(days / 7))
+
+
+def passes_possible(now: datetime) -> int:
+    """How many weekly passes (PASS_GAP apart) still fit in this month, at most RUNS_PER_MONTH."""
+    days = (next_month_start(now) - now).total_seconds() / 86400
+    return max(1, min(RUNS_PER_MONTH, math.ceil(days / 7)))
+
+
+def plan_month(site: dict, total: int, *, per_prompt: float | None = None, now: datetime | None = None) -> dict:
+    """{prompts, runs, note, budget}: how many prompts run this month and how many passes, sized so
+    every pass fits in the money left for AI runs. Money left for AI runs = money left this month
+    (LLM Mentions already paid, they run first) minus a reserve for the weekly analysis DataForSEO
+    calls still to come this month. Fewer prompts with all passes come first; fewer passes only
+    when that would leave fewer than MIN_PROMPTS prompts. Never silent: any cut has a note."""
+    now = now or _now()
+    per_prompt = per_prompt or PER_PROMPT
     b = budget.get_budget(site.get("host") or "")
     left = max(0.0, float(b["left"]))
-    now = datetime.now(timezone.utc)
-    nxt = (now.replace(day=28) + timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    weeks_left = max(1.0, (nxt - now).days / 7)
-    weekly = left / weeks_left
-    floor = min(MIN_PROMPTS, total)
-    for runs in range(RUNS_PER_WEEK, 0, -1):
-        n = min(total, int(weekly // (PER_PROMPT * runs)))
-        if n < max(1, floor):
+    wk_usd, wk_basis = other_weekly_usd(site.get("host") or "", now)
+    weeks = weeks_left_after(now)
+    reserve = round(wk_usd * weeks, 4)
+    for_ai = max(0.0, left - reserve)
+    money = {"left": round(left, 4), "cap": b["cap"], "other_weekly_usd": wk_usd, "other_weekly_basis": wk_basis,
+             "weeks_reserved": weeks, "reserve_other_usd": reserve, "left_for_ai": round(for_ai, 4), "per_prompt_usd": round(per_prompt, 4)}
+    reserve_txt = f"USD {reserve:.2f} kept for {weeks} more week{'s' if weeks != 1 else ''} of other DataForSEO calls"
+    target = passes_possible(now)
+    floor = max(1, min(MIN_PROMPTS, total))
+    for runs in range(target, 0, -1):
+        n = min(total, int(for_ai // (per_prompt * runs)))
+        if n < floor:
             continue
-        if runs == RUNS_PER_WEEK:
-            if n >= total:
-                return total, runs, None
-            return n, runs, (f"{n} of {total} prompts ran this week, {runs} times each on every engine, "
-                             f"to stay inside the monthly limit (USD {b['cap']:g}).")
-        return n, runs, (f"Only {runs} run{'s' if runs > 1 else ''} per prompt per engine this week instead of {RUNS_PER_WEEK}, "
-                         f"on {n} of {total} prompts, to stay inside the monthly limit (USD {b['cap']:g}). "
-                         f"Rates from fewer runs are noisier.")
-    return 0, 0, (f"Not enough of this month's DataForSEO limit left for AI answer checks (USD {left:.2f} left, about USD "
-                  f"{PER_PROMPT:.2f} per prompt per run on {len(ALL_ENGINES)} engines, {RUNS_PER_WEEK} runs a week).")
-
-
-def prompts_this_week(site: dict, total: int) -> tuple[int, str | None]:
-    """How many prompts run this week (see plan_this_week for runs per prompt)."""
-    n, _runs, note = plan_this_week(site, total)
-    return n, note
+        bits = []
+        if runs < RUNS_PER_MONTH and target < RUNS_PER_MONTH and runs == target:
+            bits.append(f"Only {runs} run{'s' if runs > 1 else ''} per prompt per engine this month instead of {RUNS_PER_MONTH}: "
+                        f"the month ends before {RUNS_PER_MONTH} weekly passes fit.")
+        elif runs < target:
+            bits.append(f"Only {runs} run{'s' if runs > 1 else ''} per prompt per engine this month instead of {target}, on {n} of {total} prompts, "
+                        f"to stay inside the monthly limit (USD {b['cap']:g}, {reserve_txt}). Rates from fewer runs are noisier.")
+        if n < total and runs == target:
+            bits.append(f"{n} of {total} prompts run this month, {runs} time{'s' if runs > 1 else ''} each on every engine, "
+                        f"to stay inside the monthly limit (USD {b['cap']:g}, {reserve_txt}).")
+        return {"prompts": n, "runs": runs, "note": " ".join(bits) or None, "budget": money}
+    return {"prompts": 0, "runs": 0, "budget": money,
+            "note": (f"Not enough of this month's DataForSEO limit left for AI answer checks (USD {left:.2f} left, {reserve_txt}, about USD "
+                     f"{per_prompt:.2f} per prompt per run on every engine, {RUNS_PER_MONTH} runs a month).")}
 
 
 def target_location(site: dict) -> dict:
@@ -329,6 +426,73 @@ def competitor_patterns(site: dict) -> list[tuple[str, re.Pattern]]:
     return out
 
 
+def ai_cost_ratio(host: str, now: datetime | None = None, since: datetime | None = None) -> float:
+    """How far real AI run charges (ledger, this month unless `since` is given) ran above their
+    estimates; at least 1."""
+    est_by_ep = {**{f"ai_optimization/{v[0]}/llm_responses/live": v[2] for v in ENGINES.values()},
+                 **{v[0]: v[2] for v in SERP_ENGINES.values()}}
+    real = est = 0.0
+    for r in col("ve_cost_ledger").find({"host": budget.bare_host(host), "provider": "dataforseo",
+                                         "at": {"$gte": since or month_start(now)}}, {"usd": 1, "endpoint": 1}):
+        e = est_by_ep.get(r.get("endpoint"))
+        if e:
+            real += float(r.get("usd") or 0)
+            est += e
+    return max(1.0, real / est) if est else 1.0
+
+
+def fit_pass(site: dict, todo: list, k: int, now: datetime | None = None) -> tuple[list, str | None]:
+    """(todo, note): this pass trimmed to whole prompts, in plan order, so it never spends the
+    reserve kept for the weekly analysis DataForSEO calls still to come this month. The plan was
+    sized on estimates; each call is priced here at its estimate times ai_cost_ratio, so real
+    charges above the estimates cut the pass instead of the weekly analysis."""
+    if not todo:
+        return todo, None
+    now = now or _now()
+    host = site.get("host") or ""
+    wk_usd, _ = other_weekly_usd(host, now)
+    reserve = wk_usd * weeks_left_after(now)
+    room = float(budget.get_budget(host)["left"]) - reserve
+    ratio = ai_cost_ratio(host, now)
+    groups: dict = {}
+    for t in todo:
+        groups.setdefault(t[0]["_id"], []).append(t)
+    keep, spend = [], 0.0
+    for rows in groups.values():
+        c = sum(ALL_ENGINES[e][2] for _, e, _ in rows) * ratio
+        if spend + c > room + 1e-9:
+            break
+        keep += rows
+        spend += c
+    if len(keep) == len(todo):
+        return todo, None
+    kept = len({t[0]["_id"] for t in keep})
+    return keep, (f"Run {k} asked {kept} of {len(groups)} prompts: the rest would have used the USD {reserve:.2f} kept for "
+                  f"the weekly analysis DataForSEO calls still to come this month"
+                  + (f" (real AI charges this month ran {ratio:.2f} times the estimates)." if ratio > 1.001 else "."))
+
+
+def month_plan(site: dict, prompt_set_version: int, prompts: list[dict], engines: list[str], now: datetime | None = None) -> dict:
+    """This month's stored plan for the prompt set (ve_llm_month_plans), made at run 1 and then kept,
+    so runs 2 and 3 ask the same prompts. A plan with no prompts and no pass yet is worked out again
+    (the limit may have been raised)."""
+    now = now or _now()
+    ms = month_start(now)
+    q = {"site_id": site["site_id"], "month_start": ms, "prompt_set_version": prompt_set_version}
+    plan = col(MONTH_PLANS).find_one(q)
+    if plan and (plan.get("prompt_ids") or plan.get("passes")):
+        return plan
+    # Priced at the estimates times how far real charges ran above them over the last 5 weeks.
+    ratio = ai_cost_ratio(site.get("host") or "", now, since=now - timedelta(days=35))
+    pm = plan_month(site, len(prompts), per_prompt=sum(ALL_ENGINES[e][2] for e in engines) * ratio, now=now)
+    chosen = prompts[:pm["prompts"]]
+    doc = {"month": month_label(ms), "prompt_ids": [p["_id"] for p in chosen], "prompt_codes": [p.get("code") for p in chosen],
+           "prompts_total": len(prompts), "runs_planned": pm["runs"], "engines": engines, "note": pm["note"], "budget": pm["budget"],
+           "passes": [], "created_at": now}
+    col(MONTH_PLANS).update_one(q, {"$set": doc}, upsert=True)
+    return col(MONTH_PLANS).find_one(q)
+
+
 def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     site_id, host = site["site_id"], budget.bare_host(site.get("host") or "")
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": prompt_set_version}).sort("code", 1))
@@ -336,23 +500,64 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
         return {"status": "skipped", "note": "No prompt set yet."}
     if not dataforseo.configured():
         return {"status": "skipped", "note": "DataForSEO is not set up on the engine."}
-    ws = week_start()
-    # Matched by prompt text, so a prompt kept through a hand edit is not asked twice in one week.
-    # Runs stored before run numbers existed count as run 1.
-    done: dict = {}
-    for r in col("ve_platform_runs").find({"site_id": site_id, "week_start": ws}, {"prompt": 1, "engine": 1, "run_number": 1}):
-        done.setdefault(((r.get("prompt") or "").lower(), r["engine"]), set()).add(r.get("run_number") or 1)
-    n, runs_planned, note = plan_this_week(site, len(prompts))
+    now = _now()
+    ws, ms = week_start(now), month_start(now)
     tloc = target_location(site)
     serp_loc, serp_lang = tloc["location_name"], tloc["language_code"]
     engines = list(ENGINES) + (list(SERP_ENGINES) if serp_loc else [])
+    plan = month_plan(site, prompt_set_version, prompts, engines, now)
+    # Runs 2 and 3 ask only the engines run 1 was sized for (a search location found mid month
+    # would otherwise add Google AI engines the month's money was not planned for).
+    engines = [e for e in engines if e in (plan.get("engines") or engines)]
+    note = plan.get("note")
     if not serp_loc:
         note = " ".join(x for x in [note, "Google AI Overviews and AI Mode were skipped: no search location is known for this site yet."] if x)
-    # One full pass per run number, so a cap hit part way still leaves run 1 on every prompt.
-    todo = [(p, e, k) for k in range(1, runs_planned + 1) for p in prompts[:n] for e in engines
-            if k not in done.get((p["prompt"].lower(), e), set())]
+    by_id = {p["_id"]: p for p in prompts}
+    planned = [by_id[i] for i in plan.get("prompt_ids") or [] if i in by_id]
+    n, runs_planned = len(planned), int(plan.get("runs_planned") or 0)
+    texts = {p["prompt"].lower() for p in planned}
+    # This month's stored runs, matched by prompt text, so a prompt kept through a hand edit is not
+    # asked twice in one month. Runs stored before run numbers existed count as run 1.
+    done: dict = {}
+    last_seen = None
+    for r in col("ve_platform_runs").find({"site_id": site_id, "engine": {"$in": list(ALL_ENGINES)}, **month_query(ms)},
+                                          {"prompt": 1, "engine": 1, "run_number": 1, "captured_at": 1}):
+        t = (r.get("prompt") or "").lower()
+        done.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
+        if t in texts and r.get("captured_at"):
+            c = r["captured_at"] if r["captured_at"].tzinfo else r["captured_at"].replace(tzinfo=timezone.utc)
+            last_seen = max(last_seen or c, c)
+    passes_done = max((k for (t, e), ks in done.items() if t in texts and e in engines for k in ks), default=0)
+    # One new pass a week: run 1 in the month's first geo job, run 2 at least PASS_GAP later, then run 3.
+    # Inside the gap, a retried or re-run job only fills the current pass.
+    passes = plan.get("passes") or []
+    last_start = passes[-1]["started_at"] if passes else last_seen
+    if last_start is not None and last_start.tzinfo is None:
+        last_start = last_start.replace(tzinfo=timezone.utc)
+    same_week = last_start is not None and now - last_start < PASS_GAP
+    k = (passes[-1]["run_number"] if passes else passes_done) if same_week else passes_done + 1
+    period = {"month_start": ms, "period": month_label(ms), "passes_done": passes_done, "runs_planned": runs_planned}
+    if not n or not runs_planned:
+        return {"status": "ok", "runs": 0, "prompts": 0, "runs_per_prompt": runs_planned, "cached": False, **period,
+                "note": note or "No prompts fit this month's AI run budget."}
+    todo = [(p, e, k) for p in planned for e in engines if k not in done.get((p["prompt"].lower(), e), set())] if 1 <= k <= runs_planned else []
+    if k > runs_planned or (not todo and k == runs_planned):
+        log.info("site %s: month's %s runs done, using cached data", site_id, runs_planned)
+        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": True, **period,
+                "note": f"This month's {runs_planned} run{'s' if runs_planned != 1 else ''} per prompt are done, so no AI engine was asked again; "
+                        f"the reports use this month's runs cached in the database until {next_month_start(now).date().isoformat()}."}
     if not todo:
-        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "note": note or "This week's runs are already done."}
+        nxt = (last_start + PASS_GAP).date().isoformat() if last_start else None
+        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": True, **period,
+                "note": f"Run {k} of {runs_planned} for this month is already done, so no AI engine was asked again; run {k + 1} starts "
+                        f"with the weekly geo job" + (f" from {nxt}." if nxt else ".")}
+    todo, fit_note = fit_pass(site, todo, k, now)
+    if fit_note:
+        note = " ".join(x for x in [note, fit_note] if x)
+    if not todo:
+        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": False, **period, "note": note}
+    if not same_week:
+        col(MONTH_PLANS).update_one({"_id": plan["_id"]}, {"$push": {"passes": {"run_number": k, "started_at": now}}})
     terms = brand_terms(site)
     brand_re = re.compile("|".join(re.escape(t) for t in terms), re.I) if terms else None
     comp_res = competitor_patterns(site)
@@ -388,7 +593,7 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     bstatus = ["no_answer" for _ in results]
     for i, b, st in zip(answered, got, got_status):
         brands[i], bstatus[i] = b, st
-    now = datetime.now(timezone.utc)
+    now = _now()
     docs = []
     for (p, k, r), named, bst in zip(results, brands, bstatus):
         domains = sorted({_host(u) for u in r["cited_urls"] if _host(u)})
@@ -407,7 +612,7 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
             "language_code": r.get("language_code"),
             "web_search": r.get("web_search"), "web_search_evidence": r.get("web_search_evidence"),
             "web_search_requested": r.get("web_search_requested"), "search_results_count": r.get("search_results_count"),
-            "captured_at": now, "week_start": ws, "cited_urls": r["cited_urls"], "cited_domains": domains,
+            "captured_at": now, "week_start": ws, "month_start": ms, "cited_urls": r["cited_urls"], "cited_domains": domains,
             "cited": cited, "cited_names": r.get("cited_names") or [], "has_answer": r["has_answer"], "mentioned": mentioned, "our_position": pos,
             "brands_named": named, "brands_status": bst,
             "competitors_mentioned": [name for name, rx in comp_res if rx.search(r["answer"])],
@@ -417,5 +622,7 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
         })
     if docs:
         col("ve_platform_runs").insert_many(docs)
+    period["passes_done"] = max(passes_done, k if docs else 0)
     return {"status": "ok" if docs else "error", "runs": len(docs), "prompts": n, "runs_per_prompt": runs_planned, "note": note,
+            "run_number": k, "cached": False, **period,
             "errors": sorted(set(errors))[:5], "cited": sum(d["cited"] for d in docs), "mentioned": sum(d["mentioned"] for d in docs)}

@@ -64,9 +64,9 @@ def schedule_ranks(s: dict, due: datetime) -> int:
 
 
 def schedule_ui(s: dict) -> int:
-    """Weekly Copilot runs (6.6) and the monthly UI spot check (6.7) on the VPS browser:
+    """Monthly Copilot runs (6.6) and the monthly UI spot check (6.7) on the VPS browser:
     only when the collector is set up and the site has a prompt set, at most once per
-    site per week (Copilot) or calendar month (spot check), counted from job creation."""
+    site per calendar month each, counted from job creation."""
     if not col("ve_prompt_sets").find_one({"site_id": s["site_id"], "status": "active"}, {"_id": 1}):
         return 0
     n = 0
@@ -77,7 +77,7 @@ def schedule_ui(s: dict) -> int:
         if last and (last["status"] in jobs.OPEN or last["created_at"] >= ui_check.period_start(kind)):
             continue
         jobs.enqueue(job_type, s["site_id"], s.get("host"), payload={"kind": kind}, requested_by="engine",
-                     reason="weekly" if kind == "copilot_weekly" else "monthly")
+                     reason="monthly")
         n += 1
     return n
 

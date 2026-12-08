@@ -29,9 +29,10 @@ of a (two or more word) keyword ("crawl_title_h1"); when Search Console shows
 Google splitting the query between pages, that wins ("gsc_pages").
 
 Baseline (ve_baselines): frozen once per keyword set version and prompt set
-version from the first complete week of AI runs; an incomplete one is stored
-with complete false and the reasons, and retaken until complete. A complete
-baseline is never overwritten."""
+version from the first complete calendar month of AI runs (all 3 monthly passes
+stored for the month's planned prompts on every expected engine); an incomplete
+one is stored with complete false and the reasons, and retaken until complete.
+A complete baseline is never overwritten."""
 from __future__ import annotations
 
 import logging
@@ -433,43 +434,52 @@ def freeze_baseline(site_id: str) -> dict:
     ident = {"site_id": site_id, "keyword_set_version": kw["version"], "prompt_set_version": ps["version"]}
     done = bc.find_one({**ident, "complete": True})
     if done:
-        return {"status": "kept", "baseline_id": str(done["_id"]), "week_start": done.get("week_start")}
+        return {"status": "kept", "baseline_id": str(done["_id"]), "week_start": done.get("week_start"), "month_start": done.get("month_start")}
 
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"prompt": 1, "prompt_id": 1}))
     by_oid = {p["_id"]: p.get("prompt_id") or str(p["_id"]) for p in prompts}
     by_text = {(p.get("prompt") or "").lower(): p.get("prompt_id") or str(p["_id"]) for p in prompts}
     runs = list(col("ve_platform_runs").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"answer": 0}).sort("captured_at", 1))
     engines = _expected_engines(runs)
-    weeks: dict = {}
+    from .llm_runs import MONTH_PLANS, RUNS_PER_MONTH, month_label, run_month
+    months: dict = {}
     for r in runs:
-        weeks.setdefault(r.get("week_start"), []).append(r)
-    pids = sorted(set(by_oid.values()))
+        m = run_month(r)  # UI spot checks have no period and never enter the baseline
+        if m is not None:
+            months.setdefault(m, []).append(r)
+    all_pids = sorted(set(by_oid.values()))
     chosen, chosen_missing = None, None
-    for ws in sorted(w for w in weeks if w is not None):
-        have = {(by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower()), r["engine"]) for r in weeks[ws]}
+    for m in sorted(months):
+        # The month's planned prompts (runs 2 and 3 reuse the list run 1 planned); all prompts when no plan is stored.
+        plan = col(MONTH_PLANS).find_one({"site_id": site_id, "month_start": m, "prompt_set_version": ps["version"]}, {"prompt_ids": 1})
+        pids = sorted({by_oid[i] for i in (plan or {}).get("prompt_ids") or [] if i in by_oid}) or all_pids
+        have: dict = {}
+        for r in months[m]:
+            pid = by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower())
+            have.setdefault((pid, r["engine"]), set()).add(r.get("run_number") or 1)
         miss = []
         for e in engines:
-            n = sum(1 for p in pids if (p, e) not in have)
+            n = sum(1 for p in pids if not set(range(1, RUNS_PER_MONTH + 1)) <= have.get((p, e), set()))
             if n:
-                miss.append(f"{e}: {n} of {len(pids)} prompts not run in the week of {ws.date().isoformat() if hasattr(ws, 'date') else ws}")
+                miss.append(f"{e}: {n} of {len(pids)} planned prompts do not have all {RUNS_PER_MONTH} runs in {month_label(m)}")
         if not miss:
-            chosen, chosen_missing = ws, []
+            chosen, chosen_missing = m, []
             break
         if chosen is None:
-            chosen, chosen_missing = ws, miss  # keep the first week as the provisional baseline
+            chosen, chosen_missing = m, miss  # keep the first month as the provisional baseline
     missing = list(chosen_missing or [])
     if chosen is None:
         missing.append("no AI answer runs yet for this prompt set")
 
     per_engine, per_prompt = {}, {}
-    # All run numbers of the week count (spec decision 2); a repeat of one run number (a retried job) keeps the newest.
-    week_runs = {}
-    for r in weeks.get(chosen, []) if chosen is not None else []:
+    # All run numbers of the month count (spec decision 2); a repeat of one run number (a retried job) keeps the newest.
+    month_runs = {}
+    for r in months.get(chosen, []) if chosen is not None else []:
         pid = by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower())
         if pid is not None:
             # Runs stored before run numbers existed count as run 1, the same rule measure.py uses (runs are oldest first).
-            week_runs[(pid, r["engine"], r.get("run_number") or 1)] = (pid, r)
-    for pid, r in week_runs.values():
+            month_runs[(pid, r["engine"], r.get("run_number") or 1)] = (pid, r)
+    for pid, r in month_runs.values():
         e = per_engine.setdefault(r["engine"], {"runs": 0, "answered": 0, "cited": 0, "mentioned": 0})
         e["runs"] += 1
         pp = per_prompt.setdefault((pid, r["engine"]), {"prompt_id": pid, "engine": r["engine"], "runs": 0, "answered": 0, "cited_runs": 0, "mentioned_runs": 0})
@@ -494,8 +504,7 @@ def freeze_baseline(site_id: str) -> dict:
                 "cited_label": f"{p['cited_runs']} of {p['answered']}" if p["answered"] else None,
                 "mentioned_label": f"{p['mentioned_runs']} of {p['answered']}" if p["answered"] else None} for p in per_prompt.values()]
     pp_list.sort(key=lambda x: (x["prompt_id"], x["engine"]))
-    from .llm_runs import RUNS_PER_WEEK
-    short = sum(1 for p in pp_list if p["runs"] < RUNS_PER_WEEK)
+    short = sum(1 for p in pp_list if p["runs"] < RUNS_PER_MONTH)
 
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "kind": "ranked_keywords"}, sort=[("created_at", -1)])
@@ -503,10 +512,11 @@ def freeze_baseline(site_id: str) -> dict:
     missing += rmiss
     notes = [] if gsc else ["no Search Console data, so per query CTR and position are empty"]
     if short:
-        notes.append(f"{short} of {len(pp_list)} prompt and engine pairs had fewer than {RUNS_PER_WEEK} runs in the baseline week "
-                     "(monthly limit or runs stored before 3 runs a week), so their rates are noisier")
+        notes.append(f"{short} of {len(pp_list)} prompt and engine pairs had fewer than {RUNS_PER_MONTH} runs in the baseline month "
+                     f"(monthly limit or runs stored before {RUNS_PER_MONTH} runs a month), so their rates are noisier")
 
-    doc = {**ident, "created_at": _now(), "week_start": chosen, "engines_expected": engines, "per_engine": per_engine,
+    # week_start is kept for older readers and holds the same month start.
+    doc = {**ident, "created_at": _now(), "month_start": chosen, "period": month_label(chosen), "week_start": chosen, "engines_expected": engines, "per_engine": per_engine,
            "per_prompt": pp_list, "per_keyword": per_keyword, "complete": not missing, "missing": missing, "notes": notes,
            "gsc_snapshot_id": (gsc or {}).get("_id"), "dfs_snapshot_id": (dfs or {}).get("_id"), "source": "engine"}
     old = bc.find_one({**ident, "complete": False})
@@ -516,4 +526,5 @@ def freeze_baseline(site_id: str) -> dict:
         bid = old["_id"]
     else:
         bid = bc.insert_one(doc).inserted_id
-    return {"status": "frozen" if doc["complete"] else "incomplete", "baseline_id": str(bid), "week_start": chosen, "missing": missing}
+    return {"status": "frozen" if doc["complete"] else "incomplete", "baseline_id": str(bid), "week_start": chosen, "month_start": chosen,
+            "missing": missing}

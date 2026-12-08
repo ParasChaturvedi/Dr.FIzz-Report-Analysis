@@ -249,7 +249,7 @@ function stageLines(d) {
         : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${kwCount(d.shortlist.keyword_set)} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
-    ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.` : "AI answer checks start after the shortlist."],
+    ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.${d.target.ai_period ? ` Runs ${d.target.ai_period.label ? `for ${d.target.ai_period.label}` : "this month"}: ${d.target.ai_period.passes_done} of ${d.target.ai_period.runs_planned} done.` : ""}` : "AI answer checks start after the shortlist."],
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
     ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${d.measure.weeks[0].seo_score ?? "no data"}/100, GEO ${d.measure.weeks[0].geo_score ?? "no data"}/100 this week.` : "Starts after the first analysis."],
   ];
@@ -479,14 +479,42 @@ const SESSION_NAMES = { api_logged_out: "API, logged out", serp_api: "Search res
 const ERROR_NAMES = { blocked: "blocked by a bot check", no_session: "no login session", login_wall: "login wall", timeout: "timed out", collector_error: "collector error", empty: "empty answer" };
 const engName = (k) => ENGINE_NAMES[k] || (String(k).endsWith("_ui") ? `${ENGINE_NAMES[String(k).slice(0, -3)] || k} web UI` : k);
 const grey = (t) => <span style={{ color: "#9CA3AF" }}>{t}</span>;
-// "k of n runs" for one prompt on one engine (latest week).
-function RunsCell({ e }) {
+// Month label for a YYYY-MM or YYYY-MM-DD value ("December 2026").
+function monthLabel(m) {
+  if (!m) return null;
+  const ym = /^\d{4}-\d{2}/.test(String(m)) ? String(m).slice(0, 7) : (() => { const x = new Date(m); return Number.isNaN(x.getTime()) ? null : x.toISOString().slice(0, 7); })();
+  if (!ym) return null;
+  const t = new Date(`${ym}-01T00:00:00Z`);
+  return Number.isNaN(t.getTime()) ? null : t.toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+}
+// "Runs this month: 2 of 3 done, next run in about 5 days", or "Cached from November 2026".
+function AiPeriodLine({ p }) {
+  if (!p) return null;
+  const label = p.label || monthLabel(p.month_start || p.period);
+  let text;
+  if (p.fallback_previous_month || p.is_current_month === false) {
+    text = `Cached from ${label || "an earlier month"}: ${p.passes_done} of ${p.runs_planned} runs were done that month. No AI answer check has run this month yet.`;
+  } else if (p.passes_done >= p.runs_planned) {
+    text = `Runs this month: ${p.passes_done} of ${p.runs_planned} done. The AI engines are not asked again this month; these results stay cached in the database${p.cached_until ? ` until ${date(p.cached_until)}` : " until next month"}.`;
+  } else if (!p.passes_done) {
+    text = `Runs this month: 0 of ${p.runs_planned} done. The first run comes with the next weekly check.`;
+  } else if (p.next_run_in_days != null) {
+    text = `Runs this month: ${p.passes_done} of ${p.runs_planned} done, next run ${p.next_run_in_days <= 0 ? "with the next weekly check" : `in about ${p.next_run_in_days} ${p.next_run_in_days === 1 ? "day" : "days"}`}.`;
+  } else {
+    text = `Runs this month: ${p.passes_done} of ${p.runs_planned} done. No more runs fit before the month ends.`;
+  }
+  return (<div style={{ fontSize: 12.5, color: p.fallback_previous_month ? "#92400E" : "#6B7280", marginTop: 6 }}>
+    {text}{p.plan_note ? ` ${p.plan_note}` : ""}
+  </div>);
+}
+// "k of n runs this month" for one prompt on one engine (shown month).
+function RunsCell({ e, planned }) {
   if (!e || (!e.runs && !e.no_answer)) return grey("not run");
   if (!e.runs) return grey(e.errors ? `no answer (${e.errors} failed)` : "no AI answer");
   return (<div style={{ whiteSpace: "nowrap" }}>
     <div>{e.cited ? <Pill tone="ok">Cited {e.cited} of {e.runs}</Pill> : <span style={{ color: "#6B7280" }}>Cited 0 of {e.runs}</span>}</div>
     <div style={{ marginTop: 3 }}>{e.mentioned ? <Pill tone="warn">Named {e.mentioned} of {e.runs}</Pill> : <span style={{ color: "#6B7280" }}>Named 0 of {e.runs}</span>}</div>
-    {(e.run_numbers?.length || e.no_answer) ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{e.run_numbers?.length ? `runs ${e.run_numbers.join(", ")}` : ""}{e.no_answer ? `${e.run_numbers?.length ? ", " : ""}${e.no_answer} without an answer` : ""}</div> : null}
+    {(e.run_numbers?.length || e.no_answer) ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{e.run_numbers?.length ? `${e.run_numbers.length} of ${planned || 3} runs this month` : ""}{e.no_answer ? `${e.run_numbers?.length ? ", " : ""}${e.no_answer} without an answer` : ""}</div> : null}
   </div>);
 }
 function webSearchText(r) {
@@ -499,7 +527,7 @@ function SovByEngine({ m }) {
   const rows = Object.entries(m.sov_by_engine || {});
   return (<>
     <H>Share of voice by engine</H>
-    {!rows.length ? <Empty title="No share of voice per engine yet" why={m.sov_note || "No AI answers were counted in the latest weekly report."} /> : <>
+    {!rows.length ? <Empty title="No share of voice per engine yet" why={m.sov_note || "No AI answers were counted in the latest report."} /> : <>
       <Table head={["Engine", "Share of voice", "Answers counted", "Named this site", "Named a tracked competitor", "Competitors named"]} rows={rows.map(([k, e]) => {
         const comps = Object.entries(e.competitor_mentions || {}).filter(([, n]) => n > 0);
         return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{engName(k)}</td>
@@ -508,7 +536,7 @@ function SovByEngine({ m }) {
           <td className={td}>{(e.total_mentions ?? 0) - (e.brand_mentions ?? 0)}</td>
           <td className={td} style={{ maxWidth: 320 }}>{comps.length ? comps.map(([n, c]) => `${n} ${c}`).join(", ") : grey("none")}</td></tr>);
       })} />
-      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine in the week of {date(m.sov_week)}.</div>
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine, {m.ai_period ? <>from the AI runs of {m.ai_period.label || monthLabel(m.ai_period.month_start || m.ai_period.period)} ({m.ai_period.runs_complete || `${m.ai_period.passes_done} of ${m.ai_period.runs_planned}`} runs){m.ai_period.fallback_previous_month ? ", cached from the previous month" : ""}</> : <>in the report of the week of {date(m.sov_week)}</>}.</div>
     </>}
   </>);
 }
@@ -516,7 +544,7 @@ function SovByEngine({ m }) {
 function LlmMentions({ lm }) {
   const rows = lm?.rows || [];
   return (<>
-    <H>LLM Mentions (DataForSEO)</H>
+    <H>LLM Mentions this month (DataForSEO)</H>
     {!rows.length ? <Empty title="No LLM mention data yet" why={lm?.note || "No LLM mention data yet."} /> : <>
       <Table head={["Who", "Looked up as", "Platform", "Mentions", "AI search volume", "Top sources", "Status"]} rows={rows.map((m) => (
         <tr key={m.id} style={{ borderTop: "1px solid #F1F1F4", background: m.is_brand ? "#FFF7F3" : undefined }}>
@@ -528,7 +556,7 @@ function LlmMentions({ lm }) {
           <td className={td} style={{ maxWidth: 260 }}>{m.top_sources?.length ? m.top_sources.slice(0, 5).map((x) => `${x.domain} ${x.mentions ?? ""}`).join(", ") : grey("none")}</td>
           <td className={td}>{m.status === "ok" ? <Pill tone="ok">ok</Pill> : <span title={m.note || ""} style={{ color: m.status === "error" ? "#B91C1C" : "#9CA3AF" }}>{m.status || "unknown"}{m.note ? `: ${m.note}` : ""}</span>}</td></tr>
       ))} />
-      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Week of {date(lm.week_start)}. Mentions count AI answers in DataForSEO's index that name the brand or domain. Impressions are not shown: DataForSEO no longer returns them.</div>
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>{lm.month_start || lm.period ? (lm.fallback_previous_month ? `Cached from ${lm.label || monthLabel(lm.month_start || lm.period)}; this month's pull has not run yet.` : `${lm.label || monthLabel(lm.month_start || lm.period)}, pulled once a month.`) : lm.week_start ? `Week of ${date(lm.week_start)}.` : ""} Mentions count AI answers in DataForSEO's index that name the brand or domain. Impressions are not shown: DataForSEO no longer returns them.</div>
     </>}
   </>);
 }
@@ -542,7 +570,7 @@ function UiChecks({ ui }) {
       : <div className="rounded-xl p-3" style={{ background: "#FAFAFB", border: "1px solid #ECECEF", fontSize: 13, color: "#374151" }}>
         <div style={{ fontWeight: 700, color: "#111" }}>Copilot</div>
         {c.status === "no_data" ? <div style={{ color: "#6B7280" }}>{c.note}</div> : <div>
-          Week of {date(c.week_start)}{c.is_latest_week ? "" : " (not the latest week)"}: {c.runs} runs, {c.answered} answered, cited in {c.cited} of {c.answered}, named in {c.mentioned} of {c.answered}.
+          {c.label || monthLabel(c.month_start) || "Month unknown"}{c.is_current_month ? "" : " (cached, not this month)"}: {c.runs} runs, {c.answered} answered, cited in {c.cited} of {c.answered}, named in {c.mentioned} of {c.answered}.
           {c.session_mode ? ` Session: ${SESSION_NAMES[c.session_mode] || c.session_mode}.` : ""}{c.proxy ? ` Proxy: ${c.proxy}.` : ""}
           {Object.keys(c.error_codes || {}).length ? <div style={{ color: "#B91C1C" }}>Runs without an answer: {errs(c.error_codes)}.</div> : null}
           {c.hidden_sources ? <div style={{ color: "#6B7280" }}>{c.hidden_sources} sources were hidden behind "+N" chips and could not be read.</div> : null}
@@ -564,7 +592,7 @@ function UiChecks({ ui }) {
             <td className={td}>{x.ui ? `${x.ui.cited ? "cited" : "not cited"}, ${x.ui.mentioned ? "named" : "not named"}` : ""}</td>
             <td className={td}>{x.api ? `${x.api.cited ? "cited" : "not cited"}, ${x.api.mentioned ? "named" : "not named"}` : ""}</td></tr>
         )))} />}
-        <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Month {s.month}. A sample of prompts is asked in each engine's web app and compared with the API answer for the same prompt on whether the site is cited and named. Spot checks are not counted in the weekly scores.</div>
+        <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Month {s.month}. A sample of prompts is asked in each engine's web app and compared with the API answer for the same prompt on whether the site is cited and named. Spot checks are not counted in the scores.</div>
       </>}
   </>);
 }
@@ -674,28 +702,29 @@ function GeoTab({ d, siteId, act, reload }) {
       {w && (d.narratives?.weekly ? <div className="mt-3"><NarrativeCard n={d.narratives.weekly} title="This week in writing" /></div>
         : <div className="mt-3"><Empty title="No written summary yet" why={d.narratives?.weekly_note || "This week's report has no written summary yet."} /></div>)}
 
-      <H>AI answers this week</H>
+      <H>{t.ai_period?.fallback_previous_month ? `AI answers, cached from ${t.ai_period.label || monthLabel(t.ai_period.month_start)}` : "AI answers this month"}</H>
+      <AiPeriodLine p={t.ai_period} />
       <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={engCols.map((k) => {
         const e = t.engines_latest?.[k] || { runs: 0, cited: 0, mentioned: 0 };
         return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k]}</td><td className={td}>{e.runs}{e.no_answer ? <span style={{ color: "#9CA3AF" }}> (no AI answer for {e.no_answer} more)</span> : null}</td>
           <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
           <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td></tr>);
       })} />
-      {w && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.{w.runs_per_prompt_max ? ` Up to ${w.runs_per_prompt_max} runs per prompt per engine this week.` : ""}{w.brand_extraction_failed_runs ? ` Brand extraction failed on ${w.brand_extraction_failed_runs} answers.` : ""}</div>}
+      {w && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.{w.runs_per_prompt_max ? ` Up to ${w.runs_per_prompt_max} runs per prompt per engine ${w.ai_period ? `in ${w.ai_period.period ? monthLabel(w.ai_period.period) : "the month"}` : "in this report"}.` : ""}{w.brand_extraction_failed_runs ? ` Brand extraction failed on ${w.brand_extraction_failed_runs} answers.` : ""}</div>}
       <SovByEngine m={d.measure} />
 
       {t.prompt_rates?.length > 0 && (<>
         <H>Prompt by prompt</H>
-        <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 4 }}>Week of {date(t.latest_week)}. Each prompt is asked up to 3 times per engine per week; each cell shows in how many of the answered runs the site was cited (linked) and named.</div>
+        <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 4 }}>{t.ai_period?.label || monthLabel(t.latest_month) || ""}{t.ai_period?.fallback_previous_month ? " (cached from the previous month)" : ""}. Each prompt is asked up to {t.ai_period?.runs_planned || 3} times per engine per month; each cell shows in how many of the answered runs the site was cited (linked) and named.</div>
         <Table head={["Prompt", ...engCols.map((k) => ENGINE_NAMES[k])]} rows={t.prompt_rates.map((r, i) => (
           <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ maxWidth: 360 }}>{r.prompt_code ? <span style={{ color: "#9CA3AF" }}>{r.prompt_code} </span> : null}{r.prompt}</td>
-            {engCols.map((k) => <td key={k} className={td}><RunsCell e={r.engines?.[k]} /></td>)}</tr>
+            {engCols.map((k) => <td key={k} className={td}><RunsCell e={r.engines?.[k]} planned={t.ai_period?.runs_planned} /></td>)}</tr>
         ))} />
       </>)}
 
       {w?.tracked_competitors?.length > 0 && (
         <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>
-          Competitors from your business profile, answers naming them this week: {w.tracked_competitors.map((c) => `${c.competitor} ${c.answers}`).join(", ")}.
+          Competitors from your business profile, answers naming them {w.ai_period ? "this month" : "in this report"}: {w.tracked_competitors.map((c) => `${c.competitor} ${c.answers}`).join(", ")}.
         </div>
       )}
       {w?.top_brands?.length > 0 && (<>
@@ -747,7 +776,7 @@ function GeoTab({ d, siteId, act, reload }) {
               <td className={td}><input value={pEdit.target_url} onChange={(e) => setPEdit({ ...pEdit, target_url: e.target.value })} placeholder={`https://${d.site.host}/page or empty`} style={{ ...inputStyle, padding: "5px 8px", minWidth: 200 }} /></td>
               <td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
               <td className={td} style={{ whiteSpace: "nowrap" }}>
-                <button disabled={working || pEdit.prompt.trim().length < 10} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => edit({ action: "prompt_edit", prompt_id: p.prompt_id, prompt: pEdit.prompt, campaign: pEdit.campaign, ...((pEdit.target_url.trim() || null) !== (p.target_url || null) ? { target_url: pEdit.target_url.trim() || null } : {}) }, (r) => { setPEdit(null); return `Prompt ${r.code} changed (${r.changed.join(", ")}). Prompt set version ${r.version}; the changed prompt is asked in the next weekly check.`; })}>Save</button>
+                <button disabled={working || pEdit.prompt.trim().length < 10} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => edit({ action: "prompt_edit", prompt_id: p.prompt_id, prompt: pEdit.prompt, campaign: pEdit.campaign, ...((pEdit.target_url.trim() || null) !== (p.target_url || null) ? { target_url: pEdit.target_url.trim() || null } : {}) }, (r) => { setPEdit(null); return `Prompt ${r.code} changed (${r.changed.join(", ")}). Prompt set version ${r.version}; the changed prompt is asked in the next AI answer check.`; })}>Save</button>
                 <button disabled={working} style={{ ...small, color: "#6B7280" }} onClick={() => setPEdit(null)}>Cancel</button></td></tr>
           : <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td>
               <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{na(p.target_url)}</td><td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
@@ -756,7 +785,7 @@ function GeoTab({ d, siteId, act, reload }) {
                 <button disabled={working} style={small} onClick={() => edit({ action: "prompts_edit", remove_ids: [p.id] }, (r) => `Prompt ${p.code} removed. The set now has ${r.count} prompts.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No prompt set yet" why="It is written from the keyword shortlist and real Search Console questions after the first analysis." />}
       {editable && d.shortlist.prompts.length > 0 && (
-        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next weekly check.`; }); }}>
+        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next AI answer check.`; }); }}>
           <input value={newPrompt} onChange={(e) => setNewPrompt(e.target.value)} minLength={10} maxLength={400} placeholder="Add a prompt, as a buyer would ask an AI assistant" style={{ ...inputStyle, minWidth: 380, flex: 1 }} />
           <select value={campaign} onChange={(e) => setCampaign(e.target.value)} style={inputStyle}>
             {["Citation Commercial", "Mentions", "Citation Information"].map((c) => <option key={c}>{c}</option>)}
@@ -812,18 +841,19 @@ function RankCell({ r, fallback }) {
 }
 
 function BaselineCard({ b, note }) {
-  if (!b) return <Empty title="No baseline yet" why={note || "The baseline is frozen from the first full week of AI answer checks for the current keyword and prompt sets."} />;
+  if (!b) return <Empty title="No baseline yet" why={note || "The baseline is frozen from the first full month of AI answer checks (3 runs per prompt per engine) for the current keyword and prompt sets."} />;
+  const bMonth = b.month_start || b.period ? monthLabel(b.month_start || b.period) : null;
   const engines = Array.from(new Set([...(b.engines_expected || []), ...Object.keys(b.per_engine || {})]));
   return (
     <div className="rounded-xl p-4" style={{ background: "#fff", border: `1px solid ${b.complete ? "#ECECEF" : "#FDE68A"}` }}>
       <div className="flex flex-wrap items-center gap-2">
-        <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Baseline{b.week_start ? `, week of ${date(b.week_start)}` : ""}</div>
+        <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Baseline{bMonth ? `, ${bMonth}` : b.week_start ? `, week of ${date(b.week_start)}` : ""}</div>
         <Pill tone={b.complete ? "ok" : "warn"}>{b.complete ? "Frozen" : "Incomplete"}</Pill>
         {!b.is_current && <Pill tone="idle">Older set version</Pill>}
       </div>
       <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 4 }}>
         Taken {when(b.created_at)}. Keyword set v{b.keyword_set_version ?? "?"}, prompt set v{b.prompt_set_version ?? "?"}, {b.prompts_tracked} {b.prompts_tracked === 1 ? "prompt" : "prompts"}, {b.per_keyword.length} {b.per_keyword.length === 1 ? "keyword" : "keywords"}.
-        {b.complete ? " It never changes; later weeks are measured against it." : " It is retaken each week until the week is complete, then frozen."}
+        {b.complete ? " It never changes; later results are measured against it." : bMonth ? " It is retaken until a month has all 3 runs for every prompt and engine, then frozen." : " It is retaken until complete, then frozen."}
       </div>
       {!b.complete && b.missing.length > 0 && (
         <div style={{ fontSize: 12.5, color: "#92400E", marginTop: 6 }}>Not complete yet: {b.missing.join("; ")}.</div>
@@ -833,10 +863,10 @@ function BaselineCard({ b, note }) {
         {engines.length ? <Table head={["Engine", "Answered", "Citation rate", "Mention rate"]} rows={engines.map((k) => {
           const e = b.per_engine[k];
           return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k] || k}</td>
-            <td className={td}>{e ? `${e.answered} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs that week</span>}</td>
+            <td className={td}>{e ? `${e.answered} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>{bMonth ? "no runs that month" : "no runs that week"}</span>}</td>
             <td className={td}>{e?.citation_rate != null ? `${pct(e.citation_rate)} (${e.cited})` : <span style={{ color: "#9CA3AF" }}>not available</span>}</td>
             <td className={td}>{e?.mention_rate != null ? `${pct(e.mention_rate)} (${e.mentioned})` : <span style={{ color: "#9CA3AF" }}>not available</span>}</td></tr>);
-        })} /> : <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>No AI answer runs in the baseline week.</div>}
+        })} /> : <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>{bMonth ? "No AI answer runs in the baseline month." : "No AI answer runs in the baseline week."}</div>}
       </div>
     </div>
   );
@@ -1084,7 +1114,7 @@ function BusinessTab({ d, siteId, act, canRun }) {
         competitors: p.competitors.filter((c) => c.name || c.domain),
         locations: p.locations.filter((l) => l.country).map((l) => ({ country: l.country, cities: splitList(l.cities) })),
       } });
-      setMsg(r.unchanged ? "Nothing changed, so no new version was saved." : `Saved as version ${r.profile.version}. The next analysis and the weekly runs use it.`);
+      setMsg(r.unchanged ? "Nothing changed, so no new version was saved." : `Saved as version ${r.profile.version}. The next analysis and the next AI answer check use it.`);
       load();
     } catch (err) { setMsg(err.message); }
     setSaving(false);
@@ -1322,7 +1352,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
               </tr>
             );
           })} />
-          <H>AI engine baseline</H>
+          <H>AI engine baseline{d.target.baseline_month ? `, ${monthLabel(d.target.baseline_month)}` : ""}</H>
           {d.target.note && <div className="mb-2"><Empty title="No prompt runs yet" why={d.target.note} /></div>}
           <Table head={["Engine", "Runs", "Cited (linked)", "Mentioned (named)", "Last run"]} rows={Object.keys(ENGINE_NAMES).map((k) => {
             const e = d.target.engines?.[k] || { runs: 0, cited: 0, mentioned: 0 };

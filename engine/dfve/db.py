@@ -35,3 +35,5 @@ def ensure_indexes() -> None:
     col("ve_targets").create_index([("site_id", ASCENDING), ("run_id", ASCENDING)])
     col("ve_targets").create_index([("site_id", ASCENDING), ("created_at", DESCENDING)])
     col("ve_baselines").create_index([("site_id", ASCENDING), ("keyword_set_version", ASCENDING), ("prompt_set_version", ASCENDING), ("complete", ASCENDING)])
+    col("ve_llm_month_plans").create_index([("site_id", ASCENDING), ("month_start", ASCENDING), ("prompt_set_version", ASCENDING)])
+    col("ve_platform_runs").create_index([("site_id", ASCENDING), ("month_start", ASCENDING)])

@@ -6,7 +6,7 @@ still empty:
   query              the target keyword for that URL (ve_targets, keyword kind,
                      highest volume or impressions), else the target prompt for
                      that URL, else the top Search Console query for that page.
-  competitor_source  the top cited competitor URL in the newest week of AI answer
+  competitor_source  the top cited competitor URL in the newest month of AI answer
                      runs for prompts that target that URL or that came from the
                      same query; else the top ranking competitor URL from a stored
                      DataForSEO SERP snapshot (kind "serp"), when one exists; else
@@ -14,7 +14,7 @@ still empty:
 
 Fields filled here are listed in finding["enrichment"]["fields"]. rec_key()
 ignores them, so enrichment never changes how recs dedupe or resolve, and a
-competitor that changes from week to week does not make a new rec.
+competitor that changes from month to month does not make a new rec.
 Nothing here is estimated: every value is copied from stored data.
 """
 from __future__ import annotations

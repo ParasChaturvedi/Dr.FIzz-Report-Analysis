@@ -1,7 +1,10 @@
 """6.5: how often AI answers mention this brand and each tracked competitor,
 from DataForSEO's AI Optimization LLM Mentions data (target metrics endpoint),
-for the site's main location. Runs at most once per site per week, after the
-prompt runs, and writes one ve_llm_mentions doc per target.
+for the site's main location. Runs at most once per site per calendar month
+(UTC, owner decision 2026-12-08), before the AI answer runs so their monthly
+plan is sized on the money left after it, and writes one ve_llm_mentions doc per
+target with month_start (and week_start, kept for history). Later geo jobs of the
+month reuse the stored docs.
 
 Every call goes through dataforseo.post(), so the site's monthly limit is checked
 first and the real charge is written to the ledger. When the money left this
@@ -14,11 +17,11 @@ from datetime import datetime, timezone
 
 from . import budget, dataforseo, profile
 from .db import col
-from .llm_runs import week_start
+from .llm_runs import month_start, next_month_start, week_start
 
 log = logging.getLogger("dfve")
 
-MAX_TARGETS = 8          # brand domain + brand name + up to 6 competitors, about USD 1 a week
+MAX_TARGETS = 8          # brand domain + brand name + up to 6 competitors, about USD 1 a month
 MAX_COMPETITORS = 6
 IMPRESSIONS_NOTE = "DataForSEO LLM Mentions does not return impressions (the field is deprecated)."
 
@@ -90,9 +93,11 @@ def run(site: dict, job_id) -> dict:
     site_id, host = site["site_id"], budget.bare_host(site.get("host") or "")
     if not dataforseo.configured():
         return {"status": "skipped", "note": "LLM mentions skipped: DataForSEO is not set up on the engine."}
-    ws = week_start()
-    if col("ve_llm_mentions").find_one({"site_id": site_id, "week_start": ws}, {"_id": 1}):
-        return {"status": "ok", "written": 0, "note": None}
+    ws, ms = week_start(), month_start()
+    # Once a month; docs stored before month_start existed count by their created_at.
+    if col("ve_llm_mentions").find_one({"site_id": site_id, "$or": [
+            {"month_start": ms}, {"month_start": {"$exists": False}, "created_at": {"$gte": ms, "$lt": next_month_start(ms)}}]}, {"_id": 1}):
+        return {"status": "ok", "written": 0, "cached": True, "note": None}
     prof = profile.latest(site_id)
     loc, lang = main_location(site_id, prof)
     if not loc:
@@ -113,7 +118,7 @@ def run(site: dict, job_id) -> dict:
     for t in todo[:n]:
         entity = {"domain": t["value"], "search_scope": ["any"]} if t["type"] == "domain" else \
                  {"keyword": t["value"], "search_scope": ["answer"], "match_type": "word_match"}
-        base = {"site_id": site_id, "week_start": ws, "target": {"type": t["type"], "value": t["value"]}, "is_brand": t["is_brand"],
+        base = {"site_id": site_id, "week_start": ws, "month_start": ms, "target": {"type": t["type"], "value": t["value"]}, "is_brand": t["is_brand"],
                 "competitor_name": None if t["is_brand"] else t["name"], "platform": "google+chat_gpt" if both else "google",
                 "location": loc, "language_code": lang, "impressions": None, "impressions_note": IMPRESSIONS_NOTE,
                 "source": "dataforseo_llm_mentions", "created_at": datetime.now(timezone.utc)}

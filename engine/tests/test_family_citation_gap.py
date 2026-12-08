@@ -105,10 +105,10 @@ def test_classify_source_types():
     assert c("freeagent.com", ["FreeAgent"]) == "competitor" and c("freeagent.com") == "other"
 
 
-def test_partial_week_does_not_resolve_and_no_runs_skips():
+def test_partial_month_does_not_resolve_and_no_runs_skips():
     runs = [r for r in _base_runs() if r["prompt_id"] == P1]
     res = cg.evaluate(_ctx(runs, targets=TARGETS))
-    assert res["checked"] == [] and any("no AI answer runs this week" in n for n in res["notes"])
+    assert res["checked"] == [] and any("no AI answer runs this month" in n for n in res["notes"])
     with pytest.raises(families.Skip):
         cg.evaluate(_ctx([]))
 

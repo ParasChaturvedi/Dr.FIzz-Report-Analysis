@@ -1,4 +1,4 @@
-"""6.6 Copilot weekly runs and 6.7 monthly UI spot checks. The VPS browser collector
+"""6.6 Copilot monthly runs and 6.7 monthly UI spot checks. The VPS browser collector
 is mocked: no browser, engine web UI, proxy or paid API is called."""
 import json
 import sys
@@ -65,12 +65,12 @@ def test_disabled_without_env(site, monkeypatch):
     assert worker.schedule_ui(site) == 0
     monkeypatch.setattr(config, "UI_COLLECTOR_CMD", "x")
     monkeypatch.setattr(config, "UI_ENGINES", set())
-    assert not ui_check.enabled("copilot_weekly") and not ui_check.enabled("ui_spot_monthly")
+    assert not ui_check.enabled("copilot_monthly") and not ui_check.enabled("ui_spot_monthly")
     monkeypatch.setattr(config, "UI_ENGINES", {"gemini"})
-    assert not ui_check.enabled("copilot_weekly") and ui_check.enabled("ui_spot_monthly")
+    assert not ui_check.enabled("copilot_monthly") and ui_check.enabled("ui_spot_monthly")
 
 
-def test_copilot_weekly_stores_runs_maps_stems_and_never_fakes(site, monkeypatch):
+def test_copilot_monthly_stores_runs_maps_stems_and_never_fakes(site, monkeypatch):
     calls = []
     answers = {
         ("copilot", PROMPTS[0]): {"answer": "Acme Widgets and Bolt Co are the usual picks for Pune. " * 5,
@@ -82,13 +82,14 @@ def test_copilot_weekly_stores_runs_maps_stems_and_never_fakes(site, monkeypatch
                                   "citations": ["https://boltco.example/"], "raw_html": '<a href="https://boltco.example/">boltco</a><a>reddit</a>'},
     }
     monkeypatch.setattr(ui_check, "call_collector", fake_collector(answers, calls))
-    r = ui_check.run(site, "copilot_weekly")
-    assert r["runs"] == len(PROMPTS) and r["answered_this_week"] == 2 and r["session_mode"] == "browser_logged_out"
+    r = ui_check.run(site, "copilot_monthly")
+    assert r["runs"] == len(PROMPTS) and r["answered_this_month"] == 2 and r["session_mode"] == "browser_logged_out"
     assert calls[0]["engine"] == "copilot" and calls[0]["country"] == "gb" and calls[0]["brand"] == "Acme Widgets"
     docs = {d["prompt"]: d for d in col("ve_platform_runs").find({"site_id": SID})}
     ok = docs[PROMPTS[0]]
     assert ok["engine"] == "copilot" and ok["source"] == "vps_browser" and ok["session_mode"] == "browser_logged_out"
     assert ok["run_number"] == 1 and ok["week_start"] == llm_runs.week_start() and ok["prompt_set_version"] == 2
+    assert ok["month_start"] == llm_runs.month_start() and ok["purpose"] == "monthly_run"
     assert ok["has_answer"] and ok["mentioned"] and ok["cited"] and ok["error"] is None
     stems = {s["stem"]: s["domain"] for s in ok["citation_stems"]}
     assert stems == {"clutch": "clutch.co", "acme-ui": "acme-ui.test", "goodfirms": "goodfirms.co"}
@@ -102,7 +103,12 @@ def test_copilot_weekly_stores_runs_maps_stems_and_never_fakes(site, monkeypatch
     assert blocked["mentioned"] is False and blocked["cited"] is False and blocked["citations_complete"] is None
     assert docs[PROMPTS[2]]["error_code"] == "no_session"
     assert docs[PROMPTS[5]]["error"] == "no fake answer" and docs[PROMPTS[5]]["has_answer"] is False
-    # same week again: nothing is asked twice
+    # same month again (a later week too): nothing is asked twice; the month's runs are cached
+    again = ui_check.run(site, "copilot_monthly")
+    assert again["runs"] == 0 and len(calls) == 1 and "cached" in again["note"]
+    col("ve_platform_runs").update_many({"site_id": SID}, {"$set": {"week_start": llm_runs.week_start() - timedelta(days=7)}})
+    assert ui_check.run(site, "copilot_monthly")["runs"] == 0 and len(calls) == 1
+    # the old job kind still runs, as the monthly check
     assert ui_check.run(site, "copilot_weekly")["runs"] == 0 and len(calls) == 1
 
 
@@ -111,7 +117,7 @@ def test_copilot_three_runs_numbered(site, monkeypatch):
     calls = []
     answers = {("copilot", p): {"answer": f"An answer about {p} that names Bolt Co. " * 5} for p in PROMPTS}
     monkeypatch.setattr(ui_check, "call_collector", fake_collector(answers, calls))
-    r = ui_check.run(site, "copilot_weekly")
+    r = ui_check.run(site, "copilot_monthly")
     assert r["runs"] == 3 * len(PROMPTS) and len(calls) == 3
     nums = sorted(d["run_number"] for d in col("ve_platform_runs").find({"site_id": SID, "prompt": PROMPTS[0]}))
     assert nums == [1, 2, 3]
@@ -121,7 +127,7 @@ def test_copilot_stops_when_every_prompt_is_blocked(site, monkeypatch):
     monkeypatch.setattr(config, "UI_COPILOT_RUNS", 3)
     calls = []
     monkeypatch.setattr(ui_check, "call_collector", fake_collector({("copilot", p): {"answer": "Verify you are human"} for p in PROMPTS}, calls))
-    r = ui_check.run(site, "copilot_weekly")
+    r = ui_check.run(site, "copilot_monthly")
     assert len(calls) == 1 and r["status"] == "error" and r["errors"] == {"blocked": len(PROMPTS)}
 
 
@@ -200,12 +206,16 @@ def test_schedule_once_per_period(site, monkeypatch):
     assert types == ["ui_copilot", "ui_spot"]
     assert worker.schedule_ui(site) == 0  # open jobs
     col("ve_jobs").update_many({"site_id": SID}, {"$set": {"status": "done"}})
-    assert worker.schedule_ui(site) == 0  # already ran this week / month
+    assert worker.schedule_ui(site) == 0  # already ran this month
+    # Copilot is monthly now: a job from last week of the same month does not start another one
     col("ve_jobs").update_many({"site_id": SID, "type": "ui_copilot"},
-                               {"$set": {"created_at": llm_runs.week_start() - timedelta(days=1)}})
+                               {"$set": {"created_at": max(llm_runs.week_start() - timedelta(days=1), llm_runs.month_start())}})
+    assert worker.schedule_ui(site) == 0
+    col("ve_jobs").update_many({"site_id": SID, "type": "ui_copilot"},
+                               {"$set": {"created_at": llm_runs.month_start() - timedelta(days=1)}})
     assert worker.schedule_ui(site) == 1
     j = col("ve_jobs").find_one({"site_id": SID, "type": "ui_copilot", "status": "queued"})
-    assert j["payload"] == {"kind": "copilot_weekly"} and j["reason"] == "weekly"
+    assert j["payload"] == {"kind": "copilot_monthly"} and j["reason"] == "monthly"
     # no prompt set: nothing is scheduled
     col("ve_jobs").delete_many({"site_id": SID})
     col("ve_prompt_sets").delete_many({"site_id": SID})
@@ -261,7 +271,7 @@ def test_location_claimed_only_through_the_proxy_and_brand_status_stored(site, m
         out["engines"][engine]["proxy"] = "none"
         return out
     monkeypatch.setattr(ui_check, "call_collector", no_proxy)
-    ui_check.run(site, "copilot_weekly")
+    ui_check.run(site, "copilot_monthly")
     d = col("ve_platform_runs").find_one({"site_id": SID, "prompt": PROMPTS[0]})
     assert d["location"] is None and d["proxy_country"] is None and "VPS network" in d["location_note"]
     assert d["brands_status"] == "not_run" and d["competitors_mentioned"] == ["Bolt Co"]
@@ -269,6 +279,6 @@ def test_location_claimed_only_through_the_proxy_and_brand_status_stored(site, m
     assert blocked["brands_status"] == "no_answer" and blocked["competitors_mentioned"] == []
     col("ve_platform_runs").delete_many({"site_id": SID})
     monkeypatch.setattr(ui_check, "call_collector", base)  # residential proxy: the target country is real
-    ui_check.run(site, "copilot_weekly")
+    ui_check.run(site, "copilot_monthly")
     d = col("ve_platform_runs").find_one({"site_id": SID, "prompt": PROMPTS[0]})
     assert d["location"] == "United Kingdom" and d["proxy_country"] == "gb" and d["location_note"] is None

@@ -1,11 +1,11 @@
-"""Block 6 AI engine runs: 3 runs per prompt per engine per week (6.1), session mode and location (6.2),
+"""Block 6 AI engine runs: 3 runs per prompt per engine per calendar month, one pass a week (6.1, owner decision 2026-12-08), session mode and location (6.2),
 full answer brand extraction (6.3), web search evidence (6.4) and share of voice per engine (6.8).
 DataForSEO and Claude are always mocked; Mongo is the test database."""
 import json
 import re
 import sys
 import types
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from bson import ObjectId
@@ -18,7 +18,8 @@ SID = "engine-test-llm-runs"
 HOST = "runs.example"
 SITE = {"site_id": SID, "host": HOST, "site_url": f"https://{HOST}/", "status": "connected", "meta": {}}
 COLS = ("plugin_sites", "ve_keyword_sets", "ve_prompt_sets", "ve_prompts", "ve_platform_runs", "ve_business_profiles",
-        "ve_dfs_snapshots", "ve_weekly_reports", "ve_crawls", "ve_findings", "ve_gsc_snapshots", "ve_bing_snapshots", "ve_ga4_snapshots")
+        "ve_dfs_snapshots", "ve_weekly_reports", "ve_crawls", "ve_findings", "ve_gsc_snapshots", "ve_bing_snapshots", "ve_ga4_snapshots",
+        "ve_llm_month_plans")
 DASH = re.compile("[\u2013\u2014]")
 
 
@@ -36,40 +37,96 @@ def _budget(monkeypatch, left, cap=10.0):
     monkeypatch.setattr(budget, "get_budget", lambda host, provider="dataforseo": {"host": HOST, "cap": cap, "spent": cap - left, "left": left})
 
 
-def _weeks_left():
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
-    nxt = (now.replace(day=28) + timedelta(days=4)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return max(1.0, (nxt - now).days / 7)
+# A fixed month for the clock: 1 March 2027 is a Monday, 31 days, so 3 weekly passes fit.
+MONTH = datetime(2027, 3, 1, tzinfo=timezone.utc)
+WEEK1 = MONTH + timedelta(hours=9)
 
 
-# ---------------- 6.1 budget for 3 runs ----------------
+def _clock(monkeypatch, when):
+    monkeypatch.setattr(llm_runs, "_now", lambda: when)
 
-def test_plan_keeps_three_runs_and_cuts_prompts_first(monkeypatch):
-    wl = _weeks_left()
+
+def _reserve(now=WEEK1):
+    """Money the plan keeps for the weekly analysis DataForSEO calls (empty ledger: the floor estimate)."""
+    return llm_runs.OTHER_WEEKLY_FLOOR_USD * llm_runs.weeks_left_after(now)
+
+
+# ---------------- 6.1 monthly budget for 3 runs ----------------
+
+def test_plan_keeps_three_runs_and_cuts_prompts_first(db, monkeypatch):
     per3 = llm_runs.PER_PROMPT * 3
-    _budget(monkeypatch, left=per3 * 20 * wl + 0.01)
-    assert llm_runs.plan_this_week(SITE, 20) == (20, 3, None)
-    _budget(monkeypatch, left=per3 * 8 * wl + 0.01)
-    n, runs, note = llm_runs.plan_this_week(SITE, 20)
-    assert (n, runs) == (8, 3) and "8 of 20 prompts" in note and "3 times" in note
-    assert llm_runs.prompts_this_week(SITE, 20) == (8, note)  # older callers get the same prompt count
+    assert llm_runs.weeks_left_after(WEEK1) == 5 and llm_runs.passes_possible(WEEK1) == 3
+    _budget(monkeypatch, left=per3 * 20 + _reserve() + 0.01)
+    p = llm_runs.plan_month(SITE, 20, now=WEEK1)
+    assert (p["prompts"], p["runs"], p["note"]) == (20, 3, None)
+    assert p["budget"]["reserve_other_usd"] == round(_reserve(), 4) and p["budget"]["weeks_reserved"] == 5
+    # the same money without the reserve would have covered 20 prompts: the reserve is really kept back
+    _budget(monkeypatch, left=per3 * 20 + 0.01)
+    assert llm_runs.plan_month(SITE, 20, now=WEEK1)["prompts"] < 20
+    _budget(monkeypatch, left=per3 * 8 + _reserve() + 0.01)
+    p = llm_runs.plan_month(SITE, 20, now=WEEK1)
+    assert (p["prompts"], p["runs"]) == (8, 3) and "8 of 20 prompts run this month" in p["note"] and "3 times" in p["note"]
+    assert not DASH.search(p["note"])
 
 
-def test_plan_drops_to_fewer_runs_with_a_note_then_to_none(monkeypatch):
-    wl = _weeks_left()
+def test_plan_drops_to_fewer_runs_with_a_note_then_to_none(db, monkeypatch):
     one = llm_runs.PER_PROMPT
-    _budget(monkeypatch, left=one * 2 * 6 * wl + 0.01)  # 3 runs would leave 4 prompts (< 5); 2 runs give 6
-    n, runs, note = llm_runs.plan_this_week(SITE, 20)
-    assert (n, runs) == (6, 2) and "Only 2 runs" in note and "instead of 3" in note
-    _budget(monkeypatch, left=one * 5 * wl + 0.01)
-    n, runs, note = llm_runs.plan_this_week(SITE, 20)
-    assert (n, runs) == (5, 1) and "Only 1 run per prompt" in note
-    _budget(monkeypatch, left=one * 2 * wl)
-    n, runs, note = llm_runs.plan_this_week(SITE, 20)
-    assert (n, runs) == (0, 0) and "Not enough" in note
-    for t in (note,):
-        assert not DASH.search(t)
+    _budget(monkeypatch, left=one * 2 * 6 + _reserve() + 0.01)  # 3 runs would leave 4 prompts (< 5); 2 runs give 6
+    p = llm_runs.plan_month(SITE, 20, now=WEEK1)
+    assert (p["prompts"], p["runs"]) == (6, 2) and "Only 2 runs" in p["note"] and "instead of 3" in p["note"]
+    _budget(monkeypatch, left=one * 5 + _reserve() + 0.01)
+    p = llm_runs.plan_month(SITE, 20, now=WEEK1)
+    assert (p["prompts"], p["runs"]) == (5, 1) and "Only 1 run per prompt" in p["note"]
+    _budget(monkeypatch, left=one * 2 + _reserve())
+    p = llm_runs.plan_month(SITE, 20, now=WEEK1)
+    assert (p["prompts"], p["runs"]) == (0, 0) and "Not enough" in p["note"] and "kept for" in p["note"]
+    assert not DASH.search(p["note"])
+
+
+def test_plan_late_in_the_month_fits_fewer_passes(db, monkeypatch):
+    _budget(monkeypatch, left=1000.0)
+    late = MONTH + timedelta(days=27)  # 28 March: only one weekly pass left before April
+    p = llm_runs.plan_month(SITE, 20, now=late)
+    assert (p["prompts"], p["runs"]) == (20, 1) and "month ends before 3 weekly passes fit" in p["note"]
+
+
+def test_other_weekly_usd_reads_the_ledger_and_skips_ai_calls(db):
+    host = "reserve.example"
+    col("ve_cost_ledger").delete_many({"host": host})
+    try:
+        usd, basis = llm_runs.other_weekly_usd(host, WEEK1)
+        assert usd == llm_runs.OTHER_WEEKLY_FLOOR_USD and "estimate" in basis
+        col("ve_cost_ledger").insert_many([
+            {"host": host, "provider": "dataforseo", "usd": 0.25, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 - timedelta(days=7)},
+            {"host": host, "provider": "dataforseo", "usd": 0.1, "endpoint": "dataforseo_labs/google/keyword_ideas/live", "at": WEEK1 - timedelta(days=6)},
+            {"host": host, "provider": "dataforseo", "usd": 0.2, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 - timedelta(days=14)},
+            # AI checks and LLM Mentions are not part of the weekly analysis cost
+            {"host": host, "provider": "dataforseo", "usd": 5.0, "endpoint": "ai_optimization/claude/llm_responses/live", "at": WEEK1 - timedelta(days=7)},
+            {"host": host, "provider": "dataforseo", "usd": 1.0, "endpoint": "ai_optimization/llm_mentions/target_metrics/live", "at": WEEK1 - timedelta(days=7)},
+            {"host": host, "provider": "dataforseo", "usd": 2.0, "endpoint": "serp/google/ai_mode/live/advanced", "at": WEEK1 - timedelta(days=7)},
+        ])
+        usd, basis = llm_runs.other_weekly_usd(host, WEEK1)
+        assert usd == 0.35 and "ledger" in basis and not DASH.search(basis)
+    finally:
+        col("ve_cost_ledger").delete_many({"host": host})
+
+
+def test_geo_job_runs_llm_mentions_before_the_ai_run_plan(db, monkeypatch):
+    """LLM Mentions are paid first, so the month's AI run plan is sized on the money left after them."""
+    from dfve import geo, llm_mentions, shortlist, target
+    order = []
+    col("plugin_sites").insert_one(SITE)
+    col("ve_prompt_sets").insert_one({"site_id": SID, "version": 1, "status": "active"})
+    monkeypatch.setattr(shortlist, "build_shortlist", lambda *a, **k: {"items": [], "notes": [], "shortlist_note": None, "locations": [],
+                                                                         "weights": {}, "weights_version": 1})
+    monkeypatch.setattr(target, "run", lambda *a, **k: {})
+    monkeypatch.setattr(target, "freeze_baseline", lambda *a, **k: {})
+    monkeypatch.setattr(measure, "build", lambda *a, **k: {})
+    monkeypatch.setattr(llm_mentions, "run", lambda *a, **k: order.append("mentions") or {})
+    monkeypatch.setattr(llm_runs, "run", lambda *a, **k: order.append("ai_runs") or {})
+    lease = types.SimpleNamespace(progress=lambda *a, **k: None)
+    geo.run({"site_id": SID, "_id": ObjectId()}, lease)
+    assert order == ["mentions", "ai_runs"]
 
 
 # ---------------- fake DataForSEO ----------------
@@ -130,17 +187,19 @@ def _setup(monkeypatch, fake, prompts=2):
     return client
 
 
-def test_three_runs_per_prompt_engine_with_mode_location_web_search_and_full_text(db, monkeypatch):
+def test_monthly_passes_one_a_week_then_cached(db, monkeypatch):
+    """Run 1 in the month's first geo job, run 2 a week later, run 3 the week after; the fourth
+    week asks nothing and uses the month's cached runs. Every run carries month_start and run_number."""
     fake = FakeDfs()
     claude = _setup(monkeypatch, fake)
-    out = llm_runs.run(SITE, 1, ObjectId())
     engines = list(llm_runs.ALL_ENGINES)
-    assert out["runs"] == 2 * len(engines) * 3 and out["runs_per_prompt"] == 3 and out["note"] is None
+    _clock(monkeypatch, WEEK1)
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["runs"] == 2 * len(engines) and out["run_number"] == 1 and out["runs_per_prompt"] == 3 and out["note"] is None
+    assert out["period"] == "2027-03" and out["passes_done"] == 1 and out["cached"] is False
     docs = list(col("ve_platform_runs").find({"site_id": SID}))
-    for p in ("best bookkeeping 0", "best bookkeeping 1"):
-        for e in engines:
-            assert sorted(d["run_number"] for d in docs if d["prompt"] == p and d["engine"] == e) == [1, 2, 3]
-    by = {d["engine"]: d for d in docs if d["run_number"] == 1 and d["prompt"] == "best bookkeeping 0"}
+    assert {d["run_number"] for d in docs} == {1} and all(d["month_start"] == MONTH and d["week_start"] == MONTH for d in docs)
+    by = {d["engine"]: d for d in docs if d["prompt"] == "best bookkeeping 0"}
     # 6.2 session mode and location
     assert by["chatgpt"]["session_mode"] == "api_logged_out" and by["google_aio"]["session_mode"] == "serp_api"
     assert by["chatgpt"]["location"] == "India" and by["chatgpt"]["location_code"] == "IN"
@@ -162,13 +221,137 @@ def test_three_runs_per_prompt_engine_with_mode_location_web_search_and_full_tex
     assert by["claude"]["brands_status"] == "ok" and by["claude"]["mentioned"] is True
     assert any(LONG_TAIL[:50] in p and "Also Runs Example" in p for p in claude.prompts)
     assert by["claude"]["competitors_mentioned"] == ["Rival Books"]
-    # A second call in the same week asks nothing again.
+    plan = col("ve_llm_month_plans").find_one({"site_id": SID})
+    assert plan["month"] == "2027-03" and plan["runs_planned"] == 3 and len(plan["prompt_ids"]) == 2
+    assert [x["run_number"] for x in plan["passes"]] == [1] and plan["budget"]["left_for_ai"] > 0
+
+    # A second job in the same week asks nothing again.
     n_calls = len(fake.calls)
-    assert llm_runs.run(SITE, 1, ObjectId())["runs"] == 0 and len(fake.calls) == n_calls
-    # A missing run number (job died part way) is filled, and only that one.
-    col("ve_platform_runs").delete_many({"site_id": SID, "run_number": 3, "engine": "claude"})
+    _clock(monkeypatch, WEEK1 + timedelta(days=2))
     again = llm_runs.run(SITE, 1, ObjectId())
-    assert again["runs"] == 2 and {d["run_number"] for d in col("ve_platform_runs").find({"site_id": SID, "engine": "claude"})} == {1, 2, 3}
+    assert again["runs"] == 0 and len(fake.calls) == n_calls and "Run 1 of 3" in again["note"] and not DASH.search(again["note"])
+
+    # Weeks 2 and 3: one new pass each, run 2 then run 3, on the same prompts.
+    for week, k in ((1, 2), (2, 3)):
+        _clock(monkeypatch, WEEK1 + timedelta(days=7 * week))
+        out = llm_runs.run(SITE, 1, ObjectId())
+        assert out["runs"] == 2 * len(engines) and out["run_number"] == k and out["passes_done"] == k
+        new = list(col("ve_platform_runs").find({"site_id": SID, "run_number": k}))
+        assert all(d["month_start"] == MONTH and d["week_start"] == MONTH + timedelta(days=7 * week) for d in new)
+    for p in ("best bookkeeping 0", "best bookkeeping 1"):
+        for e in engines:
+            assert sorted(d["run_number"] for d in col("ve_platform_runs").find({"site_id": SID, "prompt": p, "engine": e})) == [1, 2, 3]
+
+    # Week 4: the month's 3 runs are done; no AI engine is asked, the cached runs are used.
+    n_calls = len(fake.calls)
+    _clock(monkeypatch, WEEK1 + timedelta(days=21))
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["runs"] == 0 and out["cached"] is True and len(fake.calls) == n_calls
+    assert "3 runs per prompt are done" in out["note"] and "2027-04-01" in out["note"] and not DASH.search(out["note"])
+
+    # Next month: a new plan and run 1 again.
+    _clock(monkeypatch, datetime(2027, 4, 5, 9, tzinfo=timezone.utc))
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["run_number"] == 1 and out["period"] == "2027-04" and out["runs"] == 2 * len(engines)
+    assert col("ve_llm_month_plans").count_documents({"site_id": SID}) == 2
+
+
+def test_retry_fills_only_the_current_pass(db, monkeypatch):
+    fake = FakeDfs()
+    _setup(monkeypatch, fake)
+    _clock(monkeypatch, WEEK1)
+    llm_runs.run(SITE, 1, ObjectId())
+    _clock(monkeypatch, WEEK1 + timedelta(days=7))
+    llm_runs.run(SITE, 1, ObjectId())
+    # The job died part way through run 2 (claude) and run 1 lost a row too.
+    col("ve_platform_runs").delete_many({"site_id": SID, "run_number": 2, "engine": "claude"})
+    col("ve_platform_runs").delete_many({"site_id": SID, "run_number": 1, "engine": "perplexity", "prompt": "best bookkeeping 0"})
+    n_calls = len(fake.calls)
+    _clock(monkeypatch, WEEK1 + timedelta(days=8))  # retried the next day: same pass
+    again = llm_runs.run(SITE, 1, ObjectId())
+    assert again["runs"] == 2 and again["run_number"] == 2 and len(fake.calls) == n_calls + 2
+    assert all("claude" in ep for ep, _ in fake.calls[n_calls:])
+    assert {d["run_number"] for d in col("ve_platform_runs").find({"site_id": SID, "engine": "claude"})} == {1, 2}
+    # the gap in an earlier pass is not refilled; that pair is reported as k of 2
+    assert col("ve_platform_runs").count_documents({"site_id": SID, "engine": "perplexity", "prompt": "best bookkeeping 0", "run_number": 1}) == 0
+    assert col("ve_platform_runs").count_documents({"site_id": SID, "run_number": 3}) == 0
+
+
+def test_month_prompt_list_is_fixed_after_run_one(db, monkeypatch):
+    fake = FakeDfs()
+    _setup(monkeypatch, fake, prompts=8)
+    per3 = sum(v[2] for v in llm_runs.ALL_ENGINES.values()) * 3
+    _budget(monkeypatch, left=per3 * 6 + _reserve() + 0.01)  # 6 of 8 prompts fit 3 runs
+    _clock(monkeypatch, WEEK1)
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["prompts"] == 6 and "6 of 8 prompts run this month" in out["note"]
+    first = {d["prompt"] for d in col("ve_platform_runs").find({"site_id": SID, "run_number": 1})}
+    assert len(first) == 6
+    # Money changes later in the month (more, or less): runs 2 and 3 still ask the same 6 prompts.
+    _budget(monkeypatch, left=1000.0)
+    _clock(monkeypatch, WEEK1 + timedelta(days=7))
+    llm_runs.run(SITE, 1, ObjectId())
+    _budget(monkeypatch, left=per3 / 3 * 6 + _reserve(WEEK1 + timedelta(days=14)) + 0.01)  # just enough for run 3 of the 6
+    _clock(monkeypatch, WEEK1 + timedelta(days=14))
+    llm_runs.run(SITE, 1, ObjectId())
+    for k in (2, 3):
+        assert {d["prompt"] for d in col("ve_platform_runs").find({"site_id": SID, "run_number": k})} == first
+    assert col("ve_llm_month_plans").count_documents({"site_id": SID}) == 1
+
+
+def test_pass_never_spends_the_weekly_analysis_reserve(db, monkeypatch):
+    """The plan is sized on estimates. When the money left after the analysis reserve no longer
+    covers a pass (real charges ran above the estimates), the pass is cut to whole prompts and says so."""
+    fake = FakeDfs()
+    _setup(monkeypatch, fake, prompts=4)
+    one = sum(v[2] for v in llm_runs.ALL_ENGINES.values())
+    _clock(monkeypatch, WEEK1)
+    llm_runs.run(SITE, 1, ObjectId())  # run 1 on all 4 prompts (plenty of money)
+    later = WEEK1 + timedelta(days=7)
+    _budget(monkeypatch, left=one * 2.5 + _reserve(later))  # only 2 whole prompts fit before the reserve
+    _clock(monkeypatch, later)
+    n_calls = len(fake.calls)
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["run_number"] == 2 and out["runs"] == 2 * len(llm_runs.ALL_ENGINES)
+    assert len(fake.calls) == n_calls + 2 * len(llm_runs.ALL_ENGINES)
+    assert "Run 2 asked 2 of 4 prompts" in out["note"] and not DASH.search(out["note"])
+    # No money at all past the reserve: nothing is asked, the pass is not marked started.
+    _budget(monkeypatch, left=_reserve(later + timedelta(days=7)))
+    _clock(monkeypatch, later + timedelta(days=7))
+    n_calls = len(fake.calls)
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["runs"] == 0 and len(fake.calls) == n_calls and "Run 3 asked 0 of 4 prompts" in out["note"]
+    assert [x["run_number"] for x in col("ve_llm_month_plans").find_one({"site_id": SID})["passes"]] == [1, 2]
+
+
+def test_ai_cost_ratio_reads_real_charges_against_estimates(db):
+    host = "ratio.example"
+    col("ve_cost_ledger").delete_many({"host": host})
+    try:
+        assert llm_runs.ai_cost_ratio(host) == 1.0
+        now = datetime.now(timezone.utc)
+        ep = "ai_optimization/claude/llm_responses/live"
+        col("ve_cost_ledger").insert_many([
+            {"host": host, "provider": "dataforseo", "usd": llm_runs.ENGINES["claude"][2] * 1.5, "endpoint": ep, "at": now},
+            {"host": host, "provider": "dataforseo", "usd": 5.0, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": now}])
+        assert abs(llm_runs.ai_cost_ratio(host) - 1.5) < 1e-9
+    finally:
+        col("ve_cost_ledger").delete_many({"host": host})
+
+
+def test_later_passes_keep_the_engines_run_one_was_planned_for(db, monkeypatch):
+    fake = FakeDfs()
+    _setup(monkeypatch, fake)
+    col("ve_keyword_sets").update_one({"site_id": SID}, {"$set": {"locations": []}})  # no search location at run 1
+    _clock(monkeypatch, WEEK1)
+    first = llm_runs.run(SITE, 1, ObjectId())
+    assert first["run_number"] == 1 and not any(ep.startswith("serp/") for ep, _ in fake.calls)
+    col("ve_keyword_sets").update_one({"site_id": SID}, {"$set": {"locations": ["India"]}})  # known from week 2
+    _clock(monkeypatch, WEEK1 + timedelta(days=7))
+    n_calls = len(fake.calls)
+    out = llm_runs.run(SITE, 1, ObjectId())
+    assert out["run_number"] == 2 and not any(ep.startswith("serp/") for ep, _ in fake.calls[n_calls:])
+    assert {d["engine"] for d in col("ve_platform_runs").find({"site_id": SID, "run_number": 2})} == set(llm_runs.ENGINES)
 
 
 def test_refused_country_runs_again_without_location_and_says_so(db, monkeypatch):
@@ -211,9 +394,9 @@ def test_country_iso():
     assert llm_runs.country_iso("India") == "IN" and llm_runs.country_iso("Atlantis") is None and llm_runs.country_iso(None) is None
 
 
-# ---------------- 6.1 and 6.8 in the weekly report ----------------
+# ---------------- 6.1 and 6.8 in the weekly report (the month's runs) ----------------
 
-def _report_runs(ws):
+def _report_runs(ws, month=None):
     pid = ObjectId()
     docs = []
     # chatgpt: cited in 2 of 3 runs, mentioned in 3 of 3; rival named in run 1
@@ -229,7 +412,8 @@ def _report_runs(ws):
     out = []
     for d in docs:
         out.append({"site_id": SID, "prompt_set_version": 1, "prompt_id": pid, "prompt_code": "P01", "prompt": "best bookkeeping 0",
-                    "week_start": ws, "captured_at": ws + timedelta(hours=1), "has_answer": True, "brands_named": [], **d})
+                    "week_start": ws, "captured_at": ws + timedelta(hours=1), "has_answer": True, "brands_named": [],
+                    **({"month_start": month} if month else {}), **d})
     col("ve_platform_runs").insert_many(out)
 
 
@@ -240,7 +424,9 @@ def test_measure_counts_all_runs_k_of_n_and_sov_by_engine(db, monkeypatch):
     col("ve_business_profiles").insert_one({"site_id": SID, "version": 1,
                                             "competitors": [{"name": "Rival Books", "domain": "rivalbooks.com"}, {"name": "Quiet Co"}]})
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
-    _report_runs(llm_runs.week_start())
+    _clock(monkeypatch, WEEK1 + timedelta(days=15))
+    # the three passes came in three different weeks of the month; all of them count
+    _report_runs(MONTH, month=MONTH)
     measure.build(SITE)
     w = col("ve_weekly_reports").find_one({"site_id": SID})
     assert w["runs"] == 6  # 3 chatgpt + 3 claude; the repeated run 2 is not double counted
@@ -255,6 +441,39 @@ def test_measure_counts_all_runs_k_of_n_and_sov_by_engine(db, monkeypatch):
     assert s["claude"]["brand_mentions"] == 1 and s["claude"]["total_mentions"] == 4 and s["claude"]["sov"] == 0.25
     assert s["claude"]["competitor_mentions"] == {"Rival Books": 3, "Quiet Co": 0}
     assert w["runs_per_prompt_max"] == 3 and "2 of 3" in w["rate_method"] and not DASH.search(w["rate_method"])
+    ap = w["ai_period"]
+    assert ap["period"] == "2027-03" and ap["runs_complete"] == "3 of 3" and ap["passes_done"] == 3
+    assert ap["fallback_previous_month"] is False and ap["cached"] is True  # nothing new came in this week
+
+
+def test_measure_uses_the_current_month_else_the_previous_one(db, monkeypatch):
+    col("plugin_sites").insert_one(SITE)
+    col("ve_prompt_sets").insert_one({"site_id": SID, "version": 1, "status": "active"})
+    col("ve_prompts").insert_one({"site_id": SID, "prompt_set_version": 1, "code": "P01", "prompt": "best bookkeeping 0"})
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
+    _clock(monkeypatch, WEEK1)
+    feb = datetime(2027, 2, 15, tzinfo=timezone.utc)
+    # older runs without month_start: the month comes from captured_at
+    _report_runs(feb)
+    measure.build(SITE)
+    w = col("ve_weekly_reports").find_one({"site_id": SID})
+    assert w["runs"] == 6 and w["ai_period"]["period"] == "2027-02" and w["ai_period"]["fallback_previous_month"] is True
+    assert w["ai_period"]["runs_complete"] == "3 of 3" and w["ai_period"]["cached"] is True
+    # run 1 of March arrives: the report switches to March, 1 of 3 passes
+    col("ve_platform_runs").insert_one({"site_id": SID, "prompt_set_version": 1, "prompt": "best bookkeeping 0", "engine": "chatgpt",
+                                        "run_number": 1, "week_start": MONTH, "month_start": MONTH, "captured_at": WEEK1,
+                                        "has_answer": True, "cited": True, "mentioned": True, "brands_named": []})
+    col("ve_llm_month_plans").insert_one({"site_id": SID, "month_start": MONTH, "prompt_set_version": 1, "runs_planned": 3, "prompt_ids": []})
+    measure.build(SITE)
+    w = col("ve_weekly_reports").find_one({"site_id": SID})
+    assert w["runs"] == 1 and w["citation_rate"] == 1.0 and w["ai_period"]["period"] == "2027-03"
+    assert w["ai_period"]["runs_complete"] == "1 of 3" and w["ai_period"]["fallback_previous_month"] is False
+    assert w["ai_period"]["cached"] is False
+    # UI spot checks (no week_start, no month_start) never count
+    col("ve_platform_runs").insert_one({"site_id": SID, "prompt": "best bookkeeping 0", "engine": "chatgpt_ui", "week_start": None,
+                                        "month_start": None, "month": "2027-03", "captured_at": WEEK1, "has_answer": True, "cited": False})
+    measure.build(SITE)
+    assert col("ve_weekly_reports").find_one({"site_id": SID})["runs"] == 1
 
 
 def test_sov_without_competitors_is_null_with_reason():
@@ -285,10 +504,10 @@ def test_baseline_keeps_runs_two_and_three(db):
     col("ve_keyword_sets").insert_one({"site_id": SID, "version": 1, "locations": ["India"], "items": []})
     col("ve_prompt_sets").insert_one({"site_id": SID, "version": 1, "status": "active"})
     pid = col("ve_prompts").insert_one({"site_id": SID, "prompt_set_version": 1, "prompt": "q one", "prompt_id": "p_1"}).inserted_id
-    ws = llm_runs.week_start() - timedelta(days=7)
     col("ve_platform_runs").insert_many([
-        {"site_id": SID, "prompt_set_version": 1, "prompt_id": pid, "prompt": "q one", "engine": e, "week_start": ws, "run_number": k,
-         "captured_at": ws + timedelta(hours=k), "has_answer": True, "cited": k < 3, "mentioned": k == 1}
+        {"site_id": SID, "prompt_set_version": 1, "prompt_id": pid, "prompt": "q one", "engine": e, "run_number": k,
+         "week_start": MONTH + timedelta(days=7 * (k - 1)), "month_start": MONTH,
+         "captured_at": MONTH + timedelta(days=7 * (k - 1), hours=1), "has_answer": True, "cited": k < 3, "mentioned": k == 1}
         for e in ("chatgpt",) for k in (1, 2, 3)])
     try:
         target.freeze_baseline(SID)
@@ -332,22 +551,24 @@ class _Resp:
 
 def test_fifty_prompt_site_three_runs_never_exceeds_the_monthly_cap(db, monkeypatch):
     """Real budget and ledger, fake HTTP that charges each call's estimate, the 4 worker
-    threads as in production. Five weekly jobs in one month on a 50 prompt site stay under USD 10."""
+    threads as in production. Five weekly geo jobs in one month on a 50 prompt site: three
+    passes on one fixed prompt list, then two weeks with no AI call, all under USD 10 with the
+    weekly analysis reserve still free."""
     import threading
     import time
-    from datetime import datetime, timezone
     host = "cap-sim.example"
     site = {**SITE, "host": host}
     col("ve_cost_ledger").delete_many({"host": host})
     col("ve_cost_caps").delete_many({"host": host})
     est = {**{f"ai_optimization/{v[0]}/llm_responses/live": v[2] for v in llm_runs.ENGINES.values()},
            **{v[0]: v[2] for v in llm_runs.SERP_ENGINES.values()}}
-    lock, peak, live = threading.Lock(), [0], [0]
+    lock, peak, live, calls = threading.Lock(), [0], [0], [0]
 
     def fake_post(url, json=None, **k):
         ep = url.split("/v3/", 1)[1]
         with lock:
             live[0] += 1
+            calls[0] += 1
             peak[0] = max(peak[0], live[0])
         time.sleep(0.01)
         with lock:
@@ -362,23 +583,25 @@ def test_fifty_prompt_site_three_runs_never_exceeds_the_monthly_cap(db, monkeypa
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
     monkeypatch.setattr(dataforseo.httpx, "post", fake_post)
     try:
-        spent_by_week = []
+        spent_by_week, prompts_by_pass = [], {}
         for wk in range(5):
-            ws = datetime(2026, 1, 5, tzinfo=timezone.utc) + timedelta(days=7 * wk)
-            monkeypatch.setattr(llm_runs, "week_start", lambda d=None, ws=ws: ws)
+            _clock(monkeypatch, WEEK1 + timedelta(days=7 * wk))
+            before = calls[0]
             out = llm_runs.run(site, 1, ObjectId())
             spent_by_week.append(budget.get_budget(host)["spent"])
             if wk == 0:
                 assert out["runs_per_prompt"] == 3 and 0 < out["prompts"] < 50 and "of 50 prompts" in out["note"]
-                runs = list(col("ve_platform_runs").find({"site_id": SID, "week_start": ws}))
-                assert len(runs) == out["prompts"] * len(llm_runs.ALL_ENGINES) * 3
-        assert spent_by_week[-1] <= budget.get_budget(host)["cap"] == config.DEFAULT_CAP_USD
-        # the last week may use what is left; then nothing more goes out
-        col("ve_cost_caps").insert_one({"host": host, "provider": "dataforseo", "cost_cap_usd": spent_by_week[-1] + 0.3})
-        ws = datetime(2026, 2, 9, tzinfo=timezone.utc)
-        monkeypatch.setattr(llm_runs, "week_start", lambda d=None: ws)
-        llm_runs.run(site, 1, ObjectId())
-        assert budget.get_budget(host)["spent"] <= spent_by_week[-1] + 0.3 + 1e-9
+            if wk < 3:
+                runs = list(col("ve_platform_runs").find({"site_id": SID, "run_number": wk + 1}))
+                assert len(runs) == out["prompts"] * len(llm_runs.ALL_ENGINES) and out["run_number"] == wk + 1
+                prompts_by_pass[wk + 1] = {r["prompt"] for r in runs}
+            else:
+                assert calls[0] == before and out["runs"] == 0 and out["cached"] is True
+        assert prompts_by_pass[1] == prompts_by_pass[2] == prompts_by_pass[3]
+        cap = budget.get_budget(host)["cap"]
+        assert cap == config.DEFAULT_CAP_USD
+        # the AI runs leave the weekly analysis reserve unspent
+        assert spent_by_week[-1] <= cap - llm_runs.OTHER_WEEKLY_FLOOR_USD * llm_runs.weeks_left_after(WEEK1) + 1e-9
         assert peak[0] >= 1
     finally:
         col("ve_cost_ledger").delete_many({"host": host})

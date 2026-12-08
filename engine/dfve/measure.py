@@ -1,6 +1,6 @@
 """F: the weekly report and the two scores (SEO and GEO, 0 to 100).
 
-Every number comes from stored data of that week: AI answer runs, the latest
+Every number comes from stored data: the current month's AI answer runs, the latest
 crawl findings, Search Console, GA4 and the keyword shortlist. A part of a
 score with no data is left out (and named in `missing`), never guessed; the
 other parts are re-weighted so the score stays on 0 to 100.
@@ -18,9 +18,14 @@ GEO score (how close the site is to being cited by AI answers):
                   where pages ask questions (for AI extraction only: FAQ rich results
                   left Google for most sites on 7 May 2026), question searches answered
 
-AI answer runs (spec decision 2): every prompt runs up to 3 times per engine per
-week, and every run counts. Citation and mention rates are run rates: cited runs
-divided by answered runs, over all runs of the week. Per prompt and engine the
+AI answer runs (spec decision 2, per month since the owner decision of 2026-12-08):
+every prompt runs up to 3 times per engine per calendar month (one pass a week), and
+every run counts. The AI parts of the report read the current month's runs cached
+in the database; when the current month has none yet, the previous month's runs are
+used and labelled with that period. ai_period says which month, how many of its
+passes are done ("runs_complete", k of 3) and whether no new run came in this week
+("cached"). Citation and mention rates are run rates: cited runs divided by answered
+runs, over all runs of the month. Per prompt and engine the
 report stores "k of n" (cited_runs, mentioned_runs, runs) and labels the prompt
 cited or mentioned only by majority (more than half of its answered runs, so 2
 of 3). Both read the same runs, so a prompt cited in 2 of 3 runs adds 2/3 to the
@@ -28,14 +33,15 @@ rate and counts as cited in the per prompt view.
 
 Share of voice per engine: this site's mentions divided by all tracked brand
 mentions (this site plus the competitors in the business profile) over that
-engine's answered runs this week. A run counts once per brand it names."""
+engine's answered runs of the month. A run counts once per brand it names."""
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import ruleset
 from .db import col
+from . import llm_runs
 from .llm_runs import week_start
 
 TECH = {"Technical", "Indexing", "Links"}
@@ -58,11 +64,12 @@ def build(site: dict) -> dict:
     now = datetime.now(timezone.utc)
     missing = []
 
-    # AI answers this week (current prompt set).
+    # AI answers of the current month (current prompt set), else of the previous month.
     ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
     texts = [p["prompt"] for p in col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"prompt": 1})] if ps else []
+    ai_period = ai_month(site_id, texts, ps["version"] if ps else None, ws)
     runs, seen = [], set()
-    for r in col("ve_platform_runs").find({"site_id": site_id, "week_start": ws, "prompt": {"$in": texts}}, {"answer": 0}).sort("captured_at", -1):
+    for r in ai_period.pop("_runs"):
         # Every run number counts; only a repeat of the same run number (a retried job) is dropped. Older runs have no number: run 1.
         k = (r["prompt"].lower(), r["engine"], r.get("run_number") or 1)
         if k not in seen:
@@ -115,7 +122,7 @@ def build(site: dict) -> dict:
     sov_by_engine = engine_sov(runs, [n for n, _ in comp_terms], comp_terms)
     brand_failed = sum(1 for r in runs if r.get("brands_status") == "failed")
     if not n:
-        missing.append("AI answers (no runs this week)")
+        missing.append("AI answers (no runs this month or last month)")
 
     # Latest crawl findings.
     crawl = col("ve_crawls").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
@@ -168,7 +175,7 @@ def build(site: dict) -> dict:
         "site_id": site_id, "week_start": ws, "created_at": now, "prompt_set_version": ps["version"] if ps else None,
         "runs": n, "runs_checked": checked, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
         "share_of_voice": round(sov, 4) if sov is not None else None, "engines": per_engine, "top_brands": top_brands, "tracked_competitors": tracked,
-        "sov_by_engine": sov_by_engine, "per_prompt": pp_list, "rate_method": RATE_METHOD,
+        "sov_by_engine": sov_by_engine, "per_prompt": pp_list, "rate_method": RATE_METHOD, "ai_period": ai_period,
         "runs_per_prompt_max": max((r.get("run_number") or 1 for r in runs), default=None), "brand_extraction_failed_runs": brand_failed,
         "avg_rank": avg_rank, "keywords_ranked": len(ranked), "keywords_total": len((kw or {}).get("items") or []),
         "gsc_clicks": ((gsc or {}).get("totals") or {}).get("clicks"), "gsc_impressions": ((gsc or {}).get("totals") or {}).get("impressions"),
@@ -192,8 +199,35 @@ def build(site: dict) -> dict:
     return out
 
 
-RATE_METHOD = ("citation_rate and mention_rate are cited (or mentioned) runs divided by answered runs, all runs of the week; "
+RATE_METHOD = ("citation_rate and mention_rate are cited (or mentioned) runs divided by answered runs, all runs of the month (up to 3 per prompt and engine); "
                "per prompt and engine, cited or mentioned means more than half of its answered runs (2 of 3)")
+
+
+def ai_month(site_id: str, texts: list[str], prompt_set_version, ws) -> dict:
+    """The month whose AI runs the report uses: the current month, else the previous one when the
+    current month has no runs yet. {month_start, period, passes_done, runs_planned, runs_complete,
+    cached, fallback_previous_month, _runs (newest first)}."""
+    cur = llm_runs.month_start()
+    m, rows = cur, []
+    for m in (cur, llm_runs.month_start(cur - timedelta(days=1))):
+        rows = list(col("ve_platform_runs").find({"site_id": site_id, "prompt": {"$in": texts}, **llm_runs.month_query(m)},
+                                                 {"answer": 0}).sort("captured_at", -1)) if texts else []
+        if rows:
+            break
+    if not rows:
+        m = cur
+    plan = col(llm_runs.MONTH_PLANS).find_one({"site_id": site_id, "month_start": m, "prompt_set_version": prompt_set_version}) \
+        if prompt_set_version is not None else None
+    planned = int(plan["runs_planned"]) if plan and plan.get("runs_planned") else llm_runs.RUNS_PER_MONTH
+    done = max((r.get("run_number") or 1 for r in rows if r.get("engine") in llm_runs.ALL_ENGINES), default=0)
+
+    def aware(d):
+        return d if d is None or d.tzinfo else d.replace(tzinfo=timezone.utc)
+    return {"month_start": m, "period": llm_runs.month_label(m), "passes_done": done, "runs_planned": planned,
+            "runs_complete": f"{done} of {planned}", "fallback_previous_month": bool(rows) and m != cur,
+            # cached: no AI run came in this week, so the numbers are the month's runs stored earlier
+            "cached": bool(rows) and not any(aware(r.get("captured_at")) and aware(r["captured_at"]) >= ws for r in rows),
+            "_runs": rows}
 
 
 def majority(k: int, n: int) -> bool | None:

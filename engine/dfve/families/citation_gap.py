@@ -1,4 +1,4 @@
-"""Citation gap (TODO 5.9): for each prompt in the newest week of AI answer runs
+"""Citation gap (TODO 5.9): for each prompt in the newest month of AI answer runs
 where this site was not cited, which sources the engines cited instead (domain,
 URL, which engines), what kind of source won (competitor, directory, review
 site, media, forum, wiki, official, social, other), and which fact or format
@@ -116,7 +116,7 @@ def prompt_key(run: dict, idx: tuple[dict, dict]) -> tuple[str, dict | None]:
 
 
 def merge_engine_runs(runs: list[dict]) -> dict:
-    """One record for all of an engine's runs of a prompt this week (spec decision 2: up to 3).
+    """One record for all of an engine's runs of a prompt this month (spec decision 2: up to 3 a month).
     The newest run gives the base fields; cited URLs, source names and brands are the union over
     runs; the answer is every answered run's text; cited and mentioned are by majority of the
     answered runs (2 of 3), with the counts kept as cited_runs, mentioned_runs and answered_runs."""
@@ -333,6 +333,7 @@ def evaluate(ctx: dict):
         types = Counter(classify(d["domain"], th, comp, brands)[0] for d in doms)
         metrics = {
             "prompt": g["text"], "prompt_id": pid, "prompt_code": (g["prompt"] or {}).get("code") or missing[0].get("prompt_code"),
+            "month_start": ctx.get("platform_runs_month", ctx.get("platform_runs_week")),
             "week_start": ctx.get("platform_runs_week"), "target_url": url, "target_action": action if tgt else None,
             "engines_answered": [r["engine"] for r in answered], "engines_citing_site": cited_by,
             "runs_by_engine": {r["engine"]: {"cited_runs": r.get("cited_runs"), "answered_runs": r.get("answered_runs"),
@@ -357,7 +358,7 @@ def evaluate(ctx: dict):
             data_missing=data_missing, prompt=g["text"], missing_count=len(missing), answered_count=len(answered),
             top_domain=top["domain"], top_type=top_type.replace("_", " "), top_engines=len(top["engines"]), top_url=top["url"],
             other_domains=", ".join(d["domain"] for d in doms[1:4]) or "no other source", won=won_text, add=add, target_text=target_text)
-        # One rec per prompt: the target page (it lags one geo run) and the winning source change week to week,
+        # One rec per prompt: the target page (it lags one geo run) and the winning source change month to month,
         # so they describe the rec but are not its identity (analyze refreshes them on the open rec).
         f["key_ignores"] = ["url", "query", "competitor_source"]
         findings.append(f)
@@ -365,12 +366,12 @@ def evaluate(ctx: dict):
         notes.append(f"{no_sources} prompt(s) where this site was not cited had no other cited source to compare.")
     if "targets" in (ctx.get("missing") or []):
         notes.append("No targets yet, so citation gap recommendations have no target page.")
-    # A prompt that was not run this week (monthly limit) says nothing about its gap, so open recs
-    # are resolved only when every prompt of the set has answers this week.
+    # A prompt that was not run this month (monthly limit) says nothing about its gap, so open recs
+    # are resolved only when every prompt of the set has answers this month.
     idx = prompt_index(ctx)
     set_ids = {str(p.get("prompt_id") or p["_id"]) for p in idx[0].values()}
     not_run = set_ids - set(groups)
     if not_run:
-        notes.append(f"{len(not_run)} prompt(s) had no AI answer runs this week, so no citation gap recommendation was resolved.")
+        notes.append(f"{len(not_run)} prompt(s) had no AI answer runs this month, so no citation gap recommendation was resolved.")
         return {"findings": findings, "checked": [], "notes": notes}
     return {"findings": findings, "checked": None, "notes": notes}

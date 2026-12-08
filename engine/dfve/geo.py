@@ -1,7 +1,9 @@
 """The "geo" job, queued automatically after every analysis (so on connect and
 every week): B9 keyword shortlist, B10 prompt set (made once, then kept fixed
-so weeks compare like with like), C3 AI answer runs on ChatGPT, Claude, Gemini
-and Perplexity, and F the weekly report with the SEO and GEO scores."""
+so weeks compare like with like), 6.5 LLM Mentions (once a month), C3 AI answer
+runs on ChatGPT, Claude, Gemini, Perplexity and Google AI (3 runs per prompt per
+engine per month, one pass per weekly job), and F the weekly report with the SEO
+and GEO scores (AI parts from the current month's runs)."""
 from __future__ import annotations
 
 import logging
@@ -55,15 +57,8 @@ def run(job: dict, lease) -> dict:
             logging.getLogger("dfve").error("targets failed: %s", traceback.format_exc())
             notes.append(f"Targets were not built: {type(e).__name__}.")
 
-    # C3: this week's AI answers.
-    runs = None
-    if ps:
-        lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini, Perplexity and Google AI")
-        runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
-        if runs.get("note"):
-            notes.append(runs["note"])
-
-    # 6.5: LLM Mentions for the brand and tracked competitors, once a week, inside the monthly limit.
+    # 6.5: LLM Mentions for the brand and tracked competitors, once a month, inside the monthly limit.
+    # Run before the AI answers so the month's AI run plan is sized on the money left after it.
     mentions = None
     lease.progress("llm_mentions", "counting AI mentions of the brand and competitors")
     try:
@@ -74,10 +69,19 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("llm mentions failed: %s", traceback.format_exc())
         notes.append(f"LLM mentions were not checked: {type(e).__name__}.")
 
+    # C3: AI answers, 3 runs per prompt per engine per month, at most one pass per weekly job;
+    # once the month's runs are done the stored runs are used and no engine is asked.
+    runs = None
+    if ps:
+        lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini, Perplexity and Google AI")
+        runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
+        if runs.get("note"):
+            notes.append(runs["note"])
+
     # F: weekly report and scores.
     lease.progress("measure", "weekly report")
     report = measure.build(site)
-    # Baseline: frozen once per keyword and prompt set version, after this week's runs exist.
+    # Baseline: frozen once per keyword and prompt set version, from the first complete month of AI runs.
     baseline = None
     try:
         baseline = target.freeze_baseline(site_id)

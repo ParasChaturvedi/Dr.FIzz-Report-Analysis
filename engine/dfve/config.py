@@ -61,7 +61,7 @@ RANK_BATCH_SIZE = max(1, int(os.environ.get("DFVE_RANK_BATCH_SIZE", "10")))
 RANK_BATCH_PAUSE_SECONDS = float(os.environ.get("DFVE_RANK_BATCH_PAUSE_SECONDS", "60"))
 RANK_TIMEOUT_SECONDS = float(os.environ.get("DFVE_RANK_TIMEOUT_SECONDS", "40"))
 
-# 6.6 Copilot weekly runs and 6.7 monthly UI spot checks through the VPS browser
+# 6.6 Copilot monthly runs and 6.7 monthly UI spot checks through the VPS browser
 # collector (scripts/dfve-ui-collect.mjs, the GEO worker's collector). Off unless a
 # collector (command or URL) AND DFVE_UI_ENGINES are set.
 UI_COLLECTOR_CMD = os.environ.get("DFVE_UI_COLLECTOR_CMD", "").strip()
@@ -71,6 +71,6 @@ UI_COLLECTOR_CWD = os.environ.get("DFVE_UI_COLLECTOR_CWD", "").strip()
 UI_ENGINES = {e.strip().lower() for e in os.environ.get("DFVE_UI_ENGINES", "").split(",") if e.strip()}
 UI_PROMPT_TIMEOUT_SECONDS = int(os.environ.get("DFVE_UI_PROMPT_TIMEOUT_SECONDS", "150"))
 UI_SPOT_PROMPTS = max(1, int(os.environ.get("DFVE_UI_SPOT_PROMPTS", "5")))
-# Copilot passes per prompt per week (spec decision 2: 1 or 3); 0 prompts cap = whole set.
+# Copilot passes per prompt per month (spec decision 2: 1 or 3); 0 prompts cap = whole set.
 UI_COPILOT_RUNS = min(3, max(1, int(os.environ.get("DFVE_UI_COPILOT_RUNS", "1"))))
 UI_COPILOT_MAX_PROMPTS = max(0, int(os.environ.get("DFVE_UI_COPILOT_MAX_PROMPTS", "0")))

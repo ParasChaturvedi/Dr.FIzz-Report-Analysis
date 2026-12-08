@@ -113,15 +113,19 @@ def _latest_targets(site_id: str) -> tuple[list, object]:
 
 
 def _latest_runs(site_id: str, prompt_set_version) -> tuple[list, object]:
-    """AI answer runs of the newest week that has any (current prompt set when known)."""
+    """AI answer runs of the newest calendar month that has any (current prompt set when known),
+    newest first, and that month's first day. AI runs are 3 per prompt per engine per month,
+    so the month is the period every family reads."""
     from ..db import col
-    q = {"site_id": site_id}
+    from .. import llm_runs
+    q = {"site_id": site_id, "week_start": {"$ne": None}}  # UI spot checks carry no week_start: never a measure
     if prompt_set_version is not None:
         q["prompt_set_version"] = prompt_set_version
-    last = col("ve_platform_runs").find_one(q, {"week_start": 1}, sort=[("week_start", -1)])
-    if not last:
+    last = col("ve_platform_runs").find_one(q, {"month_start": 1, "week_start": 1, "captured_at": 1}, sort=[("captured_at", -1)])
+    month = llm_runs.run_month(last) if last else None
+    if month is None:
         return [], None
-    return list(col("ve_platform_runs").find({**q, "week_start": last["week_start"]}).sort("captured_at", -1)), last["week_start"]
+    return list(col("ve_platform_runs").find({**q, **llm_runs.month_query(month)}).sort("captured_at", -1)), month
 
 
 _UNSET = object()
@@ -142,7 +146,7 @@ def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNS
     ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}).sort("code", 1)) if ps else []
     targets, targets_run_id = _latest_targets(site_id)
-    runs, runs_week = _latest_runs(site_id, ps["version"] if ps else None)
+    runs, runs_month = _latest_runs(site_id, ps["version"] if ps else None)
     gsc = _latest_snapshot("ve_gsc_snapshots", site_id) if gsc is _UNSET else gsc
     ga4 = _latest_snapshot("ve_ga4_snapshots", site_id) if ga4 is _UNSET else ga4
     bing = _latest_snapshot("ve_bing_snapshots", site_id) if bing is _UNSET else bing
@@ -169,7 +173,8 @@ def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNS
         "prompt_set": ps, "prompts": prompts,
         "gsc": gsc, "ga4": ga4, "bing": bing,
         "dfs": dfs, "ranked_keywords": ranked,
-        "platform_runs": runs, "platform_runs_week": runs_week,
+        # platform_runs_week is kept for older readers; it holds the same month start.
+        "platform_runs": runs, "platform_runs_month": runs_month, "platform_runs_week": runs_month,
         "inventory": list(inventory or []),
         "ruleset": rs, "ruleset_version": rs["version"],
         "missing": missing, "now": datetime.now(timezone.utc),
@@ -245,7 +250,7 @@ def rec_key(x: dict) -> tuple:
     """Dedupe key of a finding or recommendation. Core rules have no query/prompt/competitor, so it is (rule_id, url, None, None, None).
     Fields filled by enrich() (listed in x["enrichment"]["fields"]) are context, not identity, so they are left out of the key.
     A family may also list fields in x["key_ignores"] (any of url, query, prompt_id, competitor_source) that describe the
-    finding but are not its identity (citation_gap: one rec per prompt, whatever source wins this week)."""
+    finding but are not its identity (citation_gap: one rec per prompt, whatever source wins this month)."""
     skip = set((x.get("enrichment") or {}).get("fields") or []) | set(x.get("key_ignores") or [])
     return (x.get("rule_id"), x.get("url") if "url" not in skip else None,
             *((x.get(k) or None) if k not in skip else None for k in REC_OPTIONAL_FIELDS))

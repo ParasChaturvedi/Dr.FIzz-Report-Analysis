@@ -7,13 +7,13 @@ from bson import ObjectId
 
 from dfve import target
 from dfve.db import col
-from dfve.llm_runs import ENGINES, week_start
+from dfve.llm_runs import ENGINES, month_start, week_start
 
 SID = "engine-test-target"
 HOST = "tgt.example"
 SITE = {"site_id": SID, "host": HOST, "site_url": f"https://{HOST}/", "status": "connected"}
 COLS = ("ve_crawls", "ve_crawl_pages", "ve_keyword_sets", "ve_prompt_sets", "ve_prompts", "ve_gsc_snapshots", "ve_dfs_snapshots",
-        "ve_targets", "ve_recommendations", "ve_findings", "ve_platform_runs", "ve_baselines", "ve_rank_checks")
+        "ve_targets", "ve_recommendations", "ve_findings", "ve_platform_runs", "ve_baselines", "ve_rank_checks", "ve_llm_month_plans")
 
 
 @pytest.fixture
@@ -147,12 +147,16 @@ def test_crawl_cannibalisation_without_gsc(env):
     assert c2["method"] == "gsc_pages" and len(c2["crawl_urls"]) == 2
 
 
-def _runs(ws, prompts, engines, cited=False):
+def _runs(ms, prompts, engines, cited=False, run_numbers=(1, 2, 3)):
+    """One monthly pass per run number, a week apart, all stamped with the month."""
     docs = []
-    for p in prompts:
-        for e in engines:
-            docs.append({"site_id": SID, "prompt_set_version": 1, "prompt_id": p["_id"], "prompt": p["prompt"], "engine": e, "week_start": ws,
-                         "captured_at": ws + timedelta(hours=1), "has_answer": True, "cited": cited, "mentioned": cited})
+    for k in run_numbers:
+        at = ms + timedelta(days=7 * (k - 1), hours=1)
+        for p in prompts:
+            for e in engines:
+                docs.append({"site_id": SID, "prompt_set_version": 1, "prompt_id": p["_id"], "prompt": p["prompt"], "engine": e,
+                             "week_start": week_start(at), "month_start": ms, "run_number": k,
+                             "captured_at": at, "has_answer": True, "cited": cited, "mentioned": cited})
     col("ve_platform_runs").insert_many(docs)
 
 
@@ -160,19 +164,21 @@ def test_baseline_freeze_and_no_overwrite(env):
     kwset([kwi("seo audit"), kwi("local seo")])
     promptset([{"prompt": "q one", "prompt_id": "p_1"}, {"prompt": "q two", "prompt_id": "p_2"}])
     prompts = list(col("ve_prompts").find({"site_id": SID}))
-    w1 = week_start() - timedelta(days=14)
-    _runs(w1, prompts[:1], list(ENGINES))  # incomplete week: second prompt missing
+    m2 = month_start(month_start() - timedelta(days=1))
+    m1 = month_start(m2 - timedelta(days=1))
+    _runs(m1, prompts[:1], list(ENGINES))  # incomplete month: second prompt has only 2 of its 3 runs
+    _runs(m1, prompts[1:], list(ENGINES), run_numbers=(1, 2))
     col("ve_gsc_snapshots").insert_one({"site_id": SID, "status": "ok", "created_at": datetime.now(timezone.utc),
                                         "top_queries": [{"query": "local seo", "page": "x", "impressions": 200, "clicks": 10, "position": 11.4}]})
     r = target.freeze_baseline(SID)
-    assert r["status"] == "incomplete" and any("1 of 2 prompts not run" in m for m in r["missing"])
+    assert r["status"] == "incomplete" and any("1 of 2 planned prompts do not have all 3 runs" in m for m in r["missing"])
+    assert r["month_start"] == m1
     b = col("ve_baselines").find_one({"site_id": SID})
     kw = {k["keyword"]: k for k in b["per_keyword"]}
     assert kw["local seo"]["rank_source"] == "gsc" and kw["local seo"]["rank"] == 11 and kw["local seo"]["gsc_ctr"] == 0.05
     assert kw["seo audit"]["rank"] is None and kw["seo audit"]["rank_source"] is None  # no fake rank
-    # next week complete, and rank checker results exist: the incomplete one is retaken and becomes complete
-    w2 = w1 + timedelta(days=7)
-    _runs(w2, prompts, list(ENGINES), cited=True)
+    # next month complete (all 3 passes), and rank checker results exist: the incomplete one is retaken and becomes complete
+    _runs(m2, prompts, list(ENGINES), cited=True)
     now = datetime.now(timezone.utc)
     col("ve_rank_checks").insert_many([{"site_id": SID, "keyword": "seo audit", "location": "India", "rank": 7, "url": "u", "checked_at": now,
                                         "source": "itzfizz_rank_checker", "error": None},
@@ -181,14 +187,14 @@ def test_baseline_freeze_and_no_overwrite(env):
     r2 = target.freeze_baseline(SID)
     assert r2["status"] == "frozen" and col("ve_baselines").count_documents({"site_id": SID}) == 1
     b2 = col("ve_baselines").find_one({"site_id": SID})
-    assert b2["complete"] is True and b2["week_start"].date() == w2.date()
-    assert b2["per_engine"]["chatgpt"] == {"runs": 2, "answered": 2, "cited": 2, "mentioned": 2, "citation_rate": 1.0, "mention_rate": 1.0}
+    assert b2["complete"] is True and b2["month_start"].date() == m2.date() and b2["period"] == f"{m2.year:04d}-{m2.month:02d}"
+    assert b2["per_engine"]["chatgpt"] == {"runs": 6, "answered": 6, "cited": 6, "mentioned": 6, "citation_rate": 1.0, "mention_rate": 1.0}
     assert {(p["prompt_id"], p["engine"]) for p in b2["per_prompt"]} == {(pid, e) for pid in ("p_1", "p_2") for e in ENGINES}
     kw2 = {k["keyword"]: k for k in b2["per_keyword"]}
     assert kw2["seo audit"]["rank"] == 7 and kw2["seo audit"]["rank_source"] == "rank_checker"
     assert kw2["local seo"]["rank"] is None and kw2["local seo"]["rank_source"] == "rank_checker"
     # more runs and new ranks later never change a complete baseline
-    _runs(w2 + timedelta(days=7), prompts, list(ENGINES), cited=False)
+    _runs(month_start(), prompts, list(ENGINES), cited=False)
     col("ve_rank_checks").update_many({"site_id": SID}, {"$set": {"rank": 1}})
     assert target.freeze_baseline(SID)["status"] == "kept"
     b3 = col("ve_baselines").find_one({"site_id": SID})

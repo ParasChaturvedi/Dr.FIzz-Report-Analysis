@@ -38,6 +38,7 @@ export const VE = {
   llmMentions: "ve_llm_mentions",
   uiSpotChecks: "ve_ui_spot_checks",
   jobs: "ve_jobs",
+  monthPlans: "ve_llm_month_plans",
 };
 export const veCol = (name) => getCollection(name);
 
@@ -45,14 +46,40 @@ export const ENGINES = ["chatgpt", "gemini", "claude", "perplexity", "copilot", 
 
 const MAX_ROWS = 500;
 const MAX_PAGES = 5000;
-// Monday (UTC) of the week a run was captured in, as YYYY-MM-DD.
-function weekStart(d) {
-  const t = new Date(d);
-  const day = (t.getUTCDay() + 6) % 7;
-  t.setUTCDate(t.getUTCDate() - day);
-  return t.toISOString().slice(0, 10);
-}
 const iso = (d) => (d ? new Date(d).toISOString() : null);
+
+// AI engine runs happen 3 times per prompt per engine per calendar month (UTC),
+// owner decision 2026-12-08. The month's runs stay cached in the database.
+const RUNS_PER_MONTH = 3;
+const PASS_EVERY_DAYS = 7; // one new pass per weekly geo job (engine waits at least 6 days)
+const AI_ENGINES = new Set(["chatgpt", "claude", "gemini", "perplexity", "google_aio", "google_ai_mode"]);
+// First day of the UTC month, as YYYY-MM-01.
+function monthKey(d) {
+  const t = new Date(d);
+  return Number.isNaN(t.getTime()) ? null : `${t.toISOString().slice(0, 7)}-01`;
+}
+function prevMonthKey(k) {
+  const t = new Date(`${k}T00:00:00Z`);
+  t.setUTCMonth(t.getUTCMonth() - 1);
+  return monthKey(t);
+}
+function nextMonthKey(k) {
+  const t = new Date(`${k}T00:00:00Z`);
+  t.setUTCMonth(t.getUTCMonth() + 1);
+  return monthKey(t);
+}
+// "December 2026" for a YYYY-MM-01 key.
+function monthName(k) {
+  if (!k) return null;
+  const t = new Date(`${String(k).slice(0, 7)}-01T00:00:00Z`);
+  return Number.isNaN(t.getTime()) ? null : t.toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+}
+// Mongo filter for docs of the month starting at key k. Docs stored before
+// month_start existed count by the given date field.
+function monthFilter(k, dateField) {
+  const from = new Date(`${k}T00:00:00Z`), to = new Date(`${nextMonthKey(k)}T00:00:00Z`);
+  return { $or: [{ month_start: from }, { month_start: { $exists: false }, [dateField]: { $gte: from, $lt: to } }] };
+}
 
 async function latest(colName, siteId, sort = { created_at: -1 }) {
   const c = await veCol(colName);
@@ -97,6 +124,7 @@ async function pickBaseline(siteId, kwSet, prSet) {
   const b = docs.find((x) => cur(x) && x.complete) || docs.find(cur) || docs.find((x) => x.complete) || docs[0];
   return {
     id: String(b._id), created_at: iso(b.created_at), week_start: iso(b.week_start),
+    month_start: iso(b.month_start), period: b.period || (b.month_start ? monthKey(b.month_start).slice(0, 7) : null),
     keyword_set_version: b.keyword_set_version ?? null, prompt_set_version: b.prompt_set_version ?? null,
     is_current: cur(b), complete: b.complete === true, missing: b.missing || [], notes: b.notes || [],
     engines_expected: b.engines_expected || [], per_engine: b.per_engine || {},
@@ -215,31 +243,32 @@ export async function buildDashboard(site, key) {
   const openRecUrls = new Set(recs.map((r) => r.url).filter(Boolean));
 
   // Cited = the engine linked to this site; mentioned = it named the brand.
-  // Counted only from stored runs. Baseline = earliest week of the current
-  // prompt set, latest = most recent week.
+  // Counted only from stored runs. Baseline = earliest month of the current
+  // prompt set, latest = the current month, else the newest earlier month (cached).
   const host = bareHost(site.host || "");
   const isCited = (r) => r.cited === true || (Array.isArray(r.cited_domains) && r.cited_domains.some((d) => bareHost(d) === host));
   const isMentioned = (r) => r.mentioned === true || (r.our_position != null && r.our_position !== false);
-  const weekOf = (r) => (r.week_start ? iso(r.week_start).slice(0, 10) : r.captured_at ? weekStart(r.captured_at) : "unknown");
-  // Monthly UI spot checks (engine "<engine>_ui", no week_start) are a comparison, not a weekly measure.
+  const monthOf = (r) => (r.month_start ? monthKey(r.month_start) : r.captured_at ? monthKey(r.captured_at) : "unknown");
+  // Monthly UI spot checks (engine "<engine>_ui", no month_start) are a comparison, not a measure.
   const isSpot = (r) => r.purpose === "ui_spot_check" || /_ui$/.test(String(r.engine || ""));
   // A retried job can store the same run number twice; only the newest copy counts (runs are newest first).
   const seenRun = new Set();
-  const weeklyRuns = runs.filter((r) => {
+  const monthRuns = runs.filter((r) => {
     if (isSpot(r)) return false;
-    const k = `${weekOf(r)}|${String(r.prompt || "").toLowerCase()}|${r.engine}|${r.run_number || 1}`;
+    const k = `${monthOf(r)}|${String(r.prompt || "").toLowerCase()}|${r.engine}|${r.run_number || 1}`;
     if (seenRun.has(k)) return false;
     seenRun.add(k);
     return true;
   });
-  const weeksSeen = [...new Set(weeklyRuns.map(weekOf))].sort();
-  const baselineWeek = weeksSeen[0] || null;
-  const latestWeek = weeksSeen[weeksSeen.length - 1] || null;
+  const curMonth = monthKey(new Date());
+  const monthsSeen = [...new Set(monthRuns.map(monthOf))].filter((m) => m !== "unknown" && m <= curMonth).sort();
+  const baselineMonth = monthsSeen[0] || null;
+  const latestMonth = monthsSeen[monthsSeen.length - 1] || null;
   const tally = (wk) => {
     const out = {};
     for (const e of ENGINES) out[e] = { runs: 0, cited: 0, mentioned: 0, no_answer: 0, last_run_at: null };
-    for (const r of weeklyRuns) {
-      if (weekOf(r) !== wk) continue;
+    for (const r of monthRuns) {
+      if (monthOf(r) !== wk) continue;
       const p = out[r.engine];
       if (!p) continue;
       if (!p.last_run_at || new Date(r.captured_at) > new Date(p.last_run_at)) p.last_run_at = iso(r.captured_at);
@@ -250,12 +279,12 @@ export async function buildDashboard(site, key) {
     }
     return out;
   };
-  const perEngine = tally(baselineWeek);
-  const latestEngine = tally(latestWeek);
-  // Per prompt per engine for the latest week ("cited in 2 of 3 runs").
+  const perEngine = tally(baselineMonth);
+  const latestEngine = tally(latestMonth);
+  // Per prompt per engine for the shown month ("cited in 2 of 3 runs").
   const promptRates = {};
-  for (const r of weeklyRuns) {
-    if (weekOf(r) !== latestWeek) continue;
+  for (const r of monthRuns) {
+    if (monthOf(r) !== latestMonth) continue;
     const k = String(r.prompt_id || r.prompt || "");
     const row = (promptRates[k] ||= { prompt_id: r.prompt_id ? String(r.prompt_id) : null, prompt_code: r.prompt_code || null, prompt: r.prompt || null, engines: {} });
     const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0, no_answer: 0, run_numbers: [], errors: 0 });
@@ -282,7 +311,8 @@ export async function buildDashboard(site, key) {
   const budget = await getBudget(site.host);
   const weights = await getWeights(siteId);
   const mentions = await llmMentions(siteId);
-  const uiChecks = await uiCheckStatus(siteId, weeklyRuns, weekOf, latestWeek);
+  const uiChecks = await uiCheckStatus(siteId, monthRuns, monthOf, latestMonth);
+  const aiPeriod = await aiPeriodOf(siteId, prSet, monthRuns.filter((r) => monthOf(r) === latestMonth), latestMonth, curMonth);
 
   return {
     generated_at: new Date().toISOString(),
@@ -385,16 +415,21 @@ export async function buildDashboard(site, key) {
         prompt_set_version: lastTarget.prompt_set_version ?? null } : null,
       map_note: lastTarget ? null : "No targets yet. They are set on the next AI answer check, after the shortlist and prompt set are built.",
       baseline,
-      baseline_note: baseline ? null : "No baseline yet. It is frozen from the first full week of AI answer checks for the current keyword and prompt sets.",
+      baseline_note: baseline ? null : "No baseline yet. It is frozen from the first full month of AI answer checks (3 runs per prompt per engine) for the current keyword and prompt sets.",
       ranks,
       ranks_note: ranks.length ? null : "No rank checks yet. The Itzfizz rank checker runs weekly once it is set up on the engine.",
       engines: perEngine,
       engines_latest: latestEngine,
-      baseline_week: baselineWeek,
-      latest_week: latestWeek,
+      baseline_month: baselineMonth,
+      latest_month: latestMonth,
+      // Kept for the WordPress plugin, which still reads these; they hold the month start.
+      baseline_week: baselineMonth,
+      latest_week: latestMonth,
+      // Which month the AI run views show and how far its 3 runs are.
+      ai_period: aiPeriod,
       prompt_rates: Object.values(promptRates),
       runs: runLog,
-      note: weeklyRuns.length ? null : "No AI answers checked yet. They run on their own after the first analysis builds the shortlist and prompt set, then every week.",
+      note: monthRuns.length ? null : "No AI answers checked yet. They run on their own after the first analysis builds the shortlist and prompt set, then 3 times a month per prompt and engine.",
     },
     recommend: {
       ruleset_version: recs[0]?.ruleset_version || null,
@@ -414,6 +449,8 @@ export async function buildDashboard(site, key) {
       weeks: weeks.map((w, i) => (i === 0 ? strip(w) : strip({ ...w, per_prompt: undefined }))),
       sov_by_engine: lastWeek?.sov_by_engine || null,
       sov_week: lastWeek ? iso(lastWeek.week_start) : null,
+      // Month whose AI runs the latest weekly report counted (absent on reports made before the monthly rule).
+      ai_period: lastWeek?.ai_period ? { ...lastWeek.ai_period, month_start: iso(lastWeek.ai_period.month_start) } : null,
       sov_note: !lastWeek ? "No weekly report yet, so there is no share of voice per engine."
         : lastWeek.sov_by_engine ? null : "This weekly report was worked out before share of voice per engine was recorded. It appears from the next weekly report.",
       rate_method: lastWeek?.rate_method || null,
@@ -438,13 +475,56 @@ export async function buildDashboard(site, key) {
   };
 }
 
-// DataForSEO LLM Mentions for the brand and tracked competitors, latest week only.
+// The month the AI run views show: passes done of the planned runs, and when
+// the next pass is due. Read from the stored runs and the month plan only.
+async function aiPeriodOf(siteId, prSet, runs, month, curMonth) {
+  if (!month) return null;
+  const pc = prSet ? await veCol(VE.monthPlans) : null;
+  const plan = pc ? await pc.findOne({ site_id: siteId, month_start: new Date(`${month}T00:00:00Z`), prompt_set_version: prSet.version }) : null;
+  const planned = Number(plan?.runs_planned) || RUNS_PER_MONTH;
+  const ai = runs.filter((r) => AI_ENGINES.has(r.engine));
+  const done = ai.reduce((n, r) => Math.max(n, r.run_number || 1), 0);
+  const isCurrent = month === curMonth;
+  const passes = Array.isArray(plan?.passes) ? plan.passes : [];
+  const lastRunAt = ai.reduce((t, r) => (r.captured_at && (!t || new Date(r.captured_at) > t) ? new Date(r.captured_at) : t), null);
+  const lastPassAt = passes.length && passes[passes.length - 1].started_at ? new Date(passes[passes.length - 1].started_at) : lastRunAt;
+  const monthEnd = new Date(`${nextMonthKey(month)}T00:00:00Z`);
+  let nextAt = null;
+  if (isCurrent && done < planned && lastPassAt) {
+    const t = new Date(lastPassAt.getTime() + PASS_EVERY_DAYS * 86400000);
+    if (t < monthEnd) nextAt = t;
+  }
+  const days = nextAt ? Math.max(0, Math.ceil((nextAt.getTime() - Date.now()) / 86400000)) : null;
+  return {
+    month_start: `${month}T00:00:00.000Z`, period: month.slice(0, 7), label: monthName(month),
+    passes_done: done, runs_planned: planned, runs_complete: `${done} of ${planned}`,
+    is_current_month: isCurrent, fallback_previous_month: !isCurrent,
+    complete: done >= planned,
+    last_pass_at: iso(lastPassAt), next_run_at: iso(nextAt), next_run_in_days: days,
+    // Cached in the database until the 1st of the next month.
+    cached_until: iso(monthEnd),
+    prompts_total: plan?.prompts_total ?? null, plan_note: plan?.note || null,
+  };
+}
+
+// DataForSEO LLM Mentions for the brand and tracked competitors, newest month only.
 async function llmMentions(siteId) {
   const c = await veCol(VE.llmMentions);
-  const last = c ? await c.findOne({ site_id: siteId }, { sort: { week_start: -1, created_at: -1 } }) : null;
-  if (!last) return { week_start: null, rows: [], note: "No LLM mention data yet. It is pulled from DataForSEO once a week with the AI answer checks." };
-  const docs = await c.find({ site_id: siteId, week_start: last.week_start }).sort({ is_brand: -1, created_at: 1 }).limit(50).toArray();
+  const last = c ? await c.findOne({ site_id: siteId }, { sort: { created_at: -1 } }) : null;
+  if (!last) return { month_start: null, period: null, label: null, fallback_previous_month: false, rows: [], note: "No LLM mention data yet. It is pulled from DataForSEO once a month with the AI answer checks." };
+  const month = monthKey(last.month_start || last.created_at);
+  const all = await c.find({ site_id: siteId, ...monthFilter(month, "created_at") }).sort({ created_at: -1 }).limit(200).toArray();
+  // Docs from the older weekly rule can hold the same target twice in one month; the newest counts.
+  const seen = new Set();
+  const docs = all.filter((m) => {
+    const k = `${m.is_brand ? "brand" : ""}|${m.target?.type || ""}|${String(m.target?.value || m.competitor_name || "").toLowerCase()}|${m.platform || ""}|${m.location || ""}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  }).sort((a, b) => (b.is_brand ? 1 : 0) - (a.is_brand ? 1 : 0) || new Date(a.created_at) - new Date(b.created_at)).slice(0, 50);
   return {
+    month_start: `${month}T00:00:00.000Z`, period: month.slice(0, 7), label: monthName(month),
+    fallback_previous_month: month !== monthKey(new Date()),
     week_start: iso(last.week_start),
     rows: docs.map((m) => ({
       id: String(m._id), is_brand: !!m.is_brand, name: m.is_brand ? null : m.competitor_name || null,
@@ -458,9 +538,9 @@ async function llmMentions(siteId) {
   };
 }
 
-// Copilot weekly runs and monthly web UI spot checks (VPS browser). "not_enabled"
+// Copilot monthly runs and monthly web UI spot checks (VPS browser). "not_enabled"
 // means the engine has never queued either job for this site and there is no data.
-async function uiCheckStatus(siteId, weeklyRuns, weekOf, latestWeek) {
+async function uiCheckStatus(siteId, monthRuns, monthOf, latestMonth) {
   const jc = await veCol(VE.jobs);
   const lastJob = async (type) => {
     const j = jc ? await jc.findOne({ type, site_id: siteId }, { sort: { created_at: -1 } }) : null;
@@ -468,16 +548,17 @@ async function uiCheckStatus(siteId, weeklyRuns, weekOf, latestWeek) {
   };
   const [copJob, spotJob] = await Promise.all([lastJob("ui_copilot"), lastJob("ui_spot")]);
 
-  const cop = weeklyRuns.filter((r) => r.engine === "copilot");
-  const copWeek = cop.length ? [...new Set(cop.map(weekOf))].sort().pop() : null;
-  const copThis = cop.filter((r) => weekOf(r) === copWeek);
+  const cop = monthRuns.filter((r) => r.engine === "copilot");
+  const copMonth = cop.length ? [...new Set(cop.map(monthOf))].sort().pop() : null;
+  const copThis = cop.filter((r) => monthOf(r) === copMonth);
   const errorCodes = {};
   for (const r of copThis) if (r.has_answer === false && r.error_code) errorCodes[r.error_code] = (errorCodes[r.error_code] || 0) + 1;
   const copAnswered = copThis.filter((r) => r.has_answer !== false);
   const copilot = !cop.length && !copJob
     ? { status: "not_enabled", note: "Copilot checks are not switched on. They need the VPS browser collector, a residential proxy and a Copilot login session on the engine." }
     : {
-      status: cop.length ? "ok" : "no_data", week_start: copWeek, is_latest_week: copWeek != null && copWeek === latestWeek,
+      status: cop.length ? "ok" : "no_data", month_start: copMonth ? `${copMonth}T00:00:00.000Z` : null, label: monthName(copMonth),
+      is_latest_month: copMonth != null && copMonth === latestMonth, is_current_month: copMonth != null && copMonth === monthKey(new Date()),
       runs: copThis.length, answered: copAnswered.length,
       cited: copAnswered.filter((r) => r.cited === true).length, mentioned: copAnswered.filter((r) => r.mentioned === true).length,
       error_codes: errorCodes, session_mode: copThis.find((r) => r.session_mode)?.session_mode || null,

@@ -35,6 +35,24 @@ const fmtDate = (d) => {
   const t = new Date(d);
   return Number.isNaN(t.getTime()) ? "unknown" : t.toISOString().slice(0, 10);
 };
+// "December 2026" for a YYYY-MM value or a date in that month (UTC).
+const monthName = (m) => {
+  if (!m) return null;
+  const ym = /^\d{4}-\d{2}/.test(String(m)) ? String(m).slice(0, 7) : (() => { const x = new Date(m); return Number.isNaN(x.getTime()) ? null : x.toISOString().slice(0, 7); })();
+  if (!ym) return null;
+  const t = new Date(`${ym}-01T00:00:00Z`);
+  return Number.isNaN(t.getTime()) ? null : t.toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+};
+// AI engine runs are 3 per prompt per engine per calendar month; this says how far the shown month is.
+export function aiPeriodText(p) {
+  if (!p) return null;
+  const label = p.label || monthName(p.month_start || p.period) || "this month";
+  if (p.fallback_previous_month || p.is_current_month === false) return `Cached from ${p.label || monthName(p.month_start || p.period) || "an earlier month"}: ${p.passes_done} of ${p.runs_planned} runs were done that month. No AI answer check has run this month yet.`;
+  if (p.passes_done >= p.runs_planned) return `Runs this month (${label}): ${p.passes_done} of ${p.runs_planned} done. The AI engines are not asked again this month; the results stay cached in the database${p.cached_until ? ` until ${fmtDate(p.cached_until)}` : " until next month"}.`;
+  if (!p.passes_done) return `Runs this month (${label}): 0 of ${p.runs_planned} done. The first run comes with the next weekly check.`;
+  if (p.next_run_in_days != null) return `Runs this month (${label}): ${p.passes_done} of ${p.runs_planned} done, next run ${p.next_run_in_days <= 0 ? "with the next weekly check" : `in about ${p.next_run_in_days} ${p.next_run_in_days === 1 ? "day" : "days"}`}.`;
+  return `Runs this month (${label}): ${p.passes_done} of ${p.runs_planned} done. No more runs fit before the month ends.`;
+}
 const pct = (v) => (v == null ? "no data" : `${Math.round(v * 1000) / 10}%`);
 const num = (v) => (v == null ? "no data" : String(v));
 
@@ -122,6 +140,8 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   const rulesetWeek = d.measure?.ruleset_version || cur?.ruleset_version || null;
   const rulesetCrawl = d.analyze?.crawl?.ruleset_version || null;
   const host = d.site?.host || "website";
+  const aiP = d.target?.ai_period || null;
+  const aiMonth = aiP ? aiP.label || monthName(aiP.month_start || aiP.period) : null;
 
   // ---------- cover ----------
   doc.setFillColor(...RUST); doc.rect(0, 0, W, 8, "F");
@@ -132,6 +152,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   kv([
     ["Report date", fmtDate(now)],
     ["Week of", cur ? fmtDate(cur.week_start) : "no weekly report yet"],
+    ["AI engine runs", aiP ? `${aiP.fallback_previous_month ? "cached from " : ""}${aiMonth || "unknown month"}, ${aiP.passes_done} of ${aiP.runs_planned} runs done` : "no AI answer runs yet"],
     ["Ruleset (recommendations)", rulesetRecs || "no recommendations yet"],
     ["Ruleset (weekly scores)", rulesetWeek || "no weekly report yet"],
     ...(rulesetCrawl && rulesetCrawl !== rulesetRecs ? [["Ruleset (last crawl)", rulesetCrawl]] : []),
@@ -161,15 +182,16 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
       row("Bing clicks", "bing_clicks", num),
       row("AI referral sessions (GA4)", "ai_referral_sessions", num),
     ], [3, 2, 2.4]);
+    if (aiP) para(`AI engine answers are checked 3 times per prompt per engine per month, not every week. ${aiPeriodText(aiP)}`, { size: 9.5, color: MUTED });
     const parts = (o) => Object.entries(o || {}).map(([k, v]) => `${k.replace(/_/g, " ")} ${v == null ? "no data" : v}`).join(", ");
     kv([
       ["SEO score parts", parts(cur.seo_parts) || "no data"],
       ["GEO score parts", parts(cur.geo_parts) || "no data"],
-      ["AI answer runs counted", num(cur.runs)],
+      [cur.ai_period ? `AI answer runs counted (${monthName(cur.ai_period.month_start || cur.ai_period.period) || "month"})` : "AI answer runs counted", num(cur.runs)],
       ...(cur.missing?.length ? [["Not in the scores yet", cur.missing.join(", ")]] : []),
     ]);
     if (Array.isArray(cur.top_brands) && cur.top_brands.length) {
-      sub("Brands the AI engines named most this week");
+      sub(cur.ai_period ? "Brands the AI engines named most this month" : "Brands the AI engines named most in this report");
       para(cur.top_brands.slice(0, 10).map((b) => (b && typeof b === "object" ? `${b.brand || b.name || "?"} (${b.answers ?? b.count ?? "?"} answers)` : String(b))).join(", "), { size: 9.5 });
     }
   }
@@ -179,7 +201,8 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   const sovRows = Object.entries(d.measure?.sov_by_engine || {});
   if (!sovRows.length) empty(d.measure?.sov_note || "No share of voice per engine yet.");
   else {
-    para(`Week of ${fmtDate(d.measure.sov_week)}. Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine.`, { size: 9.5, color: MUTED });
+    const sp = d.measure.ai_period;
+    para(`${sp ? `From the AI runs of ${monthName(sp.month_start || sp.period) || "the month"} (${sp.runs_complete || `${sp.passes_done} of ${sp.runs_planned}`} runs)${sp.fallback_previous_month ? ", cached from the previous month" : ""}.` : `Report of the week of ${fmtDate(d.measure.sov_week)}.`} Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine.`, { size: 9.5, color: MUTED });
     table(["Engine", "Share of voice", "Answers", "Named this site", "Named a competitor", "Competitors named"],
       sovRows.map(([k, e]) => {
         const comps = Object.entries(e.competitor_mentions || {}).filter(([, n]) => n > 0).map(([n, c]) => `${n} ${c}`).join(", ");
@@ -273,9 +296,9 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   if (!b) empty(t.baseline_note || "No baseline yet.");
   else {
     kv([
-      ["Week of", fmtDate(b.week_start)],
+      ...(b.month_start || b.period ? [["Month", monthName(b.month_start || b.period) || "unknown"]] : [["Week of", fmtDate(b.week_start)]]),
       ["Taken", fmtDate(b.created_at)],
-      ["Status", b.complete ? "complete and frozen" : "incomplete, retaken each week until complete"],
+      ["Status", b.complete ? "complete and frozen" : b.month_start || b.period ? "incomplete, retaken until a month has all 3 runs for every prompt and engine" : "incomplete, retaken until complete"],
       ["For", `keyword set v${b.keyword_set_version ?? "?"}, prompt set v${b.prompt_set_version ?? "?"}${b.is_current ? " (current)" : " (an older set)"}`],
       ["Prompts tracked", String(b.prompts_tracked ?? 0)],
       ["Keywords with a rank", String((b.per_keyword || []).length)],

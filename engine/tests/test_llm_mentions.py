@@ -1,12 +1,12 @@
 """6.5 LLM Mentions tests: request body, documented response shape, ledger charge,
-once per week, budget skip, partial runs and errors. HTTP is mocked; Mongo is the test database."""
+once per month, budget skip, partial runs and errors. HTTP is mocked; Mongo is the test database."""
 from datetime import datetime, timezone
 
 import pytest
 
 from dfve import budget, config, dataforseo, llm_mentions
 from dfve.db import col
-from dfve.llm_runs import week_start
+from dfve.llm_runs import month_start, week_start
 
 SID = "engine-test-llm-mentions"
 HOST = "mentions.example"
@@ -86,6 +86,7 @@ def test_brand_and_competitors_written_with_documented_fields(env):
     docs = list(col("ve_llm_mentions").find({"site_id": SID}).sort("created_at", 1))
     d = docs[0]
     assert d["week_start"].replace(tzinfo=None) == week_start().replace(tzinfo=None)
+    assert d["month_start"].replace(tzinfo=None) == month_start().replace(tzinfo=None)
     assert d["target"] == {"type": "domain", "value": HOST} and d["is_brand"] is True and d["platform"] == "google"
     assert d["mentions"] == 100 and d["ai_search_volume"] == 5000 and d["impressions"] is None and d["impressions_note"]
     assert d["top_sources"][0] == {"domain": "www.youtube.com", "mentions": 40, "ai_search_volume": 9000}
@@ -94,9 +95,15 @@ def test_brand_and_competitors_written_with_documented_fields(env):
     assert docs[2]["competitor_name"] == "Rival One" and docs[3]["target"] == {"type": "keyword", "value": "Rival Two"}
     # Each call charged to the ledger through dataforseo.post().
     assert round(budget.get_budget(HOST)["spent"], 3) == round(4 * 0.104, 3)
-    # Once per site per week.
+    # Once per site per month: a later week of the same month reuses the stored docs.
     again = llm_mentions.run(SITE, "job2")
-    assert again["written"] == 0 and len(env) == 4
+    assert again["written"] == 0 and again["cached"] is True and len(env) == 4
+    from datetime import timedelta
+    col("ve_llm_mentions").update_many({"site_id": SID}, {"$set": {"week_start": week_start() - timedelta(days=7)}})
+    assert llm_mentions.run(SITE, "job3")["written"] == 0 and len(env) == 4
+    # docs stored before month_start existed count by created_at
+    col("ve_llm_mentions").update_many({"site_id": SID}, {"$unset": {"month_start": ""}})
+    assert llm_mentions.run(SITE, "job4")["written"] == 0 and len(env) == 4
 
 
 def test_us_english_asks_both_platforms(env):

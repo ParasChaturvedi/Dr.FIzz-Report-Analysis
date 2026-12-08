@@ -8,15 +8,18 @@ the same JSON contract (DFVE_UI_COLLECTOR_URL). No new browser bot lives here.
 
 Both jobs are off unless the collector and DFVE_UI_ENGINES are set.
 
-kind "copilot_weekly": the site's prompt set on Copilot, stored in ve_platform_runs
-  with engine "copilot", source "vps_browser", the week's week_start and run_number,
-  so the weekly report counts Copilot like the other engines. Copilot footnote chips
+kind "copilot_monthly": the site's prompt set on Copilot, once per site per calendar
+  month (owner decision 2026-12-08, like the API engines), stored in ve_platform_runs
+  with engine "copilot", source "vps_browser", month_start, week_start (history) and
+  a run_number counted within the month, so the report counts Copilot like the other
+  engines from the month's cached runs. Jobs queued with the old kind
+  "copilot_weekly" run as "copilot_monthly". Copilot footnote chips
   name sources by a short stem with "+N" for more; stems are mapped to domains only
   from links in the answer, never guessed, and unexpanded "+N" sources are counted.
 kind "ui_spot_monthly": a small sample of prompts on the ChatGPT, Gemini, Claude and
   Perplexity web UIs, stored in ve_platform_runs with engine "<engine>_ui" and
-  week_start None (a spot check is a comparison, not a weekly measure, so it never
-  enters weekly scores, share of voice or the baseline), plus one ve_ui_spot_checks
+  week_start and month_start None (a spot check is a comparison, not a measure, so it
+  never enters the report's scores, share of voice or the baseline), plus one ve_ui_spot_checks
   doc per engine and month comparing the UI result with the API run for the same prompt.
 
 A blocked page (Cloudflare or Microsoft challenge, login wall) or any collector error
@@ -40,8 +43,9 @@ from .db import col
 log = logging.getLogger("dfve")
 
 SOURCE = "vps_browser"
-KINDS = ("copilot_weekly", "ui_spot_monthly")
-JOB_TYPES = {"copilot_weekly": "ui_copilot", "ui_spot_monthly": "ui_spot"}
+KINDS = ("copilot_monthly", "ui_spot_monthly")
+JOB_TYPES = {"copilot_monthly": "ui_copilot", "ui_spot_monthly": "ui_spot"}
+ALIASES = {"copilot_weekly": "copilot_monthly"}  # kind stored on jobs queued before 2026-12-08
 SPOT_ENGINES = ("chatgpt", "gemini", "claude", "perplexity")
 # How old an API run may be and still be compared with this month's UI answer.
 API_MAX_AGE = timedelta(days=35)
@@ -78,18 +82,20 @@ def _collector_set() -> bool:
 
 
 def engines_for(kind: str) -> list[str]:
-    if kind == "copilot_weekly":
+    kind = ALIASES.get(kind, kind)
+    if kind == "copilot_monthly":
         return ["copilot"] if "copilot" in config.UI_ENGINES else []
     return [e for e in SPOT_ENGINES if e in config.UI_ENGINES]
 
 
 def enabled(kind: str) -> bool:
+    kind = ALIASES.get(kind, kind)
     return kind in KINDS and _collector_set() and bool(engines_for(kind))
 
 
 def period_start(kind: str, d: datetime | None = None) -> datetime:
-    d = d or _now()
-    return llm_runs.week_start(d) if kind == "copilot_weekly" else budget.month_start(d)
+    """Both checks run once per calendar month."""
+    return budget.month_start(d or _now())
 
 
 # ── Collector call ───────────────────────────────────────────────────────────
@@ -257,7 +263,7 @@ def _collect(engine: str, prompts: list[dict], bits: dict) -> tuple[dict, dict]:
 
 
 def _build_docs(site: dict, ps: dict, prompts: list[dict], engine: str, store_engine: str, results: dict, info: dict,
-                bits: dict, *, week_start, month: str | None, run_number_of, purpose: str) -> list[dict]:
+                bits: dict, *, week_start, month: str | None, run_number_of, purpose: str, month_start=None) -> list[dict]:
     now = _now()
     rows = []
     for p in prompts:
@@ -297,7 +303,7 @@ def _build_docs(site: dict, ps: dict, prompts: list[dict], engine: str, store_en
             "location": bits["country"] if via_proxy else None, "location_note": loc_note,
             "proxy_country": bits["proxy_country"] if via_proxy else None, "proxy": info.get("proxy"),
             "session_mode": info.get("session_mode") or "unknown",
-            "captured_at": now, "week_start": week_start, "month": month, "run_number": run_number_of(p, store_engine),
+            "captured_at": now, "week_start": week_start, "month_start": month_start, "month": month, "run_number": run_number_of(p, store_engine),
             "cited_urls": urls, "cited_domains": all_doms, "citation_stems": cm["citation_stems"],
             "hidden_source_count": cm["hidden_source_count"], "citations_complete": cm["hidden_source_count"] == 0 if has else None,
             "cited": cited, "cited_names": [], "has_answer": has, "mentioned": mentioned, "our_position": pos,
@@ -310,7 +316,7 @@ def _build_docs(site: dict, ps: dict, prompts: list[dict], engine: str, store_en
     return docs
 
 
-# ── 6.6 Copilot weekly ───────────────────────────────────────────────────────
+# ── 6.6 Copilot monthly ──────────────────────────────────────────────────────
 
 def run_copilot(site: dict, progress=None) -> dict:
     site_id = site["site_id"]
@@ -319,9 +325,10 @@ def run_copilot(site: dict, progress=None) -> dict:
         return {"status": "skipped", "note": "No prompt set yet."}
     if config.UI_COPILOT_MAX_PROMPTS:
         prompts = prompts[: config.UI_COPILOT_MAX_PROMPTS]
-    ws = llm_runs.week_start()
+    ws, ms = llm_runs.week_start(), llm_runs.month_start()
+    month_q = {"site_id": site_id, "engine": "copilot", **llm_runs.month_query(ms)}
     have = {}
-    for r in col("ve_platform_runs").find({"site_id": site_id, "week_start": ws, "engine": "copilot"}, {"prompt": 1, "run_number": 1}):
+    for r in col("ve_platform_runs").find(month_q, {"prompt": 1, "run_number": 1}):
         k = (r.get("prompt") or "").lower()
         have[k] = max(have.get(k, 0), int(r.get("run_number") or 1))
     bits = _site_bits(site)
@@ -334,8 +341,8 @@ def run_copilot(site: dict, progress=None) -> dict:
             progress("copilot", f"Copilot run {n} of {config.UI_COPILOT_RUNS}: {len(todo)} prompts")
         results, info = _collect("copilot", todo, bits)
         info_out = info or info_out
-        docs = _build_docs(site, ps, todo, "copilot", "copilot", results, info, bits, week_start=ws, month=None,
-                           run_number_of=lambda p, e: have.get(p["prompt"].lower(), 0) + 1, purpose="weekly_run")
+        docs = _build_docs(site, ps, todo, "copilot", "copilot", results, info, bits, week_start=ws, month=None, month_start=ms,
+                           run_number_of=lambda p, e: have.get(p["prompt"].lower(), 0) + 1, purpose="monthly_run")
         for d in docs:
             have[d["prompt"].lower()] = d["run_number"]
             if d["error"]:
@@ -346,10 +353,10 @@ def run_copilot(site: dict, progress=None) -> dict:
         # A wall on every prompt means the next pass would only hit it again.
         if docs and all(d["error"] for d in docs):
             break
-    ok = col("ve_platform_runs").count_documents({"site_id": site_id, "week_start": ws, "engine": "copilot", "has_answer": True})
-    return {"status": "ok" if ok else ("error" if total else "ok"), "runs": total, "answered_this_week": ok, "errors": errors,
-            "session_mode": info_out.get("session_mode"), "proxy": info_out.get("proxy"),
-            "note": None if total else "This week's Copilot runs are already done."}
+    ok = col("ve_platform_runs").count_documents({**month_q, "has_answer": True})
+    return {"status": "ok" if ok else ("error" if total else "ok"), "runs": total, "answered_this_month": ok, "errors": errors,
+            "session_mode": info_out.get("session_mode"), "proxy": info_out.get("proxy"), "month_start": ms,
+            "note": None if total else "This month's Copilot runs are already done; the reports use the runs cached in the database."}
 
 
 # ── 6.7 Monthly UI spot check ────────────────────────────────────────────────
@@ -440,11 +447,12 @@ def run_spot(site: dict, progress=None) -> dict:
 # ── Entry points ─────────────────────────────────────────────────────────────
 
 def run(site: dict, kind: str, progress=None) -> dict:
+    kind = ALIASES.get(kind, kind)
     if kind not in KINDS:
         raise ValueError(f"unknown UI check kind {kind!r}")
     if not enabled(kind):
         return {"status": "skipped", "note": "The VPS browser collector is not set up for this check (DFVE_UI_COLLECTOR_CMD or DFVE_UI_COLLECTOR_URL, and DFVE_UI_ENGINES)."}
-    return run_copilot(site, progress) if kind == "copilot_weekly" else run_spot(site, progress)
+    return run_copilot(site, progress) if kind == "copilot_monthly" else run_spot(site, progress)
 
 
 def _job(kind: str):
@@ -456,5 +464,5 @@ def _job(kind: str):
     return handler
 
 
-copilot_job = _job("copilot_weekly")
+copilot_job = _job("copilot_monthly")
 spot_job = _job("ui_spot_monthly")
