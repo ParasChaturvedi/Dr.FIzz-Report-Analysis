@@ -17,6 +17,13 @@ const PLUGIN_ZIP = "/downloads/doctorfizz-visibility.zip";
 const ENGINE_NAMES = { chatgpt: "ChatGPT", gemini: "Gemini", claude: "Claude", perplexity: "Perplexity", copilot: "Copilot", google_aio: "Google AI Overviews", google_ai_mode: "Google AI Mode" };
 const SOURCE_NAMES = { wordpress: "WordPress page sync", gsc: "Google Search Console", ga4: "GA4", bing: "Bing Webmaster Tools", dataforseo: "DataForSEO (keywords, SERP)", crawl: "DoctorFizz site crawl" };
 
+// Evidence values can be lists or objects (target recs); show them as plain text.
+function evVal(v) {
+  if (Array.isArray(v)) return v.slice(0, 8).map((x) => (x && typeof x === "object" ? x.keyword || x.prompt || x.url || JSON.stringify(x) : String(x))).join("; ") + (v.length > 8 ? ` and ${v.length - 8} more` : "");
+  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${x && typeof x === "object" ? JSON.stringify(x) : x}`).join(", ");
+  return String(v);
+}
+
 // Checklist CSV of recommendations (for edits made by hand or on non-WordPress pages).
 function downloadChecklist(host, items) {
   const cell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
@@ -655,6 +662,130 @@ function GeoTab({ d, siteId, act, reload }) {
   );
 }
 
+const MATCH_LABELS = { gsc_page: "Search Console page for this query", ranked_url: "Page Google ranks (DataForSEO)", source_query: "Target of the source keyword", slug_title_match: "Slug, title or H1 match", none: "No matching page" };
+const CANNIBAL_LABELS = { gsc_pages: "Search Console shows Google splitting clicks between these pages", crawl_title_h1: "These pages all target this keyword in their title or H1" };
+const rankKey = (k, loc) => `${String(k || "").trim().toLowerCase()}|${loc || ""}`;
+
+function RankCell({ r, fallback }) {
+  if (r && !r.error) {
+    return (<div>{r.rank != null ? <b>#{r.rank}</b> : <span style={{ color: "#6B7280" }}>Not in the pages checked</span>}
+      <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Itzfizz rank checker, {when(r.checked_at)}</div></div>);
+  }
+  if (r?.last_ok) {
+    return (<div>{r.last_ok.rank != null ? <b>#{r.last_ok.rank}</b> : <span style={{ color: "#6B7280" }}>Not in the pages checked</span>}
+      <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Itzfizz rank checker, {when(r.last_ok.checked_at)}. Latest check failed: {r.error}</div></div>);
+  }
+  if (fallback?.rank != null && fallback.rank_source && fallback.rank_source !== "rank_checker") {
+    return (<div><b>#{fallback.rank}</b><div style={{ fontSize: 11.5, color: "#9CA3AF" }}>{fallback.rank_source === "gsc" ? "Search Console average position" : "DataForSEO"}, from the baseline</div></div>);
+  }
+  return <span style={{ color: "#9CA3AF" }}>{r?.error ? `No rank: ${r.error}` : "Not checked yet"}</span>;
+}
+
+function BaselineCard({ b, note }) {
+  if (!b) return <Empty title="No baseline yet" why={note || "The baseline is frozen from the first full week of AI answer checks for the current keyword and prompt sets."} />;
+  const engines = Array.from(new Set([...(b.engines_expected || []), ...Object.keys(b.per_engine || {})]));
+  return (
+    <div className="rounded-xl p-4" style={{ background: "#fff", border: `1px solid ${b.complete ? "#ECECEF" : "#FDE68A"}` }}>
+      <div className="flex flex-wrap items-center gap-2">
+        <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Baseline{b.week_start ? `, week of ${date(b.week_start)}` : ""}</div>
+        <Pill tone={b.complete ? "ok" : "warn"}>{b.complete ? "Frozen" : "Incomplete"}</Pill>
+        {!b.is_current && <Pill tone="idle">Older set version</Pill>}
+      </div>
+      <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 4 }}>
+        Taken {when(b.created_at)}. Keyword set v{b.keyword_set_version ?? "?"}, prompt set v{b.prompt_set_version ?? "?"}, {b.prompts_tracked} {b.prompts_tracked === 1 ? "prompt" : "prompts"}, {b.per_keyword.length} {b.per_keyword.length === 1 ? "keyword" : "keywords"}.
+        {b.complete ? " It never changes; later weeks are measured against it." : " It is retaken each week until the week is complete, then frozen."}
+      </div>
+      {!b.complete && b.missing.length > 0 && (
+        <div style={{ fontSize: 12.5, color: "#92400E", marginTop: 6 }}>Not complete yet: {b.missing.join("; ")}.</div>
+      )}
+      {b.notes.length > 0 && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 4 }}>Note: {b.notes.join("; ")}.</div>}
+      <div className="mt-3">
+        {engines.length ? <Table head={["Engine", "Answered", "Citation rate", "Mention rate"]} rows={engines.map((k) => {
+          const e = b.per_engine[k];
+          return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k] || k}</td>
+            <td className={td}>{e ? `${e.answered} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs that week</span>}</td>
+            <td className={td}>{e?.citation_rate != null ? `${pct(e.citation_rate)} (${e.cited})` : <span style={{ color: "#9CA3AF" }}>not available</span>}</td>
+            <td className={td}>{e?.mention_rate != null ? `${pct(e.mention_rate)} (${e.mentioned})` : <span style={{ color: "#9CA3AF" }}>not available</span>}</td></tr>);
+        })} /> : <div style={{ fontSize: 12.5, color: "#9CA3AF" }}>No AI answer runs in the baseline week.</div>}
+      </div>
+    </div>
+  );
+}
+
+function TargetsTab({ d }) {
+  const t = d.target;
+  const [kind, setKind] = useState("all");
+  const ranks = new Map((t.ranks || []).map((r) => [rankKey(r.keyword, r.location), r]));
+  // A keyword with no location is checked in the main country, so match it by keyword alone.
+  const ranksByKw = new Map([...(t.ranks || [])].reverse().map((r) => [rankKey(r.keyword, ""), r]));
+  const rankFor = (x) => ranks.get(rankKey(x.key, x.location)) || (!x.location ? ranksByKw.get(rankKey(x.key, "")) : undefined);
+  const baseKw = new Map((t.baseline?.per_keyword || []).map((k) => [rankKey(k.keyword, k.location), k]));
+  const rows = (t.map || []).filter((x) => kind === "all" || x.kind === kind);
+  const counts = { create: 0, optimise: 0, cannibal: 0 };
+  for (const x of t.map || []) { counts[x.action === "create" ? "create" : "optimise"] += 1; if (x.cannibal?.urls?.length) counts.cannibal += 1; }
+  return (
+    <div>
+      <H>Baseline</H>
+      <BaselineCard b={t.baseline} note={t.baseline_note} />
+
+      <H>Target pages</H>
+      {!t.map?.length ? <Empty title="No targets yet" why={t.map_note || "No targets were set in the last run."} /> : (<>
+        <div className="flex flex-wrap items-center gap-3" style={{ marginBottom: 8 }}>
+          <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>
+            Set {when(t.map_run?.created_at)} for keyword set v{t.map_run?.keyword_set_version ?? "?"} and prompt set v{t.map_run?.prompt_set_version ?? "?"}: {counts.optimise} to optimise, {counts.create} need a new page{counts.cannibal ? `, ${counts.cannibal} with competing pages` : ""}.
+          </div>
+          <select value={kind} onChange={(e) => setKind(e.target.value)} style={inputStyle}>
+            <option value="all">Keywords and prompts</option><option value="keyword">Keywords only</option><option value="prompt">Prompts only</option>
+          </select>
+        </div>
+        <Table head={["Keyword or prompt", "Location", "Rank", "Target page", "Action", "Matched by", "Competing pages"]} rows={rows.map((x) => (
+          <tr key={x.id} style={{ borderTop: "1px solid #F1F1F4" }}>
+            <td className={td} style={{ maxWidth: 340 }}>
+              <div style={{ fontSize: 11, color: "#9CA3AF", textTransform: "uppercase", letterSpacing: 0.3 }}>{x.kind === "prompt" ? "Prompt" : "Keyword"}</div>
+              {x.text || x.key}
+              {x.kind === "prompt" && x.source_query && <div style={{ fontSize: 11.5, color: "#6B7280" }}>Based on: {x.source_query}</div>}
+            </td>
+            <td className={td}>{x.location || <span style={{ color: "#9CA3AF" }}>not set</span>}</td>
+            <td className={td}>{x.kind === "keyword" ? <RankCell r={rankFor(x)} fallback={baseKw.get(rankKey(x.key, x.location))} /> : <span style={{ color: "#9CA3AF" }}>not ranked (prompt)</span>}</td>
+            <td className={td} style={{ maxWidth: 300, wordBreak: "break-all" }}>
+              {x.target_url ? (<>
+                <a href={x.target_url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{x.target_url}</a>
+                {x.page?.title && <div style={{ fontSize: 11.5, color: "#6B7280", wordBreak: "normal" }}>{x.page.title}</div>}
+              </>) : <span style={{ color: "#92400E" }}>No page yet: create one</span>}
+            </td>
+            <td className={td}><Pill tone={x.action === "create" ? "warn" : "ok"}>{x.action === "create" ? "Create" : "Optimise"}</Pill></td>
+            <td className={td} style={{ fontSize: 12.5, maxWidth: 260 }}>
+              {MATCH_LABELS[x.match?.method] || x.match?.method || "unknown"}
+              {x.match?.method === "slug_title_match" && x.match?.score != null && <span style={{ color: "#6B7280" }}> ({pct(x.match.score)} of words)</span>}
+              {x.action === "create" && x.match?.notes?.length > 0 && <div style={{ fontSize: 11.5, color: "#6B7280" }}>Why no page matched: {x.match.notes.join("; ")}.</div>}
+            </td>
+            <td className={td} style={{ fontSize: 12.5, maxWidth: 320, wordBreak: "break-all" }}>
+              {x.cannibal?.urls?.length ? (<div>
+                <Pill tone="bad">{x.cannibal.urls.length} pages compete</Pill>
+                <div style={{ fontSize: 11.5, color: "#6B7280", margin: "4px 0", wordBreak: "normal" }}>{CANNIBAL_LABELS[x.cannibal.method] || x.cannibal.method}</div>
+                {x.cannibal.urls.map((u) => <div key={u}><a href={u} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{u}</a></div>)}
+              </div>) : <span style={{ color: "#9CA3AF" }}>none found</span>}
+            </td>
+          </tr>
+        ))} />
+      </>)}
+
+      {(t.ranks?.length > 0 || t.ranks_note) && (<>
+        <H>Rank checker</H>
+        {!t.ranks?.length ? <Empty title="No rank checks yet" why={t.ranks_note} /> : (
+          <Table head={["Keyword", "Location", "Rank", "Ranking page"]} rows={t.ranks.map((r) => (
+            <tr key={rankKey(r.keyword, r.location)} style={{ borderTop: "1px solid #F1F1F4" }}>
+              <td className={td}>{r.keyword}</td><td className={td}>{r.location || ""}</td>
+              <td className={td}><RankCell r={r} /></td>
+              <td className={td} style={{ wordBreak: "break-all" }}>{(r.error ? r.last_ok?.url : r.url) ? <a href={r.error ? r.last_ok.url : r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{r.error ? r.last_ok.url : r.url}</a> : ""}</td>
+            </tr>
+          ))} />
+        )}
+      </>)}
+    </div>
+  );
+}
+
 function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
   const [country, setCountry] = useState("");
   const job = d.engine?.job;
@@ -964,7 +1095,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const d = res.data;
   const inv = d.inventory;
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
-  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["targets", `Targets${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ["pages", "Pages the plugin sent"], ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
@@ -1004,6 +1135,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
 
       {tab === "business" && <BusinessTab d={d} siteId={siteId} act={act} canRun={d.key_state === "active"} />}
       {tab === "geo" && <GeoTab d={d} siteId={siteId} act={act} reload={() => load(true)} />}
+      {tab === "targets" && <TargetsTab d={d} />}
       {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 
       {tab === "pages" && (inv.status !== "ok" ? <div className="mt-3"><Empty title="No pages yet" why={inv.note} /></div> : (
@@ -1083,12 +1215,12 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
               <Table head={["Priority", "Page", "Problem", "Evidence", "Exact fix", "Suggested text", "Status"]} rows={d.recommend.items.map((r) => (
                 <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}>
                   <td className={td}>P{r.priority ?? "?"}</td>
-                  <td className={td}><a href={r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{r.url}</a></td>
+                  <td className={td}>{r.url ? <a href={r.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{r.url}</a> : <span style={{ color: "#92400E" }}>No page yet: create one</span>}</td>
                   <td className={td}>{r.problem}</td>
                   <td className={td} style={{ fontSize: 12.5, color: "#4B5563" }}>
                     {r.evidence?.query && <div>Query: {r.evidence.query}</div>}
                     {r.evidence?.prompt && <div>Prompt: {r.evidence.prompt}</div>}
-                    {r.evidence?.metrics && <div>{Object.entries(r.evidence.metrics).map(([k, v]) => `${k}: ${v}`).join(", ")}</div>}
+                    {r.evidence?.metrics && <div>{Object.entries(r.evidence.metrics).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${evVal(v)}`).join(", ")}</div>}
                     {r.evidence?.competitor_source && <div>Winning source: <a href={r.evidence.competitor_source} target="_blank" rel="noopener noreferrer">{r.evidence.competitor_source}</a></div>}
                   </td>
                   <td className={td}>{r.fix}</td>

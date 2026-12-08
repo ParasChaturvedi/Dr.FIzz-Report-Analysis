@@ -180,6 +180,8 @@ def run(job: dict, lease) -> dict:
                 continue  # that data did not come in this run, so it says nothing about the fix
             if r["rule_id"] in unchecked_rules:
                 continue
+            if r["rule_id"].startswith("target."):
+                continue  # target recs are made and resolved by the geo job (target.py)
             if r["status"] == "proposed" and key not in fired:
                 rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id)}})
                 resolved += 1

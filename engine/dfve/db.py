@@ -32,3 +32,6 @@ def ensure_indexes() -> None:
     col("ve_dfs_snapshots").create_index([("site_id", ASCENDING), ("kind", ASCENDING), ("created_at", DESCENDING)])
     col("ve_findings").create_index([("site_id", ASCENDING), ("crawl_id", ASCENDING)])
     col("ve_recommendations").create_index([("site_id", ASCENDING), ("status", ASCENDING), ("rule_id", ASCENDING), ("url", ASCENDING)])
+    col("ve_targets").create_index([("site_id", ASCENDING), ("run_id", ASCENDING)])
+    col("ve_targets").create_index([("site_id", ASCENDING), ("created_at", DESCENDING)])
+    col("ve_baselines").create_index([("site_id", ASCENDING), ("keyword_set_version", ASCENDING), ("prompt_set_version", ASCENDING), ("complete", ASCENDING)])

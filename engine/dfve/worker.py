@@ -13,11 +13,11 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, config, geo, jobs
+from . import analyze, config, geo, jobs, ranks
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
-HANDLERS = {"analyze": analyze.run, "geo": geo.run}
+HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run}
 SCHEDULE_EVERY = 300
 
 
@@ -40,12 +40,25 @@ def schedule() -> int:
     n = 0
     due = datetime.now(timezone.utc) - timedelta(days=config.REANALYZE_DAYS)
     for s in live_sites():
+        n += schedule_ranks(s, due)
         last = col("ve_jobs").find_one({"type": "analyze", "site_id": s["site_id"]}, sort=[("created_at", -1)])
         if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
             continue
         jobs.enqueue("analyze", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
         n += 1
     return n
+
+
+def schedule_ranks(s: dict, due: datetime) -> int:
+    """Weekly rank check (spec decision 6), same cadence as the analysis: only when
+    the rank checker is set up and the site has a keyword set, at most once a week."""
+    if not ranks.configured() or not col("ve_keyword_sets").find_one({"site_id": s["site_id"]}, {"_id": 1}):
+        return 0
+    last = col("ve_jobs").find_one({"type": "ranks", "site_id": s["site_id"]}, sort=[("created_at", -1)])
+    if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
+        return 0
+    jobs.enqueue("ranks", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
+    return 1
 
 
 def work_one(worker_id: str) -> bool:

@@ -1,0 +1,505 @@
+"""Stage 03 Target (PDF p.3, decision 6 p.8): one target URL per shortlisted
+keyword and per prompt, an optimise or create label, a crawl based
+cannibalisation check, and the frozen baseline.
+
+Targets (ve_targets, a new immutable batch per run, readers take the newest
+run_id). Every keyword (per location) and every prompt of the active set is
+joined to the real URL inventory: crawled pages of the latest good crawl that
+returned 200, are HTML and are indexable (no noindex, no canonical pointing
+elsewhere). WordPress inventory titles are added to those pages, but a
+WordPress URL that the crawl did not reach never counts as a match.
+
+Match order, first hit wins:
+  1. gsc_page          the Search Console page for that exact query
+  2. ranked_url        the URL DataForSEO says ranks for that keyword
+  3. source_query      (prompts only) the target of the prompt's source keyword
+  4. slug_title_match  deterministic token match of the keyword against the
+                       page slug, title and H1 (words stemmed, stop words and
+                       generic words like "services" dropped). A page counts
+                       when it holds at least MATCH_SHARE of the keyword's
+                       words and at least min(2, words) of them. Best score
+                       wins; ties go to more fields hit, then the shorter path,
+                       then the URL (so the result is stable).
+A hit at steps 1 to 3 only counts when that URL is in the crawl inventory.
+Matched = "optimise", no match = "create" (and a "create a page" rec, one per
+topic: keywords with the same stemmed words share one rec).
+
+Cannibalisation: two or more indexable pages whose title or H1 holds every word
+of a (two or more word) keyword ("crawl_title_h1"); when Search Console shows
+Google splitting the query between pages, that wins ("gsc_pages").
+
+Baseline (ve_baselines): frozen once per keyword set version and prompt set
+version from the first complete week of AI runs; an incomplete one is stored
+with complete false and the reasons, and retaken until complete. A complete
+baseline is never overwritten."""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+
+from bson import ObjectId
+
+from .db import col
+
+log = logging.getLogger("dfve")
+
+MATCH_SHARE = 0.67  # share of the keyword's words a page must hold for a slug/title/H1 match
+CANNIBAL_MIN_WORDS = 2  # one word keywords are too loose to call two pages competitors
+CREATE_RULE, CANNIBAL_RULE = "target.create_page", "target.cannibalisation"
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _norm(u: str) -> str:
+    from .analyze import _norm as n
+    return n(u)
+
+
+def _toks(text: str) -> set[str]:
+    from .shortlist import _tokens
+    return _tokens(text) or _tokens(text, keep_stop=True)
+
+
+def _https(u: str) -> str | None:
+    p = urlsplit(u or "")
+    if not p.netloc:
+        return None
+    return f"https://{p.netloc.lower()}{p.path or '/'}"
+
+
+def _slug_text(u: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (urlsplit(u or "").path or "").lower())
+
+
+# ---------------- inventory ----------------
+
+def _indexable(p: dict) -> bool:
+    if p.get("status") != 200 or "word_count" not in p or p.get("noindex"):
+        return False
+    if "html" not in (p.get("content_type") or "html"):
+        return False
+    final = p.get("final_url") or p.get("url")
+    canon = p.get("canonical")
+    return not canon or _norm(canon) == _norm(final)
+
+
+def load_inventory(site: dict) -> tuple[dict, object, str | None]:
+    """{normalised url: page} from the latest good crawl, plus that crawl's id.
+    WordPress inventory adds a title when the crawl had none."""
+    site_id = site["site_id"]
+    crawl = col("ve_crawls").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    if not crawl:
+        return {}, None, "There is no finished crawl of the site yet, so no page could be matched."
+    inv = {}
+    for p in col("ve_crawl_pages").find({"crawl_id": crawl["_id"]}, {"url": 1, "final_url": 1, "status": 1, "content_type": 1, "word_count": 1,
+                                                                    "noindex": 1, "canonical": 1, "title": 1, "h1": 1}):
+        if not _indexable(p):
+            continue
+        u = _https(p.get("final_url") or p["url"])
+        if not u:
+            continue
+        inv.setdefault(_norm(u), {"url": u, "title": p.get("title"), "h1": (p.get("h1") or [None])[0], "status": p.get("status")})
+    try:
+        from .analyze import inventory_map
+        wp = inventory_map(site)
+    except Exception:  # noqa: BLE001 - WordPress titles are extra; the crawl alone still matches
+        wp = {}
+    for k, it in wp.items():
+        if k in inv:
+            inv[k]["wp_title"] = it.get("title")
+            inv[k]["post_id"] = it.get("id")
+    return inv, crawl["_id"], None
+
+
+# ---------------- matching ----------------
+
+def token_match(text: str, inv: dict) -> tuple[str | None, float]:
+    """Best page for the words of `text` by slug, title, H1 (and WordPress title)."""
+    kw = _toks(text)
+    if not kw:
+        return None, 0.0
+    need = min(2, len(kw))
+    best, best_key = None, None
+    for k, p in inv.items():
+        fields = [_toks(_slug_text(p["url"])), _toks(p.get("title") or ""), _toks(p.get("h1") or ""), _toks(p.get("wp_title") or "")]
+        union = set().union(*fields)
+        hit = len(kw & union)
+        score = hit / len(kw)
+        if hit < need or score < MATCH_SHARE:
+            continue
+        fields_hit = sum(1 for f in fields if kw & f)
+        key = (-score, -fields_hit, len(urlsplit(p["url"]).path), p["url"])
+        if best_key is None or key < best_key:
+            best, best_key = k, key
+    return (best, round(-best_key[0], 4)) if best else (None, 0.0)
+
+
+def _gsc_queries(gsc: dict | None) -> dict:
+    return {(q.get("query") or "").strip().lower(): q for q in (gsc or {}).get("top_queries") or [] if q.get("query")}
+
+
+def _dfs_urls(dfs: dict | None) -> dict:
+    return {(k.get("keyword") or "").strip().lower(): k.get("url") for k in (dfs or {}).get("items") or [] if k.get("keyword") and k.get("url")}
+
+
+def match_query(q: str, inv: dict, gsc_q: dict, dfs_u: dict, item_url: str | None = None, item_ranked: bool = False) -> tuple[dict, list]:
+    """Steps 1, 2 and 4 for one query. Returns (match, reasons the earlier steps failed)."""
+    reasons = []
+    g = gsc_q.get(q.lower())
+    if g and g.get("page"):
+        k = _norm(g["page"])
+        if k in inv:
+            return {"key": k, "method": "gsc_page", "score": 1.0}, reasons
+        reasons.append(f'the Search Console page {g["page"]} is not an indexable 200 page in the crawl')
+    elif gsc_q:
+        reasons.append("Search Console shows no page for this query")
+    else:
+        reasons.append("no Search Console data")
+    ru = dfs_u.get(q.lower()) or (item_url if item_ranked else None)
+    if ru:
+        k = _norm(ru)
+        if k in inv:
+            return {"key": k, "method": "ranked_url", "score": 1.0}, reasons
+        reasons.append(f"the DataForSEO ranking URL {ru} is not an indexable 200 page in the crawl")
+    else:
+        reasons.append("DataForSEO shows no ranking URL")
+    k, s = token_match(q, inv)
+    if k:
+        return {"key": k, "method": "slug_title_match", "score": s}, reasons
+    reasons.append(f"no crawled page has at least {round(MATCH_SHARE * 100)} percent of its words in the URL, title or H1")
+    return {"key": None, "method": "none", "score": None}, reasons
+
+
+def crawl_cannibals(q: str, inv: dict) -> list[str]:
+    kw = _toks(q)
+    if len(kw) < CANNIBAL_MIN_WORDS:
+        return []
+    return sorted(p["url"] for p in inv.values() if kw <= _toks(p.get("title") or "") or kw <= _toks(p.get("h1") or ""))
+
+
+def gsc_cannibals(q: str, gsc_q: dict) -> list[str]:
+    g = gsc_q.get(q.lower())
+    if not g:
+        return []
+    imp = g.get("impressions") or 0
+    competing = [x for x in (g.get("pages") or []) if (x.get("impressions") or 0) >= max(2, imp * 0.2)]  # same bar as gsc.competing_pages
+    return [_https(x["page"]) or x["page"] for x in competing] if len(competing) >= 2 else []
+
+
+def _page_of(p: dict | None) -> dict | None:
+    return {"title": p.get("title"), "h1": p.get("h1"), "status": p.get("status")} if p else None
+
+
+def build_targets(site: dict, kw_set: dict | None, prompt_set: dict | None, gsc: dict | None, dfs: dict | None, inv: dict) -> list[dict]:
+    """The target docs (not yet saved). Exactly one per (keyword, location) and one per prompt."""
+    gsc_q, dfs_u = _gsc_queries(gsc), _dfs_urls(dfs)
+    dfs_loc = (dfs or {}).get("location_name")
+    out, kw_target = [], {}
+    items = (kw_set or {}).get("items") or []
+    main = ((kw_set or {}).get("locations") or [None])[0]
+    seen = set()
+    for it in items:
+        q, loc = (it.get("keyword") or "").strip().lower(), it.get("location")
+        if not q or (q, loc) in seen:
+            continue
+        seen.add((q, loc))
+        ranked = "dataforseo" in (it.get("sources") or []) and (dfs_loc is None or loc in (None, dfs_loc))
+        m, reasons = match_query(q, inv, gsc_q, dfs_u if loc in (None, dfs_loc) else {}, it.get("url"), ranked)
+        page = inv.get(m["key"]) if m["key"] else None
+        gc = gsc_cannibals(q, gsc_q)
+        cc = crawl_cannibals(q, inv)
+        cannibal = {"urls": gc, "method": "gsc_pages"} if gc else ({"urls": cc, "method": "crawl_title_h1"} if len(cc) >= 2 else None)
+        if cannibal and gc and len(cc) >= 2:
+            cannibal["crawl_urls"] = cc
+        doc = {"kind": "keyword", "key": q, "location": loc, "text": q, "target_url": page["url"] if page else None,
+               "action": "optimise" if page else "create", "match": {"method": m["method"], "score": m["score"], "notes": [] if page else reasons},
+               "page": _page_of(page), "cannibal": cannibal,
+               "metrics": {"volume": it.get("volume"), "impressions": it.get("impressions"), "position": it.get("position")}}
+        out.append(doc)
+        if loc in (None, main) or q not in kw_target:
+            kw_target[q] = doc
+    if prompt_set:
+        prompts = list(col("ve_prompts").find({"site_id": prompt_set["site_id"], "prompt_set_version": prompt_set["version"]}).sort("code", 1))
+        pseen = set()
+        for p in prompts:
+            pid = p.get("prompt_id") or str(p["_id"])
+            if pid in pseen:
+                continue
+            pseen.add(pid)
+            sq = (p.get("source_query") or p.get("parent_source_query") or "").strip().lower() or None
+            kt = kw_target.get(sq) if sq else None
+            if kt and kt["target_url"]:
+                m, reasons, page = {"method": "source_query", "score": 1.0}, [], inv.get(_norm(kt["target_url"]))
+            else:
+                base = sq or p.get("topic") or ""
+                if base:
+                    m, reasons = match_query(base, inv, gsc_q, dfs_u)
+                else:
+                    m, reasons = {"key": None, "method": "none", "score": None}, ["the prompt has no source query or topic to match"]
+                page = inv.get(m.get("key")) if m.get("key") else None
+                if kt and not page:
+                    reasons = [f'its source keyword "{sq}" has no page either'] + reasons
+            out.append({"kind": "prompt", "key": pid, "location": main, "text": p.get("prompt"), "target_url": page["url"] if page else None,
+                        "action": "optimise" if page else "create",
+                        "match": {"method": m["method"] if page else "none", "score": m["score"] if page else None, "notes": [] if page else reasons},
+                        "page": _page_of(page), "cannibal": None, "source_query": sq, "campaign": p.get("campaign"),
+                        "metrics": {"impressions": p.get("impressions")}})
+    return out
+
+
+# ---------------- recommendations ----------------
+
+def cluster_key(text: str) -> str:
+    return " ".join(sorted(_toks(text)))
+
+
+def _create_recs(targets: list[dict]) -> dict:
+    """One create rec per topic: targets whose (source) keyword has the same stemmed words."""
+    groups: dict = {}
+    for t in targets:
+        if t["action"] != "create":
+            continue
+        base = t["key"] if t["kind"] == "keyword" else (t.get("source_query") or t.get("text") or "")
+        ck = cluster_key(base)
+        if not ck:
+            continue
+        g = groups.setdefault(ck, {"keywords": {}, "prompts": [], "locations": set(), "why": []})
+        if t["kind"] == "keyword":
+            k = g["keywords"].setdefault(t["key"], {"keyword": t["key"], "volume": {}, "impressions": t["metrics"].get("impressions")})
+            if t.get("location") is not None or t["metrics"].get("volume") is not None:
+                k["volume"][t.get("location") or "unknown"] = t["metrics"].get("volume")
+        else:
+            g["prompts"].append({"prompt_id": t["key"], "prompt": t.get("text"), "source_query": t.get("source_query")})
+        if t.get("location"):
+            g["locations"].add(t["location"])
+        for r in t["match"].get("notes") or []:
+            if r not in g["why"]:
+                g["why"].append(r)
+    return groups
+
+
+def _rec(site_id, crawl_id, rule, priority, url, problem, fix, metrics, ck, t):
+    from . import rules
+    return {"site_id": site_id, "crawl_id": str(crawl_id) if crawl_id else None, "ruleset_version": rules.ruleset_version(), "rule_id": rule,
+            "kind": rule, "family": "Target", "priority": priority, "url": url, "post_id": None, "problem": problem,
+            "evidence": {"metrics": metrics, "selector": None}, "fix": fix, "copy": None, "apply": None, "cluster_key": ck,
+            "status": "proposed", "created_at": t, "source": "engine"}
+
+
+def write_recs(site_id: str, crawl_id, targets: list[dict], run_id) -> dict:
+    """Create-page and cannibalisation recs (and findings). Never applies anything.
+    A proposed one whose topic now has a page (or no longer competes) is resolved."""
+    rc, t = col("ve_recommendations"), _now()
+    groups = _create_recs(targets)
+    docs, findings = [], []
+    for ck, g in groups.items():
+        kws = list(g["keywords"].values())
+        head = kws[0]["keyword"] if kws else (g["prompts"][0].get("source_query") or g["prompts"][0]["prompt"])
+        vols = [v for k in kws for v in k["volume"].values() if isinstance(v, (int, float))]
+        imps = [k["impressions"] for k in kws if isinstance(k.get("impressions"), (int, float))]
+        locs = sorted(g["locations"])
+        vol_txt = f"{max(vols)} searches a month" if vols else "search volume unknown"
+        problem = (f'No page on the site targets "{head}" ({vol_txt}' + (f", {sum(imps)} Search Console impressions" if imps else "")
+                   + (f" in {', '.join(locs)}" if locs else "") + "). "
+                   + (f"{len(kws)} keyword(s) and {len(g['prompts'])} AI prompt(s) on this topic have no page to rank or be cited. " if g["prompts"] else "")
+                   + "Why no page matched: " + "; ".join(g["why"][:4]) + ".")
+        fix = (f'Create one page built for "{head}": put the term in the URL, title and H1, answer it in the first 100 words, '
+               "cover the related keywords and prompts listed in the evidence, and link to it from the closest existing pages.")
+        metrics = {"keywords": kws, "prompts": g["prompts"][:20], "volume": max(vols) if vols else None, "impressions": sum(imps) if imps else None,
+                   "locations": locs, "why": g["why"], "target_run_id": str(run_id)}
+        docs.append(_rec(site_id, crawl_id, CREATE_RULE, 1 if (imps and sum(imps) > 0) else 2, None, problem, fix, metrics, ck, t))
+
+    cann = {}
+    for x in targets:
+        if x["kind"] == "keyword" and x.get("cannibal"):
+            urls = tuple(sorted(x["cannibal"]["urls"]))
+            c = cann.setdefault(urls, {"keywords": [], "method": x["cannibal"]["method"], "target": x["target_url"]})
+            if x["key"] not in c["keywords"]:
+                c["keywords"].append(x["key"])
+    for urls, c in cann.items():
+        ck = "|".join(_norm(u) for u in urls)
+        src = "Search Console shows Google splitting the search between" if c["method"] == "gsc_pages" else "Their titles or H1s all target the same words:"
+        problem = f'{len(urls)} pages compete for "{c["keywords"][0]}"' + (f" and {len(c['keywords']) - 1} more keyword(s)" if len(c["keywords"]) > 1 else "") + f". {src} " + ", ".join(urls) + "."
+        fix = ("Pick one page to own this search" + (f" (the current target is {c['target']})" if c["target"] else "")
+               + ". Merge the other page into it and redirect it, or change the other page's title and H1 to a different search and link from it to the main page.")
+        metrics = {"keywords": c["keywords"], "pages": list(urls), "method": c["method"], "target_url": c["target"], "target_run_id": str(run_id)}
+        url = c["target"] if c["target"] in urls else urls[0]
+        docs.append(_rec(site_id, crawl_id, CANNIBAL_RULE, 2, url, problem, fix, metrics, ck, t))
+        if crawl_id:
+            findings.append({"rule_id": CANNIBAL_RULE, "family": "Target", "priority": 2, "url": url, "problem": problem, "fix": fix,
+                             "evidence": {"metrics": metrics, "selector": None}, "site_id": site_id, "crawl_id": crawl_id,
+                             "ruleset_version": docs[-1]["ruleset_version"], "created_at": t})
+
+    open_ = {(r["rule_id"], r.get("cluster_key")): r for r in rc.find(
+        {"site_id": site_id, "rule_id": {"$in": [CREATE_RULE, CANNIBAL_RULE]}, "status": {"$in": ["proposed", "approved", "rejected"]}})}
+    fired = {(d["rule_id"], d["cluster_key"]) for d in docs}
+    resolved = 0
+    for key, r in open_.items():
+        if r["status"] == "proposed" and key not in fired:
+            rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_target_run": str(run_id)}})
+            resolved += 1
+    new = [d for d in docs if (d["rule_id"], d["cluster_key"]) not in open_]
+    if new:
+        rc.insert_many(new)
+    if findings:
+        col("ve_findings").delete_many({"site_id": site_id, "crawl_id": crawl_id, "rule_id": CANNIBAL_RULE})
+        col("ve_findings").insert_many(findings)
+    return {"new": len(new), "resolved": resolved, "create_topics": len(groups), "cannibal_groups": len(cann)}
+
+
+def run(site: dict, run_id=None) -> dict:
+    """Build and save this run's targets, then the create and cannibalisation recs."""
+    site_id = site["site_id"]
+    run_id = run_id or ObjectId()
+    kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+    ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
+    if not kw and not ps:
+        return {"status": "skipped", "note": "No keyword shortlist or prompt set yet, so there is nothing to target."}
+    inv, crawl_id, inv_note = load_inventory(site)
+    gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "kind": "ranked_keywords"}, sort=[("created_at", -1)])
+    targets = build_targets(site, kw, ps, gsc, dfs, inv)
+    t = _now()
+    docs = [{**x, "site_id": site_id, "run_id": run_id, "created_at": t, "keyword_set_version": (kw or {}).get("version"),
+             "prompt_set_version": (ps or {}).get("version"), "crawl_id": crawl_id} for x in targets]
+    if docs:
+        # A retried geo job keeps its job id as run_id: its own earlier attempt is
+        # replaced so the batch still holds exactly one target per item. Other runs
+        # are never touched.
+        col("ve_targets").delete_many({"site_id": site_id, "run_id": run_id})
+        col("ve_targets").insert_many(docs)
+    recs = write_recs(site_id, crawl_id, targets, run_id) if crawl_id else {"new": 0, "resolved": 0, "note": "no crawl, so no create or cannibalisation recs"}
+    return {"status": "ok", "run_id": str(run_id), "targets": len(docs), "optimise": sum(x["action"] == "optimise" for x in targets),
+            "create": sum(x["action"] == "create" for x in targets), "recs": recs, "note": inv_note}
+
+
+# ---------------- baseline ----------------
+
+def _expected_engines(runs: list[dict]) -> list[str]:
+    from .llm_runs import ENGINES, SERP_ENGINES
+    serp = any(r.get("engine") in SERP_ENGINES for r in runs)
+    return list(ENGINES) + (list(SERP_ENGINES) if serp else [])
+
+
+def _ranks(site_id: str, kw: dict, gsc: dict | None, dfs: dict | None) -> tuple[list, list]:
+    items, missing = kw.get("items") or [], []
+    main = (kw.get("locations") or [None])[0]
+    gsc_q = _gsc_queries(gsc)
+    dfs_loc = (dfs or {}).get("location_name")
+    dfs_pos = {(k.get("keyword") or "").strip().lower(): k.get("position") for k in (dfs or {}).get("items") or [] if k.get("keyword")}
+    checks, by_kw = {}, {}
+    for c in col("ve_rank_checks").find({"site_id": site_id, "source": "itzfizz_rank_checker", "error": None}).sort("checked_at", 1):
+        checks[((c.get("keyword") or "").strip().lower(), c.get("location"))] = c  # latest wins
+        by_kw[(c.get("keyword") or "").strip().lower()] = c
+    out, seen, unchecked = [], set(), 0
+    for it in items:
+        q, loc = (it.get("keyword") or "").strip().lower(), it.get("location")
+        if not q or (q, loc) in seen:
+            continue
+        seen.add((q, loc))
+        g = gsc_q.get(q) if loc in (None, main) else None  # Search Console is site wide: only used for the main market
+        imp, clicks = (g or {}).get("impressions"), (g or {}).get("clicks")
+        row = {"keyword": q, "location": loc, "rank": None, "rank_source": None, "rank_checked_at": None,
+               "gsc_position": (g or {}).get("position"), "gsc_ctr": round(clicks / imp, 4) if g and imp and clicks is not None else None,
+               "gsc_clicks": clicks, "gsc_impressions": imp}
+        # A keyword with no location is checked in the profile's main country (ranks.targets).
+        c = checks.get((q, loc)) or (by_kw.get(q) if loc is None else None)
+        if c:
+            row.update(rank=c.get("rank"), rank_source="rank_checker", rank_checked_at=c.get("checked_at"), rank_url=c.get("url"))
+        else:
+            unchecked += 1
+            if g and g.get("position"):
+                row.update(rank=round(g["position"]), rank_source="gsc")
+            elif dfs_pos.get(q) and (dfs_loc is None or loc in (None, dfs_loc)):
+                row.update(rank=dfs_pos[q], rank_source="dataforseo")
+        out.append(row)
+    if unchecked:
+        missing.append(f"{unchecked} of {len(out)} keyword ranks have no Itzfizz rank checker result yet (Search Console or DataForSEO used instead)")
+    return out, missing
+
+
+def freeze_baseline(site_id: str) -> dict:
+    """Freeze the baseline for the current keyword and prompt set versions.
+    Returns {"status": "kept"|"frozen"|"incomplete"|"skipped", ...}."""
+    kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+    ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
+    if not kw or not ps:
+        return {"status": "skipped", "note": "No keyword set or prompt set yet, so there is no baseline to freeze."}
+    bc = col("ve_baselines")
+    ident = {"site_id": site_id, "keyword_set_version": kw["version"], "prompt_set_version": ps["version"]}
+    done = bc.find_one({**ident, "complete": True})
+    if done:
+        return {"status": "kept", "baseline_id": str(done["_id"]), "week_start": done.get("week_start")}
+
+    prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"prompt": 1, "prompt_id": 1}))
+    by_oid = {p["_id"]: p.get("prompt_id") or str(p["_id"]) for p in prompts}
+    by_text = {(p.get("prompt") or "").lower(): p.get("prompt_id") or str(p["_id"]) for p in prompts}
+    runs = list(col("ve_platform_runs").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"answer": 0}).sort("captured_at", 1))
+    engines = _expected_engines(runs)
+    weeks: dict = {}
+    for r in runs:
+        weeks.setdefault(r.get("week_start"), []).append(r)
+    pids = sorted(set(by_oid.values()))
+    chosen, chosen_missing = None, None
+    for ws in sorted(w for w in weeks if w is not None):
+        have = {(by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower()), r["engine"]) for r in weeks[ws]}
+        miss = []
+        for e in engines:
+            n = sum(1 for p in pids if (p, e) not in have)
+            if n:
+                miss.append(f"{e}: {n} of {len(pids)} prompts not run in the week of {ws.date().isoformat() if hasattr(ws, 'date') else ws}")
+        if not miss:
+            chosen, chosen_missing = ws, []
+            break
+        if chosen is None:
+            chosen, chosen_missing = ws, miss  # keep the first week as the provisional baseline
+    missing = list(chosen_missing or [])
+    if chosen is None:
+        missing.append("no AI answer runs yet for this prompt set")
+
+    per_engine, per_prompt = {}, {}
+    for r in weeks.get(chosen, []) if chosen is not None else []:
+        pid = by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower())
+        if pid is None:
+            continue
+        e = per_engine.setdefault(r["engine"], {"runs": 0, "answered": 0, "cited": 0, "mentioned": 0})
+        e["runs"] += 1
+        pp = per_prompt.setdefault((pid, r["engine"]), {"prompt_id": pid, "engine": r["engine"], "runs": 0, "answered": 0, "cited_runs": 0, "mentioned_runs": 0})
+        pp["runs"] += 1
+        if r.get("has_answer") is False:  # Google showed no AI answer: not a miss, not counted
+            continue
+        e["answered"] += 1
+        pp["answered"] += 1
+        if r.get("cited"):
+            e["cited"] += 1
+            pp["cited_runs"] += 1
+        if r.get("mentioned"):
+            e["mentioned"] += 1
+            pp["mentioned_runs"] += 1
+    for e in per_engine.values():
+        e["citation_rate"] = round(e["cited"] / e["answered"], 4) if e["answered"] else None
+        e["mention_rate"] = round(e["mentioned"] / e["answered"], 4) if e["answered"] else None
+    pp_list = [{**p, "cited": p["cited_runs"] > 0, "mentioned": p["mentioned_runs"] > 0} for p in per_prompt.values()]
+    pp_list.sort(key=lambda x: (x["prompt_id"], x["engine"]))
+
+    gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
+    dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "kind": "ranked_keywords"}, sort=[("created_at", -1)])
+    per_keyword, rmiss = _ranks(site_id, kw, gsc, dfs)
+    missing += rmiss
+    notes = [] if gsc else ["no Search Console data, so per query CTR and position are empty"]
+
+    doc = {**ident, "created_at": _now(), "week_start": chosen, "engines_expected": engines, "per_engine": per_engine,
+           "per_prompt": pp_list, "per_keyword": per_keyword, "complete": not missing, "missing": missing, "notes": notes,
+           "gsc_snapshot_id": (gsc or {}).get("_id"), "dfs_snapshot_id": (dfs or {}).get("_id"), "source": "engine"}
+    old = bc.find_one({**ident, "complete": False})
+    if old:
+        # An incomplete baseline is retaken; the filter keeps a complete one from ever being replaced.
+        bc.replace_one({"_id": old["_id"], "complete": False}, doc)
+        bid = old["_id"]
+    else:
+        bid = bc.insert_one(doc).inserted_id
+    return {"status": "frozen" if doc["complete"] else "incomplete", "baseline_id": str(bid), "week_start": chosen, "missing": missing}

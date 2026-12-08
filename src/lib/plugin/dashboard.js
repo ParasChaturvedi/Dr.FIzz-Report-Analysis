@@ -30,6 +30,8 @@ export const VE = {
   crawls: "ve_crawls",
   dfs: "ve_dfs_snapshots",
   targets: "ve_targets",
+  baselines: "ve_baselines",
+  rankChecks: "ve_rank_checks",
   weekly: "ve_weekly_reports",
   connections: "ve_connections",
 };
@@ -73,6 +75,42 @@ function sourceStatus(conn, snap, label, unlock) {
   if (snap) return { status: "ok", last_pulled_at: iso(snap.created_at), rows: snap.row_count ?? null, note: null };
   if (conn) return { status: "waiting", last_pulled_at: null, rows: null, note: `${label} is connected; the first pull has not run yet.` };
   return { status: "missing", last_pulled_at: null, rows: null, note: unlock };
+}
+
+// Baseline: prefer a complete one for the current keyword and prompt set
+// versions, then an incomplete one for them, then the newest complete one.
+async function pickBaseline(siteId, kwSet, prSet) {
+  const docs = await list(VE.baselines, { site_id: siteId }, { created_at: -1 }, 50);
+  if (!docs.length) return null;
+  const cur = (b) => b.keyword_set_version === kwSet?.version && b.prompt_set_version === prSet?.version;
+  const b = docs.find((x) => cur(x) && x.complete) || docs.find(cur) || docs.find((x) => x.complete) || docs[0];
+  return {
+    id: String(b._id), created_at: iso(b.created_at), week_start: iso(b.week_start),
+    keyword_set_version: b.keyword_set_version ?? null, prompt_set_version: b.prompt_set_version ?? null,
+    is_current: cur(b), complete: b.complete === true, missing: b.missing || [], notes: b.notes || [],
+    engines_expected: b.engines_expected || [], per_engine: b.per_engine || {},
+    per_keyword: (b.per_keyword || []).map((k) => ({ ...k, rank_checked_at: iso(k.rank_checked_at) })),
+    prompts_tracked: new Set((b.per_prompt || []).map((p) => p.prompt_id)).size,
+  };
+}
+
+// Latest Itzfizz rank checker result per keyword and location. When the
+// latest check failed, the last successful one is kept beside it.
+async function latestRanks(siteId) {
+  const c = await veCol(VE.rankChecks);
+  if (!c) return [];
+  const docs = await c.find({ site_id: siteId }, { projection: { keyword: 1, location: 1, rank: 1, url: 1, checked_at: 1, source: 1, error: 1, found: 1 } })
+    .sort({ checked_at: -1 }).limit(5000).toArray();
+  const out = new Map();
+  for (const d of docs) {
+    const k = `${String(d.keyword || "").trim().toLowerCase()}|${d.location || ""}`;
+    const row = { keyword: d.keyword, location: d.location || null, rank: d.rank ?? null, url: d.url || null, checked_at: iso(d.checked_at),
+      source: d.source || null, error: d.error || null, found: d.found ?? null };
+    const cur = out.get(k);
+    if (!cur) out.set(k, { ...row, last_ok: d.error ? null : undefined });
+    else if (cur.error && cur.last_ok === null && !d.error) cur.last_ok = row;
+  }
+  return [...out.values()].map(({ last_ok, ...r }) => ({ ...r, last_ok: last_ok || null }));
 }
 
 export async function buildDashboard(site, key) {
@@ -138,7 +176,11 @@ export async function buildDashboard(site, key) {
     return c ? (await c.findOne({ site_id: siteId, status: "active" }, { sort: { version: -1 } })) || (await c.findOne({ site_id: siteId }, { sort: { version: -1 } })) : null;
   })()]);
   const prompts = prSet ? await list(VE.prompts, { site_id: siteId, prompt_set_version: prSet.version }, { campaign: 1, code: 1 }) : [];
-  const targets = await list(VE.targets, { site_id: siteId }, { kind: 1, label: 1 });
+  // Targets: each engine run inserts a new batch; only the newest run_id is shown.
+  const lastTarget = await latest(VE.targets, siteId);
+  const targets = lastTarget ? await list(VE.targets, { site_id: siteId, run_id: lastTarget.run_id }, { kind: 1, text: 1, location: 1 }, 2000) : [];
+  const baseline = await pickBaseline(siteId, kwSet, prSet);
+  const ranks = await latestRanks(siteId);
   // Runs of the current prompt-set version only, so weeks compare like with like.
   const runQuery = prSet ? { site_id: siteId, prompt_set_version: prSet.version } : null;
   const runsCol = runQuery ? await veCol(VE.runs) : null;
@@ -293,7 +335,14 @@ export async function buildDashboard(site, key) {
       note: kwSet || prSet ? null : "The shortlist is built after Analyze has Search Console and DataForSEO data for your target locations.",
     },
     target: {
-      map: targets.map(strip),
+      map: targets.map(({ _id, run_id, crawl_id, site_id, ...x }) => ({ id: String(_id), ...x, created_at: iso(x.created_at) })),
+      map_run: lastTarget ? { run_id: String(lastTarget.run_id), created_at: iso(lastTarget.created_at), keyword_set_version: lastTarget.keyword_set_version ?? null,
+        prompt_set_version: lastTarget.prompt_set_version ?? null } : null,
+      map_note: lastTarget ? null : "No targets yet. They are set on the next AI answer check, after the shortlist and prompt set are built.",
+      baseline,
+      baseline_note: baseline ? null : "No baseline yet. It is frozen from the first full week of AI answer checks for the current keyword and prompt sets.",
+      ranks,
+      ranks_note: ranks.length ? null : "No rank checks yet. The Itzfizz rank checker runs weekly once it is set up on the engine.",
       engines: perEngine,
       engines_latest: latestEngine,
       baseline_week: baselineWeek,

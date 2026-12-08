@@ -4,7 +4,10 @@ so weeks compare like with like), C3 AI answer runs on ChatGPT, Claude, Gemini
 and Perplexity, and F the weekly report with the SEO and GEO scores."""
 from __future__ import annotations
 
-from . import budget, llm_runs, measure, shortlist
+import logging
+import traceback
+
+from . import budget, llm_runs, measure, shortlist, target
 from .db import col
 
 
@@ -40,6 +43,18 @@ def run(job: dict, lease) -> dict:
         else:
             notes.append(why or "The prompt set could not be written.")
 
+    # Stage 3 Target: one page per keyword and prompt (optimise or create), cannibalisation.
+    targets = None
+    if kw or ps:
+        lease.progress("targets", "matching keywords and prompts to pages")
+        try:
+            targets = target.run(site, job["_id"])
+            if targets.get("note"):
+                notes.append(targets["note"])
+        except Exception as e:  # noqa: BLE001 - targets must not stop the AI runs and the weekly report
+            logging.getLogger("dfve").error("targets failed: %s", traceback.format_exc())
+            notes.append(f"Targets were not built: {type(e).__name__}.")
+
     # C3: this week's AI answers.
     runs = None
     if ps:
@@ -51,5 +66,12 @@ def run(job: dict, lease) -> dict:
     # F: weekly report and scores.
     lease.progress("measure", "weekly report")
     report = measure.build(site)
+    # Baseline: frozen once per keyword and prompt set version, after this week's runs exist.
+    baseline = None
+    try:
+        baseline = target.freeze_baseline(site_id)
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
+        notes.append(f"The baseline was not saved: {type(e).__name__}.")
     return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
-            "ai_runs": runs, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}
+            "targets": targets, "baseline": baseline, "ai_runs": runs, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}

@@ -46,3 +46,17 @@ RENDER_TIMEOUT_MS = 20_000
 # Blog listing pages followed through rel=next / page 2, 3 ... links.
 PAGINATION_MAX = int(os.environ.get("DFVE_PAGINATION_MAX", "20"))
 USER_AGENT = "DoctorFizzBot/1.0 (+https://app.doctorfizz.com)"
+
+# Weekly ranks from the Itzfizz keyword rank checker (VPS worker, same env names
+# the Keyword-rank-checker app uses). Either empty = the ranks job is skipped.
+RANK_WORKER_URL = os.environ.get("RANK_WORKER_URL", "").strip().rstrip("/")
+RANK_WORKER_SECRET = os.environ.get("RANK_WORKER_SECRET", "").strip()
+# Google result pages scanned per keyword; the worker accepts 1, 2, 3, 5 or 10.
+RANK_DEPTH_PAGES = int(os.environ.get("DFVE_RANK_DEPTH_PAGES", "3"))
+if RANK_DEPTH_PAGES not in (1, 2, 3, 5, 10):
+    RANK_DEPTH_PAGES = 3
+RANK_MAX_CHECKS = int(os.environ.get("DFVE_RANK_MAX_CHECKS", "120"))
+RANK_PACE_SECONDS = float(os.environ.get("DFVE_RANK_PACE_SECONDS", "8"))
+RANK_BATCH_SIZE = max(1, int(os.environ.get("DFVE_RANK_BATCH_SIZE", "10")))
+RANK_BATCH_PAUSE_SECONDS = float(os.environ.get("DFVE_RANK_BATCH_PAUSE_SECONDS", "60"))
+RANK_TIMEOUT_SECONDS = float(os.environ.get("DFVE_RANK_TIMEOUT_SECONDS", "40"))

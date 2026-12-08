@@ -30,11 +30,11 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 3.5 Prompt fan-out, and use the prompt-set-architect method properly; unique_prompt field
 
 ## Block 4. Target stage (mostly missing)
-- [ ] 4.1 Join every keyword and prompt to a crawled page; label "optimise" or "create"; one target URL each; write `ve_targets`
-- [ ] 4.2 "Create a new page" recommendations for unmatched targets
-- [ ] 4.3 Cannibalisation check that also works without GSC (crawl based)
-- [ ] 4.4 Use the Itzfizz keyword rank checker (VPS) for weekly ranks per location
-- [ ] 4.5 Save a frozen baseline: citation and mention rate per engine, rank, CTR and position per query
+- [x] 4.1 Join every keyword and prompt to a crawled page; label "optimise" or "create"; one target URL each; write `ve_targets`
+- [x] 4.2 "Create a new page" recommendations for unmatched targets
+- [x] 4.3 Cannibalisation check that also works without GSC (crawl based)
+- [x] 4.4 Use the Itzfizz keyword rank checker (VPS) for weekly ranks per location
+- [x] 4.5 Save a frozen baseline: citation and mention rate per engine, rank, CTR and position per query
 
 ## Block 5. Recommend: rules engine
 - [ ] 5.1 Move rules into `rules/v1.yaml`; ruleset_version on every output (findings, recs, weekly report, scores)
