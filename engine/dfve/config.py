@@ -40,4 +40,9 @@ REANALYZE_DAYS = 7
 
 MAX_PAGES = int(os.environ.get("DFVE_MAX_PAGES", "500"))
 CRAWL_WORKERS = 4
+# Headless Chromium render for pages flagged needs_render (Python Playwright, optional).
+RENDER_MAX = int(os.environ.get("DFVE_RENDER_MAX", "25"))
+RENDER_TIMEOUT_MS = 20_000
+# Blog listing pages followed through rel=next / page 2, 3 ... links.
+PAGINATION_MAX = int(os.environ.get("DFVE_PAGINATION_MAX", "20"))
 USER_AGENT = "DoctorFizzBot/1.0 (+https://app.doctorfizz.com)"

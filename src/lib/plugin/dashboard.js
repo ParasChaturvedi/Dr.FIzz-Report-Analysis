@@ -23,6 +23,9 @@ export const VE = {
   gsc: "ve_gsc_snapshots",
   ga4: "ve_ga4_snapshots",
   bing: "ve_bing_snapshots",
+  bingAi: "ve_bing_ai_snapshots",
+  bingSubmissions: "ve_bing_submissions",
+  gscAi: "ve_gsc_ai_snapshots",
   crawls: "ve_crawls",
   dfs: "ve_dfs_snapshots",
   targets: "ve_targets",
@@ -107,6 +110,12 @@ export async function buildDashboard(site, key) {
     latestAnalyze(siteId),
   ]);
   const gconn = await getGoogleConn(siteId);
+  // AI report uploads (not in either API yet) and Bing URL submissions.
+  const [gscAi, bingAi, bingSubs] = await Promise.all([
+    latest(VE.gscAi, siteId), latest(VE.bingAi, siteId), list(VE.bingSubmissions, { site_id: siteId }, { created_at: -1 }, 10),
+  ]);
+  const aiCsv = (snap) => (snap ? { created_at: iso(snap.created_at), kind: snap.kind, row_count: snap.row_count ?? null, totals: snap.totals || null,
+    by_feature: snap.by_feature || null, top_rows: (snap.rows || []).slice(0, 25) } : null);
   // Crawl findings of the latest crawl, flattened for the issues table.
   const findings = crawl?._id ? await list(VE.findings, { site_id: siteId, crawl_id: crawl._id }, { priority: 1, rule_id: 1, url: 1 }, 1000) : [];
 
@@ -212,9 +221,16 @@ export async function buildDashboard(site, key) {
     } : { status: "not_connected" },
     bing: conn("bing") ? { status: "connected", site_url: conn("bing").bing_site_url || null, last_pull_at: iso(conn("bing").last_pull_at), last_pull: conn("bing").last_pull || null } : { status: "not_connected" },
     bing_data: bing && bing.status === "ok" ? { source: bing.source || null, window: bing.window || null, totals: bing.totals || null, created_at: iso(bing.created_at), top_queries: (bing.top_queries || []).slice(0, 50) } : null,
+    // Bing crawl issues from the latest API pull (null when never pulled; error when the call failed).
+    bing_crawl: bing && (bing.crawl_issues || bing.crawl_issues_error) ? { created_at: iso(bing.created_at), error: bing.crawl_issues_error || null,
+      total: bing.crawl_issues ? bing.crawl_issues.length : null, items: (bing.crawl_issues || []).slice(0, 100) } : null,
+    bing_submissions: bingSubs.map(({ _id, site_id, ...x }) => ({ ...x, created_at: iso(x.created_at) })),
+    csv_google_ai: aiCsv(gscAi),
+    csv_bing_ai: aiCsv(bingAi),
     csv_google: gsc && gsc.source === "csv" ? { created_at: iso(gsc.created_at), queries: (gsc.top_queries || []).length, pages: (gsc.top_pages || []).length } : null,
     google_data: {
-      gsc: gsc && gsc.status === "ok" ? { window: gsc.window, property: gsc.property, totals: gsc.totals, top_queries: (gsc.top_queries || []).slice(0, 150), top_pages: (gsc.top_pages || []).slice(0, 60) } : null,
+      gsc: gsc && gsc.status === "ok" ? { window: gsc.window, property: gsc.property, totals: gsc.totals, top_queries: (gsc.top_queries || []).slice(0, 150), top_pages: (gsc.top_pages || []).slice(0, 60),
+        by_country: gsc.by_country || null, by_country_error: gsc.by_country_error || null, by_date: gsc.by_date || null, by_date_error: gsc.by_date_error || null } : null,
       ga4: ga4 && ga4.status === "ok" ? { window: ga4.window, property: ga4.property, totals: ga4.totals, ai_referrals: ga4.ai_referrals || [], ai_note: ga4.ai_note || null, landing_pages: (ga4.landing_pages || []).slice(0, 60) } : null,
     },
     // What exists today. The UI only offers or promises what is true here.
@@ -244,6 +260,8 @@ export async function buildDashboard(site, key) {
       cuts_note: gsc ? null : "Regex cuts need Search Console data. They appear after the first Search Console pull.",
       window: gsc?.window || null,
       index_status: gsc?.index_status || [],
+      // Search Console sitemaps.list from the latest pull (null when never listed).
+      sitemaps: gsc && gsc.source !== "csv" && (gsc.sitemaps || gsc.sitemaps_error) ? { items: gsc.sitemaps || [], error: gsc.sitemaps_error || null, created_at: iso(gsc.created_at) } : null,
       index_summary: gsc?.index_summary || (gsc?.index_error ? { inspected: 0, candidates: 0, indexed: 0, not_indexed: 0, failed: 1, error: gsc.index_error } : null),
       technical_issues: findings.map((f) => ({
         issue: f.problem, url: f.url, priority: f.priority, family: f.family, rule_id: f.rule_id,

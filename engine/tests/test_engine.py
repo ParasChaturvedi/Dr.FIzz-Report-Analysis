@@ -174,3 +174,21 @@ def test_signals_from_google_wp_and_geo():
         assert r in ids, r
     urls = [f["url"] for f in signals.evaluate(crawl, gsc, ga4, inv) if f["rule_id"] == "wp.not_crawlable"]
     assert urls == ["https://ex.com/orphan/"]
+
+
+def test_bing_crawl_issue_signal():
+    from dfve import signals
+    crawl = {"base": "https://ex.com/", "discovery": {}, "pages": []}
+    bing = {"status": "ok", "top_queries": [], "crawl_issues": [
+        {"url": "https://ex.com/gone/", "issues": ["Code4xx"], "http_code": 404},
+        {"url": "https://ex.com/moved/", "issues": ["Code301"], "http_code": 301},
+        {"url": "https://ex.com/blocked/", "issues": ["BlockedByRobotsTxt", "Code302"], "http_code": None},
+        {"url": "https://ex.com/none/", "issues": [], "http_code": 200}]}
+    found = [f for f in signals.evaluate(crawl, None, None, None, bing) if f["rule_id"] == "bing.crawl_issue"]
+    assert [f["url"] for f in found] == ["https://ex.com/gone/", "https://ex.com/blocked/"]
+    assert all(f["priority"] == 2 for f in found)
+    assert found[0]["evidence"]["metrics"] == {"issues": ["Code4xx"], "http_code": 404}
+    assert "HTTP 404" in found[0]["problem"] and "Code4xx" in found[0]["problem"]
+    assert "bing.crawl_issue" in signals.SIGNAL_NAMES
+    # crawl issues call failed (None) or a CSV snapshot: nothing raised
+    assert not [f for f in signals.evaluate(crawl, None, None, None, {"status": "ok", "crawl_issues": None}) if f["rule_id"] == "bing.crawl_issue"]

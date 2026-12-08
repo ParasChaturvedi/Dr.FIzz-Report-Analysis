@@ -6,10 +6,11 @@
 // Records carry event_id (unique per change) and event_at (when it happened on
 // the site), so a record the plugin re-sends after a network failure is stored
 // once, and a late record never moves a recommendation's status backwards.
-import { NextResponse } from "next/server";
+import { NextResponse, after } from "next/server";
 import { ObjectId } from "mongodb";
 import { verifySignedRequest } from "@/lib/plugin/sites";
 import { VE, veCol } from "@/lib/plugin/dashboard";
+import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -104,6 +105,17 @@ export async function POST(req) {
       { _id: recId, $or: [{ status_event_at: { $exists: false } }, { status_event_at: null }, { status_event_at: { $lte: eventAt } }] },
       { $set: { status: b.action === "applied" ? "applied" : "approved", [`${b.action}_at`]: eventAt, status_event_at: eventAt } }
     );
+  }
+  // The page changed: tell Bing (when connected) so it recrawls it. Runs after the
+  // response is sent, so the plugin (8 to 20 s timeouts) never waits on Bing.
+  // Logged in ve_bing_submissions with the change id. Never fails the change record.
+  if (b.action === "applied" && doc.url) {
+    const site = v.site, url = doc.url, changeId = doc._id ? String(doc._id) : null;
+    after(async () => {
+      try {
+        if (await getBingConn(site.site_id)) await submitBingUrls(site, [url], { reason: "applied", change_id: changeId });
+      } catch { /* Bing is optional */ }
+    });
   }
   return NextResponse.json({ ok: true });
 }

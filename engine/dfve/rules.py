@@ -93,7 +93,8 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
         if p.get("needs_render"):
             out.append(_f("page.needs_js", "Technical", 2, u, "Almost no text is in the HTML; the content seems to need JavaScript.",
                           "Make sure the main content is in the server HTML (server rendering or a static fallback) so search and AI crawlers can read it.",
-                          {"word_count": p.get("word_count")}))
+                          {"word_count": p.get("html_word_count", p.get("word_count")), "rendered": bool(p.get("rendered")),
+                           "rendered_word_count": p.get("word_count") if p.get("rendered") else None}))
     for p in indexable:
         u = p["url"]
         t = (p.get("title") or "").strip()

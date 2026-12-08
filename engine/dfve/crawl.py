@@ -3,12 +3,18 @@ schema and word count. Page list comes from robots.txt sitemaps, the common
 sitemap paths and RSS, never from a model. Blocked or failed URLs are kept with
 their status so nothing is silently dropped.
 
-Plain HTTP fetch only. Pages that look like they need JavaScript to show their
-content are flagged (needs_render) rather than guessed at."""
+Plain HTTP fetch first. Pages that look like they need JavaScript to show their
+content are flagged (needs_render); up to RENDER_MAX of them are then rendered in
+headless Chromium (Python Playwright, optional) and parsed again. If Playwright
+is not installed the pages stay flagged and the crawl notes say why.
+
+Blog inventory (url, title, source, lastmod or published) comes only from the
+sitemap, the RSS feed and paginated blog listing pages, never from a model."""
 from __future__ import annotations
 
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urldefrag, urljoin, urlparse
@@ -56,22 +62,162 @@ def _get(c: httpx.Client, url: str):
 
 
 # ── discovery ────────────────────────────────────────────────────────────────
-def _parse_sitemap(xml_text: str):
+def _parse_sitemap(xml_text: str, lastmods: dict | None = None):
     urls, maps = [], []
     try:
         root = ElementTree.fromstring(xml_text.encode("utf-8", "ignore"))
     except ElementTree.ParseError:
         return urls, maps
+    parent_is_index = root.tag.split("}")[-1] == "sitemapindex"
     for el in root.iter():
         tag = el.tag.split("}")[-1]
         if tag == "loc" and el.text:
-            parent_is_index = root.tag.split("}")[-1] == "sitemapindex"
             (maps if parent_is_index else urls).append(el.text.strip())
+        elif tag in ("url", "sitemap") and lastmods is not None:
+            loc = lm = None
+            for ch in el:
+                t = ch.tag.split("}")[-1]
+                if t == "loc" and ch.text:
+                    loc = ch.text.strip()
+                elif t == "lastmod" and ch.text:
+                    lm = ch.text.strip()
+            if loc and lm:
+                lastmods[loc] = lm
     return urls, maps
 
 
+# ── blog inventory helpers (sitemap, RSS, pagination only) ──────────────────
+BLOG_INDEX_RE = re.compile(r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(blog|news|articles|insights|posts|stories|journal)/?$", re.I)
+BLOG_SECTION_RE = re.compile(r"^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(blog|news|articles|insights|posts|stories|journal)/[^/]+", re.I)
+DATED_POST_RE = re.compile(r"^/(?:19|20)\d{2}/\d{1,2}/(?:\d{1,2}/)?[^/]+")
+POST_SITEMAP_RE = re.compile(r"(post-sitemap|sitemap-posts|posts-post|sitemap-post\b|blog|news|article)", re.I)
+NOT_POST_RE = re.compile(r"/(page/\d+|tag|tags|category|categories|author|feed|wp-json|search|comments)(/|$)|[?&](paged?|s)=", re.I)
+
+
+def is_blog_index(u: str) -> bool:
+    return bool(BLOG_INDEX_RE.match(urlparse(u).path or "/"))
+
+
+def is_blog_post_url(u: str) -> bool:
+    path = urlparse(u).path or "/"
+    if NOT_POST_RE.search(u) or is_blog_index(u):
+        return False
+    return bool(BLOG_SECTION_RE.match(path) or DATED_POST_RE.match(path))
+
+
+def _parse_feed(text: str) -> list[dict]:
+    """Items of an RSS or Atom feed: url, title, published (as written in the feed)."""
+    items = []
+    try:
+        root = ElementTree.fromstring(text.encode("utf-8", "ignore"))
+    except ElementTree.ParseError:
+        return items
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag not in ("item", "entry"):
+            continue
+        url = title = pub = None
+        for ch in el:
+            t = ch.tag.split("}")[-1]
+            if t == "link":
+                href = ch.get("href")
+                if href and ch.get("rel", "alternate") == "alternate":
+                    url = url or href.strip()
+                elif ch.text and ch.text.strip():
+                    url = url or ch.text.strip()
+            elif t == "title" and ch.text:
+                title = ch.text.strip()
+            elif t in ("pubDate", "published", "updated", "date") and ch.text and not pub:
+                pub = ch.text.strip()
+        if url:
+            items.append({"url": url, "title": title, "published": pub})
+    return items
+
+
+def _rel_has(el, token: str) -> bool:
+    rel = el.get("rel")
+    if not rel:
+        return False
+    toks = rel if isinstance(rel, list) else str(rel).split()
+    return token in [t.lower() for t in toks]
+
+
+def parse_listing(html: str, page_url: str, host: str, page_no: int = 1) -> dict:
+    """One blog listing page: the next listing URL (rel=next in <link> or <a>,
+    else a page/N+1 or ?paged=N+1 link) and the post links on it."""
+    soup = BeautifulSoup(html, "html.parser")
+    nxt = None
+    for el in soup.find_all(["link", "a"], href=True):
+        if _rel_has(el, "next"):
+            cand = norm_url(urljoin(page_url, el["href"]))
+            if same_site(cand, host) and cand != norm_url(page_url):
+                nxt = cand
+                break
+    if not nxt:
+        want = page_no + 1
+        pat = re.compile(rf"(/page/{want}/?$|[?&](paged|page)={want}(&|$))", re.I)
+        for a in soup.find_all("a", href=True):
+            cand = norm_url(urljoin(page_url, a["href"]))
+            if same_site(cand, host) and pat.search(cand):
+                nxt = cand
+                break
+    posts, seen = [], set()
+    base_path = urlparse(page_url).path
+    base_path = re.sub(r"page/\d+/?$", "", base_path)
+
+    def add(a, title=None, published=None):
+        href = a.get("href", "").strip()
+        if not href or href.startswith(("mailto:", "tel:", "javascript:", "#")):
+            return
+        u = norm_url(urljoin(page_url, href))
+        if not same_site(u, host) or SKIP_EXT.search(u) or NOT_POST_RE.search(u) or is_blog_index(u):
+            return
+        if urlparse(u).path in ("/", "", base_path) or u in seen:
+            return
+        seen.add(u)
+        posts.append({"url": u, "title": (title or a.get_text(" ", strip=True) or None), "published": published})
+
+    articles = soup.find_all("article")
+    if articles:
+        for art in articles:
+            tm = art.find("time")
+            pub = (tm.get("datetime") or tm.get_text(" ", strip=True)) if tm else None
+            h = art.find(["h1", "h2", "h3", "h4"])
+            a = (h.find("a", href=True) if h else None) or art.find("a", href=True)
+            if a:
+                add(a, h.get_text(" ", strip=True) if h else None, pub or None)
+    else:
+        # No <article> markup: links that sit under the listing path or look like dated posts.
+        for a in soup.find_all("a", href=True):
+            u = norm_url(urljoin(page_url, a["href"]))
+            path = urlparse(u).path
+            if (base_path not in ("", "/") and path.startswith(base_path) and path != base_path) or DATED_POST_RE.match(path):
+                add(a)
+    return {"next": nxt, "posts": posts}
+
+
+def paginate(fetch, start_url: str, host: str, max_pages: int = config.PAGINATION_MAX, allowed=None) -> dict:
+    """Follow a blog listing through its next pages. fetch(url) returns HTML or None."""
+    pages, posts, seen_posts = [], [], set()
+    url, n = norm_url(start_url), 1
+    while url and len(pages) < max_pages and url not in pages:
+        if allowed and not allowed(url):
+            break
+        html = fetch(url)
+        if not html:
+            break
+        pages.append(url)
+        res = parse_listing(html, url, host, n)
+        for p in res["posts"]:
+            if p["url"] not in seen_posts:
+                seen_posts.add(p["url"])
+                posts.append({**p, "listing": url})
+        url, n = res["next"], n + 1
+    return {"pages": pages, "posts": posts}
+
+
 def discover(c: httpx.Client, base: str, host: str) -> dict:
-    out = {"robots": None, "sitemaps": [], "sitemap_urls": [], "feed_urls": [], "notes": []}
+    out = {"robots": None, "sitemaps": [], "sitemap_urls": [], "sitemap_blog": [], "feed_urls": [], "feed_items": [], "notes": []}
     rp = RobotFileParser()
     r = _get(c, urljoin(base, "/robots.txt"))
     sm_queue = []
@@ -86,7 +232,7 @@ def discover(c: httpx.Client, base: str, host: str) -> dict:
         rp.parse([])
     sm_queue += [urljoin(base, p) for p in SITEMAP_PATHS]
 
-    seen_maps, urls = set(), []
+    seen_maps, urls, lastmods, post_map_urls = set(), [], {}, set()
     while sm_queue and len(seen_maps) < MAX_SITEMAPS:
         sm = sm_queue.pop(0)
         if sm in seen_maps:
@@ -95,18 +241,27 @@ def discover(c: httpx.Client, base: str, host: str) -> dict:
         r = _get(c, sm)
         if r is None or r.status_code != 200 or "<" not in r.text[:200]:
             continue
-        u, m = _parse_sitemap(r.text)
+        u, m = _parse_sitemap(r.text, lastmods)
         if u or m:
             out["sitemaps"].append(sm)
         urls += u
+        if POST_SITEMAP_RE.search(urlparse(sm).path):
+            post_map_urls.update(norm_url(x) for x in u)
         sm_queue += [x for x in m if x not in seen_maps]
     out["sitemap_urls"] = list(dict.fromkeys(norm_url(u) for u in urls if same_site(u, host) and not SKIP_EXT.search(u)))
+    lm = {norm_url(k): v for k, v in lastmods.items()}
+    # Blog posts in the sitemap: listed in a post sitemap, or under a blog path, or a dated URL.
+    out["sitemap_blog"] = [{"url": u, "lastmod": lm.get(u)} for u in out["sitemap_urls"]
+                           if (u in post_map_urls and not NOT_POST_RE.search(u) and not is_blog_index(u) and urlparse(u).path not in ("", "/"))
+                           or is_blog_post_url(u)]
 
     for fp in FEED_PATHS:
         r = _get(c, urljoin(base, fp))
         if r is not None and r.status_code == 200 and ("<rss" in r.text[:500] or "<feed" in r.text[:500]):
             links = re.findall(r"<link>([^<]+)</link>", r.text) + re.findall(r'<link[^>]+href="([^"]+)"', r.text)
             out["feed_urls"] = list(dict.fromkeys(norm_url(u) for u in links if same_site(u, host) and not SKIP_EXT.search(u)))
+            out["feed_items"] = [{**it, "url": norm_url(it["url"])} for it in _parse_feed(r.text)
+                                 if same_site(it["url"], host) and not SKIP_EXT.search(it["url"])]
             break
     if not out["sitemaps"]:
         out["notes"].append("No XML sitemap was found at robots.txt, /sitemap.xml, /sitemap_index.xml or /wp-sitemap.xml.")
@@ -204,6 +359,124 @@ def head_status(c: httpx.Client, url: str):
         return None
 
 
+# ── JavaScript render (optional) ─────────────────────────────────────────────
+RENDER_BLOCK = {"image", "font", "media"}
+
+
+class RenderUnavailable(Exception):
+    pass
+
+
+def _playwright_render(urls: list[str], timeout_ms: int = config.RENDER_TIMEOUT_MS) -> dict:
+    """Render each URL in headless Chromium. Returns {url: {"html", "error"}}.
+    Raises RenderUnavailable when Playwright or its browser is missing."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise RenderUnavailable("rendering skipped: playwright not installed")
+    out = {}
+    try:
+        pw = sync_playwright().start()
+    except Exception as e:  # e.g. called inside a running asyncio loop
+        raise RenderUnavailable(f"rendering skipped: playwright could not start ({type(e).__name__})")
+    try:
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except Exception as e:
+            raise RenderUnavailable(f"rendering skipped: Chromium for Playwright could not be launched ({type(e).__name__}); "
+                                    "install it with: python -m playwright install --with-deps chromium")
+        try:
+            ctx = browser.new_context(user_agent=config.USER_AGENT)
+            ctx.route("**/*", lambda route: route.abort() if route.request.resource_type in RENDER_BLOCK else route.continue_())
+            for u in urls:
+                page = ctx.new_page()
+                t0 = time.monotonic()
+                try:
+                    resp = page.goto(u, timeout=timeout_ms, wait_until="load")
+                    left = timeout_ms - (time.monotonic() - t0) * 1000
+                    if left > 500:
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=min(left, 5000))
+                        except Exception:
+                            pass  # busy pages never go idle; the loaded DOM is still usable
+                    st = resp.status if resp else None
+                    out[u] = {"html": None, "error": f"HTTP {st}"} if st and st >= 400 else {"html": page.content(), "error": None}
+                except Exception as e:
+                    out[u] = {"html": None, "error": type(e).__name__}
+                finally:
+                    page.close()
+        finally:
+            browser.close()
+    finally:
+        pw.stop()
+    return out
+
+
+def render_flagged(pages: list[dict], host: str, max_n: int = config.RENDER_MAX, renderer=None) -> dict:
+    """Render up to max_n pages flagged needs_render and replace their parsed fields
+    with the rendered parse. needs_render stays True (the server HTML still lacks the
+    content); html_word_count keeps the plain HTML word count."""
+    flagged = [p for p in pages if p.get("needs_render") and p.get("status") == 200]
+    summary = {"flagged": len(flagged), "attempted": 0, "rendered": 0, "failed": 0, "max": max_n, "note": None}
+    if not flagged:
+        return summary
+    if max_n <= 0:
+        summary["note"] = "rendering skipped: RENDER_MAX is 0"
+        return summary
+    todo = flagged[:max_n]
+    keys = [p.get("final_url") or p["url"] for p in todo]
+    try:
+        res = (renderer or _playwright_render)(keys)
+    except RenderUnavailable as e:
+        summary["note"] = str(e)
+        for p in todo:
+            p.update(rendered=False, render_error=str(e))
+        return summary
+    for p, key in zip(todo, keys):
+        summary["attempted"] += 1
+        r = (res or {}).get(key) or {}
+        if r.get("html"):
+            parsed = parse_page(p["url"], key, r["html"], host)
+            still_thin = parsed.pop("needs_render")
+            html_words = p.get("word_count")
+            p.update(parsed)
+            p.update(needs_render=True, rendered=True, html_word_count=html_words, thin_after_render=still_thin, render_error=None)
+            summary["rendered"] += 1
+        else:
+            p.update(rendered=False, render_error=r.get("error") or "the renderer returned no HTML")
+            summary["failed"] += 1
+    if len(flagged) > max_n:
+        summary["note"] = f"{len(flagged) - max_n} more flagged pages were not rendered (RENDER_MAX is {max_n})."
+    return summary
+
+
+def build_blog_inventory(disc: dict, pagination_posts: list[dict], pages: list[dict]) -> list[dict]:
+    """One row per blog post found in the sitemap, the RSS feed or blog listing pages.
+    A missing title is filled only from the crawled page's own <title>."""
+    inv = {}
+
+    def put(url, source, title=None, lastmod=None, published=None):
+        it = inv.get(url)
+        if it is None:
+            it = inv[url] = {"url": url, "title": None, "source": source, "sources": [], "lastmod": None, "published": None}
+        if source not in it["sources"]:
+            it["sources"].append(source)
+        it["title"] = it["title"] or title
+        it["lastmod"] = it["lastmod"] or lastmod
+        it["published"] = it["published"] or published
+
+    for x in disc.get("sitemap_blog") or []:
+        put(x["url"], "sitemap", lastmod=x.get("lastmod"))
+    for x in disc.get("feed_items") or []:
+        put(x["url"], "rss", x.get("title"), published=x.get("published"))
+    for x in pagination_posts:
+        put(x["url"], "pagination", x.get("title"), published=x.get("published"))
+    titles = {p["url"]: p.get("title") for p in pages if p.get("title")}
+    for it in inv.values():
+        it["title"] = it["title"] or titles.get(it["url"])
+    return list(inv.values())
+
+
 # ── whole site ───────────────────────────────────────────────────────────────
 # Crawlers the AI answer engines use (search/retrieval and training).
 AI_BOTS = ["GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-SearchBot", "PerplexityBot", "Google-Extended", "Bingbot", "Applebot-Extended"]
@@ -227,7 +500,29 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
         disc["ai_bots"] = {b: bool(rp.can_fetch(b, base)) for b in AI_BOTS}
         lt = _get(c, urljoin(base, "/llms.txt"))
         disc["llms_txt"] = "found" if (lt is not None and lt.status_code == 200 and "html" not in (lt.headers.get("content-type") or "")) else "missing"
-        candidates = [base] + disc["sitemap_urls"] + disc["feed_urls"]
+        # Blog listing pages: follow rel=next / page 2, 3 ... from blog index URLs.
+        home_links = home.get("internal_links") or []
+        index_urls = list(dict.fromkeys(u for u in disc["sitemap_urls"] + home_links if is_blog_index(u)))[:3]
+        pag_pages, pag_posts = [], []
+
+        def _fetch_html(u):
+            r = _get(c, u)
+            if r is None or r.status_code != 200 or "html" not in r.headers.get("content-type", "") or len(r.content) > MAX_BYTES:
+                return None
+            return r.text
+
+        if index_urls and progress:
+            progress("crawl", f"following {len(index_urls)} blog listing pages")
+        for iu in index_urls:
+            res = paginate(_fetch_html, iu, host, config.PAGINATION_MAX, allowed=lambda u: rp.can_fetch(config.USER_AGENT, u))
+            pag_pages += [u for u in res["pages"] if u not in pag_pages]
+            known = {x["url"] for x in pag_posts}
+            pag_posts += [x for x in res["posts"] if x["url"] not in known]
+        disc["blog_index_urls"] = index_urls
+        disc["pagination_pages"] = pag_pages
+        disc["pagination_posts"] = [x["url"] for x in pag_posts]
+
+        candidates = [base] + disc["sitemap_urls"] + disc["feed_urls"] + disc["pagination_posts"]
         seen, queue = set(), []
         for u in candidates:
             if u not in seen:
@@ -247,6 +542,16 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
                 if progress and i % 25 == 0:
                     progress("crawl", f"{i + 1} of {len(queue)} pages fetched")
         home["in_sitemap"] = base in set(disc["sitemap_urls"])
+
+        # Pages whose server HTML is nearly empty: render them in headless Chromium.
+        if any(p.get("needs_render") for p in pages):
+            if progress:
+                progress("crawl", "rendering pages that need JavaScript")
+            disc["render"] = render_flagged(pages, host, config.RENDER_MAX)
+            if disc["render"]["note"]:
+                disc["notes"].append(disc["render"]["note"])
+        else:
+            disc["render"] = {"flagged": 0, "attempted": 0, "rendered": 0, "failed": 0, "max": config.RENDER_MAX, "note": None}
 
         # Internal links that point at URLs we did not fetch: check their status.
         fetched = {p["url"] for p in pages} | {p.get("final_url") for p in pages}
@@ -268,5 +573,6 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
                 link_status.setdefault(p["url"], p["status"])
 
     disc["blocked_by_robots"] = blocked_by_robots[:200]
-    return {"status": "ok", "error": None, "pages": pages, "discovery": disc, "link_status": link_status,
+    blog_inventory = build_blog_inventory(disc, pag_posts, pages)
+    return {"status": "ok", "error": None, "pages": pages, "discovery": disc, "link_status": link_status, "blog_inventory": blog_inventory,
             "host": host, "base": base, "started_at": started, "finished_at": datetime.now(timezone.utc)}

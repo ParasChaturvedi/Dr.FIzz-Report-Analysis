@@ -140,7 +140,7 @@ export async function connectUserSites(userId, tokens, email) {
   return done;
 }
 
-// ── regex cuts over the pulled query rows (same idea as GSC includingRegex) ──
+// ── regex cuts: run inside Search Console's RE2 engine (includingRegex / excludingRegex) ──
 function brandTerms(host, prof) {
   const label = bareHost(host || "").split(".")[0] || "";
   const typed = [prof?.brand_name, prof?.legal_name, ...(prof?.old_names || [])].map((s) => String(s || "").trim().toLowerCase()).filter((s) => s.length >= 3);
@@ -157,14 +157,57 @@ function serviceStem(service, locWords) {
   if (!w) return null;
   return w.replace(/(ing|ed|es|s|e)$/, "") || w;
 }
-export function buildCuts(rows, host, prof) {
+// Currency symbol and words for the profile's main country (first location), for the Commercial cut.
+// Symbols match anywhere; words only as whole words, so "rs" does not hit "hours".
+const EUROZONE = ["austria", "belgium", "croatia", "cyprus", "estonia", "finland", "france", "germany", "greece", "ireland", "italy", "latvia", "lithuania", "luxembourg", "malta", "netherlands", "portugal", "slovakia", "slovenia", "spain"];
+const CURRENCY = [
+  [["india"], { symbols: ["₹"], words: ["rs", "inr", "rupees"] }],
+  [["united kingdom", "uk", "great britain", "england", "scotland", "wales", "northern ireland"], { symbols: ["£"], words: ["gbp"] }],
+  [["united states", "united states of america", "usa", "us", "canada", "australia", "new zealand", "singapore"], { symbols: ["$"], words: [] }],
+  [EUROZONE, { symbols: ["€"], words: ["eur"] }],
+  [["united arab emirates", "uae"], { symbols: [], words: ["aed", "dirham"] }],
+  [["south africa"], { symbols: [], words: ["zar", "rand"] }],
+];
+export function currencyFor(country) {
+  const c = String(country || "").trim().toLowerCase();
+  if (!c) return null;
+  const hit = CURRENCY.find(([names]) => names.includes(c));
+  return hit ? hit[1] : null;
+}
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function commercialRegex(country) {
+  const cur = currencyFor(country);
+  const parts = ["(cost|price|pricing|fee|charge)"];
+  if (cur?.symbols.length) parts.push(cur.symbols.map(esc).join("|"));
+  if (cur?.words.length) parts.push(`\\b(${cur.words.map(esc).join("|")})\\b`);
+  return parts.join("|");
+}
+
+// Search Console runs RE2, which has no lookahead, lookbehind, backreferences or
+// atomic groups. Returns the reason a pattern cannot be sent, or null when it is safe.
+export function re2Problem(pattern) {
+  const p = String(pattern || "");
+  if (!p) return "empty pattern";
+  if (/\(\?<?[=!]/.test(p)) return "lookahead or lookbehind is not supported by RE2";
+  if (/\(\?>/.test(p)) return "atomic groups are not supported by RE2";
+  if (/\\[1-9]|\\k</.test(p)) return "backreferences are not supported by RE2";
+  if (/[*+?}]\+/.test(p)) return "possessive quantifiers are not supported by RE2";
+  try { new RegExp(p); } catch (e) { return `invalid pattern: ${e.message}`; }
+  return null;
+}
+
+// The cut definitions: PDF patterns (Questions, Comparison, Commercial) plus the
+// profile driven Local, Service and Non-branded cuts.
+export function cutDefs(host, prof) {
   const brand = brandTerms(host, prof);
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const cities = [...new Set((prof?.locations || []).flatMap((l) => l.cities || []).map((c) => c.toLowerCase()))];
+  const country = prof?.locations?.[0]?.country || null;
+  const cur = currencyFor(country);
   const defs = [
-    { name: "Questions", regex: "^(how|what|why|when|which|who|where|can|do|does|is|are|should)\\b", mode: "include" },
-    { name: "Comparison", regex: "\\b(best|top|vs|versus|compare|comparison|alternative|alternatives|review|reviews)\\b", mode: "include" },
-    { name: "Commercial", regex: "\\b(cost|price|pricing|prices|fee|fees|charge|charges|cheap|affordable|buy|hire|quote)\\b|[₹$£€]", mode: "include" },
+    { name: "Questions", regex: "^(how|what|why|when|which|can|do|does|is)\\b", mode: "include" },
+    { name: "Comparison", regex: "\\b(best|top|vs|versus|compare|alternative)\\b", mode: "include" },
+    { name: "Commercial", regex: commercialRegex(country), mode: "include",
+      ...(cur ? { from: `currency for ${country} (main country in the business profile)` } : country ? { from: `no currency mapped for ${country}, price words only` } : {}) },
     { name: "Local", regex: cities.length ? `\\b(near me|nearby|${cities.map(esc).join("|")})\\b` : "\\b(near me|nearby|in [a-z]+)\\b", mode: "include",
       ...(cities.length ? { from: "cities in the business profile" } : {}) },
   ];
@@ -177,25 +220,104 @@ export function buildCuts(rows, host, prof) {
     defs.push({ name: `Service: ${svc}`, regex: `${esc(stem)}[a-z]*`, mode: "include", from: "services in the business profile" });
   }
   if (brand.length) defs.push({ name: "Non-branded", regex: brand.map(esc).join("|"), mode: "exclude", ...(prof?.brand_name ? { from: "brand names in the business profile" } : {}) });
-  const agg = (list) => {
-    const imp = list.reduce((n, r) => n + r.impressions, 0);
-    return {
-      queries: new Set(list.map((r) => r.query)).size, impressions: imp, clicks: list.reduce((n, r) => n + r.clicks, 0),
-      avg_position: imp ? Math.round((list.reduce((n, r) => n + r.position * r.impressions, 0) / imp) * 10) / 10 : null,
-    };
+  return defs;
+}
+
+function aggRows(list) {
+  const imp = list.reduce((n, r) => n + r.impressions, 0);
+  return {
+    queries: new Set(list.map((r) => r.query)).size, impressions: imp, clicks: list.reduce((n, r) => n + r.clicks, 0),
+    avg_position: imp ? Math.round((list.reduce((n, r) => n + r.position * r.impressions, 0) / imp) * 10) / 10 : null,
   };
-  const cuts = defs.map((d) => {
-    const re = new RegExp(d.regex, "i");
-    const hit = rows.filter((r) => (d.mode === "include" ? re.test(r.query) : !re.test(r.query)));
-    return { ...d, ...agg(hit) };
-  });
-  // Long queries where the page already sits in the top 5 but gets no clicks (AI-answer style).
+}
+function localCut(d, rows) {
+  let re;
+  try { re = new RegExp(d.regex, "i"); } catch { return { queries: null, impressions: null, clicks: null, avg_position: null }; }
+  return aggRows(rows.filter((r) => (d.mode === "include" ? re.test(r.query) : !re.test(r.query))));
+}
+// Long queries where the page already sits in the top 5 but gets no clicks (AI-answer style).
+// Needs position and clicks per query, so it is always computed from the pulled rows.
+function longZeroCut(rows) {
   const longZero = rows.filter((r) => r.query.split(/\s+/).length >= 6 && r.position <= 5 && r.clicks === 0);
-  cuts.push({ name: "Long queries, top 5, no clicks", regex: "6+ words, position 1 to 5, 0 clicks", mode: "computed", ...agg(longZero) });
-  return cuts;
+  return { name: "Long queries, top 5, no clicks", regex: "6+ words, position 1 to 5, 0 clicks", mode: "computed", method: "local_computed", ...aggRows(longZero) };
+}
+
+// In-memory cuts over the pulled query+page rows. Used only when the API call for a cut fails.
+export function buildCuts(rows, host, prof) {
+  return [...cutDefs(host, prof).map((d) => ({ ...d, method: "local_fallback", ...localCut(d, rows) })), longZeroCut(rows)];
+}
+
+const CUT_PAGE = 25000;
+const CUT_MAX_ROWS = 100000;
+// One cut through searchanalytics.query: dimension "query", the regex as a filter, paged.
+async function gscCut(sc, siteUrl, range, d) {
+  const filters = [{ dimension: "query", operator: d.mode === "exclude" ? "excludingRegex" : "includingRegex", expression: d.regex }];
+  let queries = 0, impressions = 0, clicks = 0, pw = 0, truncated = false;
+  for (let startRow = 0; startRow < CUT_MAX_ROWS; startRow += CUT_PAGE) {
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["query"], dimensionFilterGroups: [{ groupType: "and", filters }], rowLimit: CUT_PAGE, startRow, dataState: "final" } });
+    const batch = r.data.rows || [];
+    for (const x of batch) { queries += 1; impressions += x.impressions || 0; clicks += x.clicks || 0; pw += (x.position || 0) * (x.impressions || 0); }
+    if (batch.length < CUT_PAGE) break;
+    // Last allowed page came back full: there may be more rows than were counted.
+    if (startRow + CUT_PAGE >= CUT_MAX_ROWS) truncated = true;
+  }
+  return { queries, impressions, clicks, avg_position: impressions ? Math.round((pw / impressions) * 10) / 10 : null, ...(truncated ? { truncated: true } : {}) };
+}
+const apiError = (e) => String(e?.errors?.[0]?.message || e?.response?.data?.error?.message || e?.message || "request failed").slice(0, 200);
+
+// Every cut is sent to Search Console. A rejected or unsafe pattern records its
+// error on that cut and falls back to the pulled rows, never failing the pull.
+export async function runCuts(sc, siteUrl, range, rows, host, prof) {
+  const defs = cutDefs(host, prof);
+  const out = [];
+  for (let i = 0; i < defs.length; i += 5) {
+    out.push(...(await Promise.all(defs.slice(i, i + 5).map(async (d) => {
+      const bad = re2Problem(d.regex);
+      if (!bad) {
+        try { return { ...d, method: "gsc_api", ...(await gscCut(sc, siteUrl, range, d)) }; } catch (e) {
+          return { ...d, method: "local_fallback", api_error: `Search Console rejected the cut: ${apiError(e)}`, ...localCut(d, rows) };
+        }
+      }
+      return { ...d, method: "local_fallback", api_error: `Not sent to Search Console: ${bad}`, ...localCut(d, rows) };
+    }))));
+  }
+  out.push(longZeroCut(rows));
+  return out;
+}
+
+// Search Console sitemaps.list (works with the read only scope): per sitemap status and counts.
+const numOrNull = (v) => (v == null || v === "" ? null : Number(v));
+export function mapSitemaps(list) {
+  return (list || []).map((s) => ({
+    path: s.path || null, type: s.type || null, is_index: !!s.isSitemapsIndex,
+    last_submitted: s.lastSubmitted || null, last_downloaded: s.lastDownloaded || null,
+    is_pending: !!s.isPending, warnings: numOrNull(s.warnings), errors: numOrNull(s.errors),
+    contents: (s.contents || []).map((c) => ({ type: c.type || null, submitted: numOrNull(c.submitted), indexed: numOrNull(c.indexed) })),
+  }));
 }
 
 const ymd = (d) => d.toISOString().slice(0, 10);
+
+// Same window split by country (top 30 by impressions) and by day. Each pull fails on its own.
+async function splitPulls(sc, siteUrl, range) {
+  const row = (x) => ({ clicks: x.clicks || 0, impressions: x.impressions || 0, ctr: x.ctr != null ? Math.round(x.ctr * 10000) / 10000 : null, position: x.position != null ? Math.round(x.position * 10) / 10 : null });
+  const out = {};
+  try {
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["country"], rowLimit: 300, dataState: "final" } });
+    out.by_country = (r.data.rows || []).map((x) => ({ country: x.keys[0], ...row(x) })).sort((a, b) => b.impressions - a.impressions).slice(0, 30);
+    out.by_country_error = null;
+  } catch (e) {
+    out.by_country = null; out.by_country_error = `Country split: ${apiError(e)}`.slice(0, 300);
+  }
+  try {
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["date"], rowLimit: 500, dataState: "final" } });
+    out.by_date = (r.data.rows || []).map((x) => ({ date: x.keys[0], ...row(x) })).sort((a, b) => (a.date < b.date ? -1 : 1));
+    out.by_date_error = null;
+  } catch (e) {
+    out.by_date = null; out.by_date_error = `Daily split: ${apiError(e)}`.slice(0, 300);
+  }
+  return out;
+}
 
 // Pull Search Console + GA4 for one site and store weekly snapshots (insert only).
 export async function pullGoogle(site, conn) {
@@ -209,9 +331,10 @@ export async function pullGoogle(site, conn) {
     const doc = { site_id: site.site_id, host: site.host, property: conn.gsc_property, window, created_at: null };
     try {
       const sc = google.searchconsole({ version: "v1", auth });
+      const range = { startDate: ymd(start), endDate: ymd(end) };
       const rows = [];
       for (let startRow = 0; startRow < 100000; startRow += 25000) {
-        const r = await sc.searchanalytics.query({ siteUrl: conn.gsc_property, requestBody: { startDate: ymd(start), endDate: ymd(end), dimensions: ["query", "page"], rowLimit: 25000, startRow, dataState: "final" } });
+        const r = await sc.searchanalytics.query({ siteUrl: conn.gsc_property, requestBody: { ...range, dimensions: ["query", "page"], rowLimit: 25000, startRow, dataState: "final" } });
         const batch = r.data.rows || [];
         for (const x of batch) rows.push({ query: x.keys[0], page: x.keys[1], clicks: x.clicks || 0, impressions: x.impressions || 0, position: x.position || 0 });
         if (batch.length < 25000) break;
@@ -233,9 +356,10 @@ export async function pullGoogle(site, conn) {
       Object.assign(doc, {
         status: "ok", error: null, row_count: rows.length,
         totals: { clicks: rows.reduce((n, r) => n + r.clicks, 0), impressions: rows.reduce((n, r) => n + r.impressions, 0), queries: queries.length },
-        cuts: buildCuts(rows, site.host, await getProfile(site.site_id)), top_queries: queries.slice(0, 2000),
+        cuts: await runCuts(sc, conn.gsc_property, range, rows, site.host, await getProfile(site.site_id)), top_queries: queries.slice(0, 2000),
         top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 1000),
       });
+      Object.assign(doc, await splitPulls(sc, conn.gsc_property, range));
     } catch (e) {
       Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });
     }
@@ -246,9 +370,18 @@ export async function pullGoogle(site, conn) {
         doc.index_error = `URL Inspection: ${e?.message || "request failed"}`.slice(0, 300);
       }
     }
+    // Sitemaps list on every pull, even when the query pull failed (read only scope is enough).
+    try {
+      const sm = await google.searchconsole({ version: "v1", auth }).sitemaps.list({ siteUrl: conn.gsc_property });
+      doc.sitemaps = mapSitemaps(sm.data.sitemap);
+      doc.sitemaps_error = null;
+    } catch (e) {
+      doc.sitemaps = null;
+      doc.sitemaps_error = `Sitemaps list: ${apiError(e)}`.slice(0, 300);
+    }
     doc.created_at = new Date();
     await (await getCollection("ve_gsc_snapshots")).insertOne(doc);
-    out.gsc = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null };
+    out.gsc = { status: doc.status, error: doc.error || null, rows: doc.row_count ?? null, sitemaps: doc.sitemaps ? doc.sitemaps.length : null };
   }
 
   if (conn.ga4_property) {
@@ -297,8 +430,10 @@ export async function resubmitSitemaps(site, conn, reason = "manual") {
   const listed = ((await sc.sitemaps.list({ siteUrl: conn.gsc_property })).data.sitemap || []).map((x) => x.path).filter(Boolean);
   let paths = listed;
   if (!paths.length) {
-    const crawl = await (await getCollection("ve_crawls")).findOne({ site_id: site.site_id, status: "ok" }, { sort: { created_at: -1 }, projection: { discovery: 1 } });
-    paths = (crawl?.discovery?.sitemaps || []).map((x) => (typeof x === "string" ? x : x?.url)).filter(Boolean);
+    const crawl = await (await getCollection("ve_crawls")).findOne({ site_id: site.site_id, status: "ok" }, { sort: { created_at: -1 }, projection: { discovery: 1, sitemap_files: 1 } });
+    // ve_crawls stores discovery lists as counts; the sitemap URLs are in sitemap_files.
+    const found = Array.isArray(crawl?.sitemap_files) ? crawl.sitemap_files : Array.isArray(crawl?.discovery?.sitemaps) ? crawl.discovery.sitemaps : [];
+    paths = found.map((x) => (typeof x === "string" ? x : x?.url)).filter(Boolean);
   }
   if (!paths.length) return { error: "No sitemap was found for this site (Search Console has none and the crawl found none)." };
   const results = [];

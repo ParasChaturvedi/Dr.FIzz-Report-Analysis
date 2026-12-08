@@ -26,6 +26,7 @@ SIGNAL_NAMES = {
     "gsc.competing_pages": "Two or more pages compete for the same search",
     "gsc.no_impressions": "Indexable page that Google never showed in 28 days",
     "bing.striking_distance": "Close to page 1 on Bing (and Copilot, which searches Bing) for a real search",
+    "bing.crawl_issue": "Bing reports a crawl issue on this URL (Bing Webmaster crawl issues)",
     "gsc.not_indexed": "Google has not indexed this page (URL Inspection)",
     "gsc.canonical_mismatch": "Google picked a different canonical URL than the page declares",
     "ga4.low_engagement": "Visitors land here and leave without engaging",
@@ -69,6 +70,21 @@ def _index_fix(coverage: str) -> str:
     if "unknown" in c:
         return "Google has never seen this URL. Add it to the sitemap, link to it from related pages, then request indexing in Search Console."
     return "Open the URL in Search Console URL Inspection, fix the reason it shows, then request indexing."
+
+
+# Bing Webmaster crawl issue types and what to do about each. Redirects alone are
+# not a problem to fix, so a URL whose only issues are 301/302 is not raised.
+BING_ISSUE_FIX = {
+    "Code4xx": "Bing gets a 4xx error here. Restore the page, or redirect it to the closest live page and remove it from the sitemap and internal links.",
+    "Code5xx": "Bing gets a server error here. Check the server and error logs for this URL and make it return 200 reliably.",
+    "BlockedByRobotsTxt": "robots.txt blocks Bingbot from this URL. If it should rank, remove the Disallow rule that matches it.",
+    "ImportantUrlBlockedByRobotsTxt": "robots.txt blocks Bingbot from an important URL. Remove the Disallow rule that matches it.",
+    "ContainsMalware": "Bing flags malware on this URL. Clean the site, then request a review in Bing Webmaster Tools.",
+    "DnsErrors": "Bing could not resolve the domain for this URL. Check the DNS records with your host.",
+    "TimeOutErrors": "Bing timed out loading this URL. Speed up the server response for this page.",
+}
+BING_REDIRECTS = {"Code301", "Code302"}
+BING_CRAWL_MAX = 50
 
 
 def _floor(values, frac=0.2, minimum=5):
@@ -217,6 +233,23 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
                           f"Close to page 1 on Bing ({bing.get('window') or 'last 28 days'}): {listing}. Bing results also feed Copilot and ChatGPT search.",
                           "For each search, make one page the clear answer: use the words in its title, H1 and first paragraph, answer it directly near the top, and link to it from related pages with that wording.",
                           {"keywords": [q["query"] for q in qs], "positions": [q["position"] for q in qs]}))
+
+    # ── Bing crawl issues (one finding per URL; only when the crawl issues call succeeded) ──
+    if bing and isinstance(bing.get("crawl_issues"), list):
+        raised = 0
+        for it in bing["crawl_issues"]:
+            issues = [i for i in (it.get("issues") or []) if i]
+            if not it.get("url") or not issues or set(issues) <= BING_REDIRECTS:
+                continue
+            if raised >= BING_CRAWL_MAX:
+                break
+            raised += 1
+            http = it.get("http_code")
+            fixes = [BING_ISSUE_FIX[i] for i in issues if i in BING_ISSUE_FIX] or ["Open the URL in Bing Webmaster Tools (Crawl issues) and fix the reason it shows."]
+            out.append(_f("bing.crawl_issue", "Bing", 2, it["url"],
+                          f"Bing Webmaster reports crawl issues on this URL: {', '.join(issues)}{f' (HTTP {http})' if http else ''}. Pages Bing cannot crawl are not shown in Bing or cited by Copilot.",
+                          " ".join(dict.fromkeys(fixes)),
+                          {"issues": issues, "http_code": http}))
 
     # ── GA4 ──
     if ga4 and ga4.get("status") == "ok":

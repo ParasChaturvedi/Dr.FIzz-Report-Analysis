@@ -12,7 +12,10 @@
 //   { action: "profile_get", site_id }                                     → business profile (or a draft from the site) + history
 //   { action: "profile_save", site_id, profile: {...} }                    → new business profile version
 //   { action: "bing_connect", site_id, api_key } | { action: "bing_pull" | "bing_disconnect", site_id }
-//   { action: "csv_import", site_id, engine: "google"|"bing", csv }       → Search Console or Bing export
+//   { action: "bing_submit", site_id, urls: [url] }                       → submit URLs to Bing within the daily quota
+//   { action: "csv_import", site_id, engine: "google"|"bing"|"google_ai"|"bing_ai", csv }
+//                                        → Search Console or Bing export, Search Console generative AI
+//                                          report, or Bing AI Performance (always a new snapshot)
 //   { action: "google_properties" | "google_select" | "google_pull" | "google_disconnect", site_id, ... }
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
@@ -22,7 +25,7 @@ import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
-import { connectBing, disconnectBing, getBingConn, importCsv, pullBing } from "@/lib/plugin/bingSite";
+import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBingUrls } from "@/lib/plugin/bingSite";
 import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
@@ -36,7 +39,7 @@ const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStor
 // Secrets and file contents (Bing key, CSV) are never logged.
 const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
-  bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export",
+  bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap" };
 
 export async function POST(req) {
@@ -49,7 +52,7 @@ export async function POST(req) {
     let err = null;
     if (res.status >= 400) { try { err = (await res.clone().json()).error; } catch {} }
     const target = body.website || (body.site_id ? await siteHost(body.site_id) : "");
-    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})` : "";
+    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
       detail: `${what}${extra}${target ? ` ${target}` : ""}${err ? `, failed: ${err}` : ""}`.slice(0, 300),
       ua: req.headers.get("user-agent"), ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null });
@@ -114,6 +117,7 @@ async function handle(req, user, body) {
     if (action === "csv_import") {
       if (body.engine === "google" && (await getGoogleConn(sid))?.status === "connected") return json({ error: "Search Console is connected, so its data is pulled automatically every week. No upload needed." }, 409);
       if (body.engine === "bing" && (await getBingConn(sid))) return json({ error: "Bing Webmaster is connected, so its data is pulled automatically every week. No upload needed." }, 409);
+      // The AI reports (google_ai, bing_ai) are not in either API, so they are uploaded even when connected.
       const r = await importCsv(found.site, { engine: String(body.engine || ""), csv: body.csv }, by);
       return r.ok ? json(r) : json({ error: r.error }, 400);
     }
@@ -126,6 +130,13 @@ async function handle(req, user, body) {
       const conn = await getBingConn(sid);
       if (!conn) return json({ error: "Connect Bing Webmaster first." }, 409);
       return json({ ok: true, pull: await pullBing(found.site, conn) });
+    }
+    if (action === "bing_submit") {
+      if (!(await getBingConn(sid))) return json({ error: "Connect Bing Webmaster first." }, 409);
+      const urls = Array.isArray(body.urls) ? body.urls.slice(0, 100).map(String) : [];
+      if (!urls.length) return json({ error: "Add at least one URL." }, 400);
+      const r = await submitBingUrls(found.site, urls, { reason: "manual" });
+      return r.ok ? json({ ok: true, ...r }) : json({ error: r.error }, 409);
     }
   }
   if (action === "profile_get" || action === "profile_save") {

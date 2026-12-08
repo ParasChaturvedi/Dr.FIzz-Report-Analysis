@@ -64,6 +64,49 @@ function Table({ head, rows }) {
     </div>
   );
 }
+// Search Console split by country (top 30) and by day, same window as the cuts.
+function DayBars({ days, field, color }) {
+  const max = Math.max(0, ...days.map((x) => x[field] || 0));
+  return (
+    <div className="flex items-end gap-px" style={{ height: 36 }} aria-hidden="true">
+      {days.map((x) => <div key={x.date} title={`${x.date}: ${x[field]} ${field}`} style={{ flex: 1, minWidth: 2, height: max ? `${Math.max(2, Math.round(((x[field] || 0) / max) * 36))}px` : "2px", background: max ? color : "#E5E7EB", borderRadius: 1 }} />)}
+    </div>
+  );
+}
+function GscSplits({ gsc }) {
+  const days = gsc.by_date || [];
+  const countries = gsc.by_country || [];
+  if (!gsc.by_date && !gsc.by_country && !gsc.by_date_error && !gsc.by_country_error) return null;
+  return (
+    <div className="mt-3 grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
+      <div className="rounded-xl p-3" style={{ border: "1px solid #ECECEF" }}>
+        <div style={{ fontWeight: 600, fontSize: 13, color: "#111", marginBottom: 6 }}>By day</div>
+        {gsc.by_date_error ? <div style={{ fontSize: 12.5, color: "#9A3412" }}>{gsc.by_date_error}</div>
+          : !days.length ? <div style={{ fontSize: 12.5, color: "#6B7280" }}>Search Console returned no daily rows for this window.</div> : <>
+            <div style={{ fontSize: 12, color: "#6B7280" }}>Clicks, {days[0].date} to {days[days.length - 1].date} (peak {Math.max(...days.map((x) => x.clicks))})</div>
+            <DayBars days={days} field="clicks" color={RUST} />
+            <div style={{ fontSize: 12, color: "#6B7280", marginTop: 6 }}>Impressions (peak {Math.max(...days.map((x) => x.impressions))})</div>
+            <DayBars days={days} field="impressions" color="#9CA3AF" />
+          </>}
+      </div>
+      <div className="rounded-xl p-3" style={{ border: "1px solid #ECECEF" }}>
+        <div style={{ fontWeight: 600, fontSize: 13, color: "#111", marginBottom: 6 }}>Top countries</div>
+        {gsc.by_country_error ? <div style={{ fontSize: 12.5, color: "#9A3412" }}>{gsc.by_country_error}</div>
+          : !countries.length ? <div style={{ fontSize: 12.5, color: "#6B7280" }}>Search Console returned no country rows for this window.</div> : (
+            <div style={{ maxHeight: 220, overflowY: "auto" }}>
+              <table className="w-full" style={{ fontSize: 12.5, borderCollapse: "collapse" }}>
+                <thead><tr style={{ color: "#6B7280", textAlign: "left" }}><th className="py-1 font-medium">Country</th><th className="py-1 font-medium" style={{ textAlign: "right" }}>Impressions</th><th className="py-1 font-medium" style={{ textAlign: "right" }}>Clicks</th><th className="py-1 font-medium" style={{ textAlign: "right" }}>Position</th></tr></thead>
+                <tbody>{countries.map((c) => (
+                  <tr key={c.country} style={{ borderTop: "1px solid #F1F1F4" }}>
+                    <td className="py-1">{String(c.country || "").toUpperCase()}</td><td className="py-1" style={{ textAlign: "right" }}>{c.impressions}</td>
+                    <td className="py-1" style={{ textAlign: "right" }}>{c.clicks}</td><td className="py-1" style={{ textAlign: "right" }}>{c.position ?? ""}</td>
+                  </tr>))}</tbody>
+              </table>
+            </div>)}
+      </div>
+    </div>
+  );
+}
 // Lengths only for resolved text; templates and unreadable stores are labelled.
 function SeoCell({ it, v, templated }) {
   const muted = { color: "#9CA3AF" };
@@ -198,8 +241,13 @@ function BingCard({ d, siteId, act, reload, canRun }) {
     e.target.value = "";
     if (!f) return;
     if (f.size > 5_000_000) { setMsg("The file is too large (5 MB at most)."); return; }
-    f.text().then((csv) => run({ action: "csv_import", engine, csv }, (r) => `${engine === "google" ? "Search Console" : "Bing"} ${r.kind} file read: ${r.rows} rows. It is used in the next analysis.`));
+    const label = { google: "Search Console", bing: "Bing", google_ai: "Search Console AI report", bing_ai: "Bing AI Performance" }[engine];
+    f.text().then((csv) => run({ action: "csv_import", engine, csv }, (r) => `${label} ${r.kind} file read: ${r.rows} rows.${engine.endsWith("_ai") ? " Saved as a new snapshot." : " It is used in the next analysis."}`));
   };
+  const link = { color: "#111", fontWeight: 600, textDecoration: "underline", cursor: "pointer", marginRight: 12 };
+  const n = (v) => (v == null ? "not in file" : Number(v).toLocaleString());
+  const FEAT = { ai_overview: "AI Overviews", ai_mode: "AI Mode" };
+  const ga = d.csv_google_ai, ba = d.csv_bing_ai, bc = d.bing_crawl, subs = d.bing_submissions || [];
   const pullText = (r) => (r.pull?.status === "ok" ? `Bing: ${r.pull.rows} searches pulled.` : r.pull?.error || "Saved.");
   const bd = d.bing_data;
   return (
@@ -230,6 +278,53 @@ function BingCard({ d, siteId, act, reload, canRun }) {
           {b.status !== "connected" && <label style={{ color: "#111", fontWeight: 600, textDecoration: "underline", cursor: "pointer" }}>Bing CSV<input type="file" accept=".csv,text/csv" onChange={upload("bing")} style={{ display: "none" }} /></label>}
           {d.google?.status === "connected" && b.status === "connected" && <span>not needed, both are connected.</span>}
           {d.csv_google && <div>Search Console CSV in use: {d.csv_google.queries} searches, {d.csv_google.pages} pages, uploaded {when(d.csv_google.created_at)}.</div>}
+        </div>
+      )}
+      <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+        <div style={{ fontWeight: 600, color: "#111" }}>AI reports (CSV only, not in the APIs yet)</div>
+        {canRun && (
+          <div>
+            Upload:{" "}
+            <label style={link}>Search Console generative AI report CSV<input type="file" accept=".csv,text/csv" onChange={upload("google_ai")} style={{ display: "none" }} /></label>
+            <label style={link}>Bing AI Performance CSV<input type="file" accept=".csv,text/csv" onChange={upload("bing_ai")} style={{ display: "none" }} /></label>
+          </div>
+        )}
+        {ga ? (
+          <div>
+            Search Console AI report, uploaded {date(ga.created_at)}: {n(ga.totals?.impressions)} impressions, {n(ga.totals?.clicks)} clicks, {ga.row_count} {ga.kind}.
+            {ga.by_feature && <> {Object.entries(ga.by_feature).map(([k, v]) => `${FEAT[k] || k}: ${n(v.impressions)} impressions, ${n(v.clicks)} clicks`).join("; ")}.</>}
+          </div>
+        ) : <div>No Search Console AI report uploaded yet, so no AI Overviews or AI Mode numbers are shown.</div>}
+        {ba ? (
+          <div>
+            Bing AI Performance, uploaded {date(ba.created_at)}: {n(ba.totals?.citations)} citations{ba.totals?.impressions != null ? `, ${n(ba.totals.impressions)} impressions` : ""}{ba.totals?.clicks != null ? `, ${n(ba.totals.clicks)} clicks` : ""}{ba.totals?.queries != null ? `, ${ba.totals.queries} grounding queries` : ""}{ba.totals?.pages != null ? `, ${ba.totals.pages} cited pages` : ""}.
+          </div>
+        ) : <div>No Bing AI Performance file uploaded yet, so no Copilot citation numbers are shown.</div>}
+      </div>
+      {bc && (
+        <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+          <div style={{ fontWeight: 600, color: "#111" }}>Bing crawl issues ({when(bc.created_at)})</div>
+          {bc.error ? <div>{bc.error}</div> : bc.total === 0 ? <div>Bing reports no crawl issues.</div> : (
+            <details>
+              <summary style={{ cursor: "pointer" }}>{bc.total} URLs with crawl issues{bc.total > bc.items.length ? ` (first ${bc.items.length} shown)` : ""}</summary>
+              <ul className="mt-1" style={{ listStyle: "none", padding: 0 }}>
+                {bc.items.map((x) => (
+                  <li key={x.url} style={{ wordBreak: "break-all" }}>{x.url}: {x.issues.length ? x.issues.join(", ") : "no issue type given"}{x.http_code ? `, HTTP ${x.http_code}` : ""}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
+      {subs.length > 0 && (
+        <div className="mt-3" style={{ fontSize: 12.5, color: "#6B7280" }}>
+          <div style={{ fontWeight: 600, color: "#111" }}>URLs sent to Bing</div>
+          {subs.slice(0, 5).map((x, i) => (
+            <div key={i} style={{ wordBreak: "break-all" }}>
+              {when(x.created_at)}{x.reason === "applied" ? ", after an applied change" : ""}: {x.ok ? `${x.submitted.length} submitted (${x.submitted.join(", ")})` : `not submitted. ${x.error || ""}`}
+              {x.quota_before?.daily != null ? ` Daily quota left before: ${x.quota_before.daily}.` : ""}
+            </div>
+          ))}
         </div>
       )}
       {msg && <div className="mt-2" style={{ fontSize: 13, color: "#374151" }}>{msg}</div>}
@@ -311,12 +406,19 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
       {gd.gsc && (
         <div className="mt-4">
           <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 6 }}>Search Console, {gd.gsc.window}: {gd.gsc.totals?.clicks ?? 0} clicks, {gd.gsc.totals?.impressions ?? 0} impressions, {gd.gsc.totals?.queries ?? 0} queries.</div>
-          {d.analyze.cuts.length > 0 && <Table head={["Cut", "Rule", "Queries", "Impressions", "Clicks", "Avg position"]} rows={d.analyze.cuts.map((c) => (
+          {d.analyze.cuts.length > 0 && <Table head={["Cut", "Rule", "Counted by", "Queries", "Impressions", "Clicks", "Avg position"]} rows={d.analyze.cuts.map((c) => (
             <tr key={c.name} style={{ borderTop: "1px solid #F1F1F4" }}>
-              <td className={td}>{c.name}</td><td className={td} style={{ fontSize: 12 }}><code>{c.regex}</code>{c.mode === "exclude" ? " (excluded)" : ""}</td>
+              <td className={td}>{c.name}{c.from ? <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>From {c.from}</div> : null}</td>
+              <td className={td} style={{ fontSize: 12 }}><code>{c.regex}</code>{c.mode === "exclude" ? " (excluded)" : ""}</td>
+              <td className={td} style={{ fontSize: 12 }}>
+                {c.method === "gsc_api" ? <Pill tone="ok">Search Console regex</Pill> : c.method === "local_fallback" ? <Pill tone="warn">Pulled rows (fallback)</Pill> : c.method === "local_computed" ? <Pill tone="idle">Pulled rows</Pill> : <Pill tone="idle">Pulled rows (older pull)</Pill>}
+                {c.api_error && <div style={{ fontSize: 11.5, color: "#9A3412", marginTop: 2 }}>{c.api_error}</div>}
+                {c.truncated && <div style={{ fontSize: 11.5, color: "#9A3412", marginTop: 2 }}>Stopped at 100,000 queries.</div>}
+              </td>
               <td className={td} style={{ textAlign: "right" }}>{c.queries}</td><td className={td} style={{ textAlign: "right" }}>{c.impressions}</td>
               <td className={td} style={{ textAlign: "right" }}>{c.clicks}</td><td className={td} style={{ textAlign: "right" }}>{c.avg_position ?? ""}</td>
             </tr>))} />}
+          <GscSplits gsc={gd.gsc} />
           {gd.gsc.top_queries?.length > 0 && <div className="mt-3"><Table head={["Query", "Impressions", "Clicks", "Position", "Page"]} rows={gd.gsc.top_queries.slice(0, 50).map((q, i) => (
             <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
               <td className={td}>{q.query}</td><td className={td} style={{ textAlign: "right" }}>{q.impressions}</td><td className={td} style={{ textAlign: "right" }}>{q.clicks}</td>
@@ -542,6 +644,25 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
               <td className={td}>{r.in_sitemap ? "yes" : "no"}</td>
             </tr>
           ))} />}
+        </div>
+      )}
+
+      {a.sitemaps && (
+        <div>
+          <H>Sitemaps in Google Search Console</H>
+          <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>From the Search Console sitemaps list, {when(a.sitemaps.created_at)}. Google no longer fills the indexed count for most sitemaps, so use the index status above for page level truth.</div>
+          {a.sitemaps.error ? <Empty title="The sitemaps list could not be read" why={a.sitemaps.error} />
+            : !a.sitemaps.items.length ? <Empty title="No sitemaps in Search Console" why="Search Console has no sitemap submitted for this property." />
+            : <Table head={["Sitemap", "Status", "Last submitted", "Last read by Google", "Submitted", "Indexed"]} rows={a.sitemaps.items.map((m) => (
+              <tr key={m.path} style={{ borderTop: "1px solid #F1F1F4" }}>
+                <td className={td} style={{ fontSize: 12, wordBreak: "break-all" }}>{m.path}{m.is_index ? <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Sitemap index</div> : null}</td>
+                <td className={td}>{m.errors ? <Pill tone="bad">{m.errors} error{m.errors === 1 ? "" : "s"}</Pill> : m.warnings ? <Pill tone="warn">{m.warnings} warning{m.warnings === 1 ? "" : "s"}</Pill> : m.is_pending ? <Pill tone="idle">Pending</Pill> : <Pill tone="ok">No errors</Pill>}
+                  {m.errors && m.warnings ? <div style={{ fontSize: 11.5, color: "#92400E", marginTop: 2 }}>{m.warnings} warning{m.warnings === 1 ? "" : "s"}</div> : null}</td>
+                <td className={td}>{m.last_submitted ? date(m.last_submitted) : <span style={{ color: "#9CA3AF" }}>not shown</span>}</td>
+                <td className={td}>{m.last_downloaded ? date(m.last_downloaded) : <span style={{ color: "#9CA3AF" }}>never</span>}</td>
+                <td className={td} style={{ fontSize: 12 }}>{m.contents.length ? m.contents.map((c) => <div key={c.type}>{c.type}: {c.submitted ?? "not shown"}</div>) : <span style={{ color: "#9CA3AF" }}>not shown</span>}</td>
+                <td className={td} style={{ fontSize: 12 }}>{m.contents.some((c) => c.indexed != null) ? m.contents.map((c) => <div key={c.type}>{c.type}: {c.indexed ?? "not shown"}</div>) : <span style={{ color: "#9CA3AF" }}>not shown</span>}</td>
+              </tr>))} />}
         </div>
       )}
 

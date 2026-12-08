@@ -4,22 +4,23 @@ Written 7 Dec 2026. We continue from here tomorrow. Full evidence with file and 
 
 Order: work top to bottom. Each block unlocks the next one.
 
-## Block 1. Business profile and locations (base for everything)
-- [ ] 1.1 New `ve_business_profiles` collection, versioned: services, brand name, legal name, old names, competitors, case study URLs, target locations (country + cities), language
-- [ ] 1.2 Profile editor in My Website (new "Business" tab), every save = new version
-- [ ] 1.3 Auto-fill a first draft from the crawl + WP site name (person confirms)
-- [ ] 1.4 Save the chosen location on the site, so weekly runs keep it; support more than one location; language not fixed to English
-- [ ] 1.5 Feed the profile into: brand terms (GSC Non-branded cut, LLM brand match), competitors (share of voice), services (service variant cuts, prompts)
+## Block 1. Business profile and locations: DONE 8 Dec 2026 (commits 7396096, 9a3610d)
+Still open in Block 1: a real save has not been made yet (Paras to review the draft and save); case study URLs are stored but not used yet (used by Block 5.7 Evidence rule).
+- [x] 1.1 New `ve_business_profiles` collection, versioned: services, brand name, legal name, old names, competitors, case study URLs, target locations (country + cities), language
+- [x] 1.2 Profile editor in My Website (new "Business" tab), every save = new version
+- [x] 1.3 Auto-fill a first draft from the crawl + WP site name (person confirms)
+- [x] 1.4 Save the chosen location on the site, so weekly runs keep it; support more than one location; language not fixed to English
+- [x] 1.5 Feed the profile into: brand terms (GSC Non-branded cut, LLM brand match), competitors (share of voice), services (service variant cuts, prompts)
 
-## Block 2. Analyze fixes
-- [ ] 2.1 Send the regex cuts to the GSC API (includingRegex / excludingRegex), RE2-safe, patterns exactly as in the PDF
-- [ ] 2.2 Add the Service variants cut (one per service from the profile), Local cut from the profile's cities, Commercial currency per country
-- [ ] 2.3 GSC split by country and by date
-- [ ] 2.4 Store the sitemaps list (errors, warnings, submitted, indexed) on every pull and show it
-- [ ] 2.5 CSV upload for the GSC generative AI report (AI Overviews / AI Mode)
-- [ ] 2.6 Bing: crawl issues, URL submission after apply, AI Performance CSV upload
-- [ ] 2.7 Playwright render on the VPS for pages flagged as needing JavaScript
-- [ ] 2.8 Blog pagination discovery and a separate blog inventory
+## Block 2. Analyze fixes: BUILT 8 Dec 2026 (live checks need Google/Bing connected; AI CSV snapshots not yet used by measure)
+- [x] 2.1 Send the regex cuts to the GSC API (includingRegex / excludingRegex), RE2-safe, patterns exactly as in the PDF
+- [x] 2.2 Service variants cut and Local cut from the profile: DONE (app-side). Still open: Commercial currency per country, and running these cuts inside the GSC API (2.1)
+- [x] 2.3 GSC split by country and by date
+- [x] 2.4 Store the sitemaps list (errors, warnings, submitted, indexed) on every pull and show it
+- [x] 2.5 CSV upload for the GSC generative AI report (AI Overviews / AI Mode)
+- [x] 2.6 Bing: crawl issues, URL submission after apply, AI Performance CSV upload
+- [x] 2.7 Playwright render on the VPS for pages flagged as needing JavaScript
+- [x] 2.8 Blog pagination discovery and a separate blog inventory
 
 ## Block 3. Shortlist fixes
 - [ ] 3.1 Enforce 30 to 50 keywords and 30 to 50 prompts; top up with DataForSEO keyword ideas

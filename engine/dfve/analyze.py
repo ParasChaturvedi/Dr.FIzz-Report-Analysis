@@ -144,12 +144,15 @@ def run(job: dict, lease) -> dict:
     findings = rules.evaluate(c, keywords) if c["status"] == "ok" else []
     # 3b. Search Console, GA4 and WordPress inventory signals
     gsc_snap, ga4_snap, inv_items = latest_snapshot("ve_gsc_snapshots", site_id), latest_snapshot("ve_ga4_snapshots", site_id), inventory_items(site)
-    checked = set()
+    checked, unchecked_rules = set(), set()
     if c["status"] == "ok":
         lease.progress("signals", "Search Console, GA4 and WordPress data")
         bing_snap = latest_snapshot("ve_bing_snapshots", site_id)
         findings += signals.evaluate(c, gsc_snap, ga4_snap, inv_items, bing_snap)
         checked = {"gsc." if gsc_snap else None, "ga4." if ga4_snap else None, "wp." if inv_items else None, "bing." if bing_snap else None} - {None}
+        # Bing crawl issues come from their own call: when it failed (or the snapshot is a CSV upload) they were not checked.
+        if bing_snap and not isinstance(bing_snap.get("crawl_issues"), list):
+            unchecked_rules.add("bing.crawl_issue")
     t = _now()
     if findings:
         col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
@@ -159,6 +162,9 @@ def run(job: dict, lease) -> dict:
         "page_count": len(ok_pages), "fetched": len(pages), "failed": sum(1 for p in pages if not p.get("status") or p["status"] >= 400),
         "started_at": c["started_at"], "finished_at": c["finished_at"], "ruleset_version": rv, "file": str(path) if path else None,
         "discovery": {k: (len(v) if isinstance(v, list) else v) for k, v in (c.get("discovery") or {}).items()},
+        "sitemap_files": list((c.get("discovery") or {}).get("sitemaps") or [])[:50],
+        "crawl_notes": list((c.get("discovery") or {}).get("notes") or [])[:20],
+        "blog_inventory": {"count": len(c.get("blog_inventory") or []), "items": (c.get("blog_inventory") or [])[:500]},
         "issues": rules.summary(findings), "job_id": str(job["_id"]),
     })
 
@@ -172,6 +178,8 @@ def run(job: dict, lease) -> dict:
             data_rule = r["rule_id"].split(".")[0] + "." in {"gsc.", "ga4.", "wp.", "bing."}
             if data_rule and r["rule_id"].split(".")[0] + "." not in checked:
                 continue  # that data did not come in this run, so it says nothing about the fix
+            if r["rule_id"] in unchecked_rules:
+                continue
             if r["status"] == "proposed" and key not in fired:
                 rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id)}})
                 resolved += 1
