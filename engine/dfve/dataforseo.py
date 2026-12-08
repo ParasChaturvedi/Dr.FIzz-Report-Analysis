@@ -51,16 +51,64 @@ def ranked_keywords(domain: str, location_name: str, language_code: str, *, host
     items = []
     for it in res.get("items") or []:
         kd = it.get("keyword_data") or {}
-        info = kd.get("keyword_info") or {}
         serp = (it.get("ranked_serp_element") or {}).get("serp_item") or {}
         items.append({
-            "keyword": kd.get("keyword"),
-            "volume": info.get("search_volume"),
-            "cpc": info.get("cpc"),
-            "difficulty": (kd.get("keyword_properties") or {}).get("keyword_difficulty"),
-            "intent": (kd.get("search_intent_info") or {}).get("main_intent"),
+            **_kw_data(kd),
             "position": serp.get("rank_absolute"),
             "url": serp.get("url"),
             "serp_type": serp.get("type"),
         })
     return {"total_count": res.get("total_count"), "items": [i for i in items if i["keyword"]], "cost_usd": t.get("cost")}
+
+
+def _kw_data(d: dict) -> dict:
+    """One DataForSEO Labs keyword_data block as our flat keyword metrics. A field
+    DataForSEO does not give stays None."""
+    info = d.get("keyword_info") or {}
+    serp = d.get("serp_info") or {}
+    feats = serp.get("serp_item_types")
+    return {
+        "keyword": (d.get("keyword") or "").strip() or None,
+        "volume": info.get("search_volume"),
+        "cpc": info.get("cpc"),
+        "difficulty": (d.get("keyword_properties") or {}).get("keyword_difficulty"),
+        "intent": (d.get("search_intent_info") or {}).get("main_intent"),
+        "serp_features": list(feats) if isinstance(feats, list) else None,
+    }
+
+
+OVERVIEW_BATCH = 700  # DataForSEO Labs keyword_overview takes up to 700 keywords per task
+
+
+def keyword_overview(keywords: list[str], location_name: str, language_code: str, *, host: str, site_id: str, job_id) -> dict:
+    """Volume, difficulty, intent and SERP features for given keywords in one
+    location (DataForSEO Labs keyword overview), batched up to 700 per call."""
+    kws = list(dict.fromkeys(k.strip().lower() for k in keywords if k and k.strip()))
+    items, cost = [], 0.0
+    for i in range(0, len(kws), OVERVIEW_BATCH):
+        chunk = kws[i:i + OVERVIEW_BATCH]
+        t = post("dataforseo_labs/google/keyword_overview/live",
+                 {"keywords": chunk, "location_name": location_name, "language_code": language_code, "include_serp_info": True},
+                 host=host, site_id=site_id, job_id=job_id, estimate=round(0.01 + 0.0001 * len(chunk), 4))
+        cost += float(t.get("cost") or 0)
+        for res in t.get("result") or []:
+            for it in (res or {}).get("items") or []:
+                row = _kw_data(it)
+                if row["keyword"]:
+                    items.append({**row, "keyword": row["keyword"].lower()})
+    return {"items": items, "cost_usd": round(cost, 4)}
+
+
+def keyword_ideas(seeds: list[str], location_name: str, language_code: str, *, host: str, site_id: str, job_id, limit: int = 200) -> dict:
+    """Keyword ideas around seed keywords (DataForSEO Labs keyword ideas), with the
+    same metrics as keyword_overview, highest volume first."""
+    seeds = list(dict.fromkeys(s.strip().lower() for s in seeds if s and s.strip()))[:200]
+    if not seeds:
+        return {"items": [], "cost_usd": 0.0}
+    t = post("dataforseo_labs/google/keyword_ideas/live",
+             {"keywords": seeds, "location_name": location_name, "language_code": language_code, "limit": limit,
+              "include_serp_info": True, "order_by": ["keyword_info.search_volume,desc"]},
+             host=host, site_id=site_id, job_id=job_id, estimate=round(0.01 + 0.0001 * limit, 4))
+    res = (t.get("result") or [{}])[0] or {}
+    items = [{**r, "keyword": r["keyword"].lower()} for r in (_kw_data(it) for it in res.get("items") or []) if r["keyword"]]
+    return {"items": items, "cost_usd": t.get("cost")}

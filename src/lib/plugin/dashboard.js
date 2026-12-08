@@ -11,6 +11,7 @@ import { bareHost } from "@/lib/plugin/apiKeys";
 import { getBudget } from "@/lib/plugin/budget";
 import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
 import { getGoogleConn } from "@/lib/plugin/googleSite";
+import { getWeights, promptIdOf } from "@/lib/plugin/shortlistEdit";
 
 export const VE = {
   keywordSets: "ve_keyword_sets",
@@ -194,6 +195,7 @@ export async function buildDashboard(site, key) {
     answer_excerpt: r.answer ? String(r.answer).slice(0, 600) : null,
   }));
   const budget = await getBudget(site.host);
+  const weights = await getWeights(siteId);
 
   return {
     generated_at: new Date().toISOString(),
@@ -241,6 +243,7 @@ export async function buildDashboard(site, key) {
       csv_upload: true,
       bing_connect: true,
       shortlist_editing: true,
+      shortlist_weights: true,
       manual_change_log: false,
       checklist_export: true,
     },
@@ -279,10 +282,14 @@ export async function buildDashboard(site, key) {
       keywords_note: dfsOk ? null : (dfsSnap?.error || "Keyword data appears after the first analysis pulls it from DataForSEO."),
     },
     shortlist: {
-      keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at), weights: kwSet.weights || null, locations: kwSet.locations || [], items: kwSet.items || [] } : null,
+      keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at), weights: kwSet.weights || null, weights_version: kwSet.weights_version ?? null,
+        locations: kwSet.locations || [], items: kwSet.items || [], shortlist_note: kwSet.shortlist_note || null } : null,
+      // Latest saved scoring weights (or the defaults); the next analysis uses them.
+      weights,
+      shortlist_note: kwSet?.shortlist_note || null,
       business_profile: kwSet?.business_profile || null,
       prompt_set: prSet ? { version: prSet.version, created_at: iso(prSet.created_at) } : null,
-      prompts: prompts.map(strip),
+      prompts: prompts.map((p) => ({ ...strip(p), prompt_id: promptIdOf(p) })),
       note: kwSet || prSet ? null : "The shortlist is built after Analyze has Search Console and DataForSEO data for your target locations.",
     },
     target: {

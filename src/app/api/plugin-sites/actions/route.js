@@ -9,6 +9,10 @@
 //   { action: "analyze", site_id, location_name? } → queue a full analysis now
 //   { action: "shortlist_edit", site_id, remove: [kw], add: [kw] }        → hand edits to the keyword shortlist
 //   { action: "prompts_edit", site_id, remove_ids: [id], add: [{prompt, campaign}] } → new prompt set version
+//   { action: "keyword_edit", site_id, from, to }                          → rename one shortlist keyword in place
+//   { action: "prompt_edit", site_id, prompt_id | code, prompt?, campaign?, target_url? } → change one prompt in place
+//   { action: "weights_get", site_id }                                     → latest scoring weights (or defaults) + history
+//   { action: "weights_save", site_id, weights: {relevance, volume, winnability, intent} } → new weights version
 //   { action: "profile_get", site_id }                                     → business profile (or a draft from the site) + history
 //   { action: "profile_save", site_id, profile: {...} }                    → new business profile version
 //   { action: "bing_connect", site_id, api_key } | { action: "bing_pull" | "bing_disconnect", site_id }
@@ -26,7 +30,7 @@ import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBingUrls } from "@/lib/plugin/bingSite";
-import { editKeywords, editPrompts } from "@/lib/plugin/shortlistEdit";
+import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
 import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
 
@@ -39,6 +43,7 @@ const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStor
 // Secrets and file contents (Bing key, CSV) are never logged.
 const LOGGED = { check: "checked a website", link: "linked a website", unlink: "unlinked a website", renew: "asked for a key renewal",
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
+  keyword_edit: "renamed a shortlist keyword", prompt_edit: "changed a prompt", weights_save: "saved the scoring weights",
   bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap" };
 
@@ -52,7 +57,10 @@ export async function POST(req) {
     let err = null;
     if (res.status >= 400) { try { err = (await res.clone().json()).error; } catch {} }
     const target = body.website || (body.site_id ? await siteHost(body.site_id) : "");
-    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})` : "";
+    const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})`
+      : body.action === "keyword_edit" ? ` ("${String(body.from || "").slice(0, 60)}" to "${String(body.to || "").slice(0, 60)}")`
+      : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
+      : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
       detail: `${what}${extra}${target ? ` ${target}` : ""}${err ? `, failed: ${err}` : ""}`.slice(0, 300),
       ua: req.headers.get("user-agent"), ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null });
@@ -160,6 +168,26 @@ async function handle(req, user, body) {
     const r = action === "shortlist_edit"
       ? await editKeywords(found.site, { remove: arr(body.remove), add: arr(body.add) }, by)
       : await editPrompts(found.site, { remove_ids: arr(body.remove_ids), add: arr(body.add) }, by);
+    return r.ok ? json(r) : json({ error: r.error }, 400);
+  }
+  if (action === "keyword_edit" || action === "prompt_edit" || action === "weights_get" || action === "weights_save") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const sid = found.site.site_id;
+    if (action === "weights_get") return json({ ok: true, ...(await getWeights(sid)), history: await weightsHistory(sid) });
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    const by = `app:${String(user.email || "").toLowerCase()}`;
+    let r;
+    if (action === "weights_save") {
+      if (!body.weights || typeof body.weights !== "object") return json({ error: "Send the four weights." }, 400);
+      r = await saveWeights(found.site, body.weights, by);
+    } else if (action === "keyword_edit") {
+      r = await editKeyword(found.site, { from: body.from, to: body.to }, by);
+    } else {
+      const input = { prompt_id: body.prompt_id, code: body.code };
+      for (const k of ["prompt", "campaign", "target_url"]) if (Object.prototype.hasOwnProperty.call(body, k)) input[k] = body[k];
+      r = await editPrompt(found.site, input, by);
+    }
     return r.ok ? json(r) : json({ error: r.error }, 400);
   }
   if (action.startsWith("google_")) {

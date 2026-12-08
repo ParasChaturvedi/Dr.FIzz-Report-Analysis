@@ -22,12 +22,12 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 2.7 Playwright render on the VPS for pages flagged as needing JavaScript
 - [x] 2.8 Blog pagination discovery and a separate blog inventory
 
-## Block 3. Shortlist fixes
-- [ ] 3.1 Enforce 30 to 50 keywords and 30 to 50 prompts; top up with DataForSEO keyword ideas
-- [ ] 3.2 Volume, difficulty, intent and SERP features for every keyword (also GSC-only and hand-added ones), per location
-- [ ] 3.3 Editable scoring weights per site (relevance, volume, winnability 4 to 20, intent); relevance matched to the profile's services
-- [ ] 3.4 Edit in place for keywords and prompts (text, campaign, target URL), keeps metrics; locations editable; every change = new version
-- [ ] 3.5 Prompt fan-out, and use the prompt-set-architect method properly; unique_prompt field
+## Block 3. Shortlist fixes: BUILT 8 Dec 2026 (first real run on the next analysis)
+- [x] 3.1 Enforce 30 to 50 keywords and 30 to 50 prompts; top up with DataForSEO keyword ideas
+- [x] 3.2 Volume, difficulty, intent and SERP features for every keyword (also GSC-only and hand-added ones), per location
+- [x] 3.3 Editable scoring weights per site (relevance, volume, winnability 4 to 20, intent); relevance matched to the profile's services
+- [x] 3.4 Edit in place for keywords and prompts (text, campaign, target URL), keeps metrics; locations editable; every change = new version
+- [x] 3.5 Prompt fan-out, and use the prompt-set-architect method properly; unique_prompt field
 
 ## Block 4. Target stage (mostly missing)
 - [ ] 4.1 Join every keyword and prompt to a crawled page; label "optimise" or "create"; one target URL each; write `ve_targets`
@@ -92,6 +92,7 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [ ] 10.3 Phase 3: finds every issue in the pilot table without being told where to look
 - [ ] 10.4 Phase 4: staging install, apply one meta change, roll it back
 - [ ] 10.5 Phase 5: two weekly reports in a row with deltas against baseline
+- [ ] 10.6 AI CSV uploads: export the real Search Console generative AI report and the Bing AI Performance report, upload both, and fix the column names (they were guessed in Block 2). Paras asked to do this at the very end, once the whole plugin is built per the PDF.
 
 ## Needs Paras (not code)
 - [ ] Connect Google for parasbuilds.in and click "Allow sitemap resubmit"

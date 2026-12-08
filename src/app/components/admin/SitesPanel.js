@@ -218,7 +218,7 @@ function stageLines(d) {
         ? `${d.analyze.crawl?.pages ?? s.crawl.rows ?? 0} pages crawled, ${d.analyze.technical_issues.length} issues. ${s.gsc.status === "ok" ? "Search Console in." : "Search Console not connected."}`
         : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
-      d.shortlist.keyword_set || d.shortlist.prompt_set ? `${d.shortlist.keyword_set?.items.length || 0} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
+      d.shortlist.keyword_set || d.shortlist.prompt_set ? `${kwCount(d.shortlist.keyword_set)} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
     ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.` : "AI answer checks start after the shortlist."],
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
     ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${d.measure.weeks[0].seo_score ?? "no data"}/100, GEO ${d.measure.weeks[0].geo_score ?? "no data"}/100 this week.` : "Starts after the first analysis."],
@@ -465,7 +465,63 @@ function ScoreCard({ title, score, parts, what }) {
   );
 }
 
+// Keyword set items repeat once per target location; count distinct keywords.
+const kwCount = (ks) => new Set((ks?.items || []).map((i) => String(i.keyword).toLowerCase())).size;
+const NA = () => <span style={{ color: "#9CA3AF" }}>not available</span>;
+const na = (v, f = (x) => x) => (v == null ? <NA /> : f(v));
+const WEIGHT_LABELS = { relevance: "Business relevance", volume: "Search volume", winnability: "Winnability (position 4 to 20)", intent: "Intent" };
+const METRICS_SOURCE = { dataforseo_ranked: "DataForSEO ranked keywords", dataforseo_overview: "DataForSEO keyword overview", gsc_only: "Search Console only", manual: "typed by hand, not measured yet" };
+const scoreTitle = (k) => {
+  const parts = k.score_parts ? Object.entries(WEIGHT_LABELS).map(([key, label]) => `${label}: ${k.score_parts[key] == null ? "not available" : k.score_parts[key]}`) : ["Score parts not available"];
+  return [...parts, `Metrics: ${METRICS_SOURCE[k.metrics_source] || "not available"}`].join("\n");
+};
+
+function WeightsPanel({ d, siteId, act, reload, editable }) {
+  const cur = d.shortlist.weights;
+  const [w, setW] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { if (cur?.weights) setW(Object.fromEntries(Object.keys(WEIGHT_LABELS).map((k) => [k, String(cur.weights[k] ?? "")]))); }, [cur?.version, JSON.stringify(cur?.weights || null)]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!cur || !w) return null;
+  const nums = Object.keys(WEIGHT_LABELS).map((k) => Number(w[k]));
+  const valid = nums.every((n) => w && Number.isFinite(n) && n >= 0) && nums.some((n) => n > 0);
+  const save = async (e) => {
+    e.preventDefault();
+    setSaving(true); setMsg("");
+    try {
+      const r = await act({ action: "weights_save", site_id: siteId, weights: Object.fromEntries(Object.keys(WEIGHT_LABELS).map((k) => [k, Number(w[k])])) });
+      setMsg(`Saved as version ${r.version}. The next analysis scores the shortlist with these weights.`);
+      reload();
+    } catch (err) { setMsg(err.message); }
+    setSaving(false);
+  };
+  const used = d.shortlist.keyword_set?.weights_version;
+  return (
+    <form onSubmit={save} className="rounded-xl p-3 mt-2" style={{ background: "#FAFAFB", border: "1px solid #ECECEF" }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: "#111" }}>Scoring weights</div>
+      <div style={{ fontSize: 12, color: "#6B7280", margin: "2px 0 8px" }}>
+        {cur.is_default ? "Using the default weights." : `Version ${cur.version}, saved ${when(cur.created_at)}.`} The next analysis uses the saved weights; they are scaled so they add up to 1.
+        {used != null ? ` The shortlist below was scored with version ${used}.` : ""}
+      </div>
+      <div className="flex flex-wrap gap-3 items-end">
+        {Object.entries(WEIGHT_LABELS).map(([k, label]) => (
+          <label key={k} style={{ fontSize: 12.5, color: "#374151" }}>
+            <div>{label}</div>
+            <input type="number" min={0} step="any" value={w[k]} disabled={!editable || saving}
+              onChange={(e) => setW({ ...w, [k]: e.target.value })} style={{ ...inputStyle, width: 120, marginTop: 4 }} />
+          </label>
+        ))}
+        {editable && <button type="submit" disabled={saving || !valid} style={btn(true)}>{saving ? "Saving…" : "Save weights"}</button>}
+      </div>
+      {!valid && <div style={{ fontSize: 12, color: "#B91C1C", marginTop: 6 }}>Each weight must be 0 or more, and at least one above 0.</div>}
+      {msg && <div style={{ fontSize: 12.5, color: "#374151", marginTop: 6 }}>{msg}</div>}
+    </form>
+  );
+}
+
 function GeoTab({ d, siteId, act, reload }) {
+  const [kwEdit, setKwEdit] = useState(null); // { from, to }
+  const [pEdit, setPEdit] = useState(null); // { prompt_id, prompt, campaign, target_url }
   const [newKw, setNewKw] = useState("");
   const [newPrompt, setNewPrompt] = useState("");
   const [campaign, setCampaign] = useState("Citation Commercial");
@@ -520,11 +576,28 @@ function GeoTab({ d, siteId, act, reload }) {
 
       <H>Keyword shortlist</H>
       {msg && <div style={{ fontSize: 12.5, color: "#374151", margin: "6px 0" }}>{msg}</div>}
-      {kw ? <Table head={["Keyword", "Position", "Demand", "Score", "Page", ...(editable ? [""] : [])]} rows={kw.items.map((k, i) => (
-        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{k.keyword}{k.source === "manual" ? <span style={{ color: "#9CA3AF" }}> (added by hand)</span> : null}</td><td className={td}>{k.position ?? "not ranking"}</td>
-          <td className={td}>{k.volume != null ? `${k.volume}/month` : k.impressions != null ? `${k.impressions} impressions` : ""}</td><td className={td}>{k.score ?? ""}</td>
+      {(d.shortlist.shortlist_note || kw?.shortlist_note) && <div style={{ fontSize: 12.5, color: "#92400E", margin: "6px 0" }}>{d.shortlist.shortlist_note || kw.shortlist_note}</div>}
+      <WeightsPanel d={d} siteId={siteId} act={act} reload={reload} editable={editable && d.capabilities?.shortlist_weights} />
+      {kw ? <Table head={["Keyword", "Location", "Position", "Volume", "Difficulty", "Intent", "SERP features", "Score", "Page", ...(editable ? [""] : [])]} rows={kw.items.map((k, i) => (
+        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
+          <td className={td}>{kwEdit && kwEdit.row === i
+            ? <form className="flex gap-1 flex-wrap items-center" onSubmit={(e) => { e.preventDefault(); const to = kwEdit.to.trim(); if (to) edit({ action: "keyword_edit", from: k.keyword, to }, (r) => { setKwEdit(null); return `Renamed "${k.keyword}" to "${r.keyword}". ${r.metrics_kept ? "Its numbers are kept." : "Its numbers are cleared until the next analysis measures the new text."} The rename stays in future shortlists.`; }); }}>
+                <input autoFocus value={kwEdit.to} onChange={(e) => setKwEdit({ ...kwEdit, to: e.target.value })} maxLength={120} style={{ ...inputStyle, padding: "5px 8px", minWidth: 200 }} />
+                <button type="submit" disabled={working || kwEdit.to.trim().length < 2} style={{ ...small, color: RUST }}>Save</button>
+                <button type="button" onClick={() => setKwEdit(null)} style={{ ...small, color: "#6B7280" }}>Cancel</button>
+              </form>
+            : <>{k.keyword}{k.source === "manual" ? <span style={{ color: "#9CA3AF" }}> (added by hand)</span> : k.edited_from ? <span style={{ color: "#9CA3AF" }}> (renamed from {k.edited_from})</span> : null}</>}</td>
+          <td className={td}>{na(k.location)}</td>
+          <td className={td}>{k.position ?? (k.location != null && kw.locations?.[0] != null && k.location !== kw.locations[0] ? <NA /> : "not ranking")}</td>
+          <td className={td}>{na(k.volume, (v) => `${v}/month`)}{k.impressions != null ? <div style={{ color: "#9CA3AF", fontSize: 11.5 }}>{k.impressions} impressions</div> : null}</td>
+          <td className={td}>{na(k.difficulty)}</td>
+          <td className={td}>{na(k.intent)}</td>
+          <td className={td} style={{ maxWidth: 180 }}>{na(k.serp_features, (v) => (v.length ? v.join(", ") : "none"))}</td>
+          <td className={td} title={scoreTitle(k)} style={{ cursor: "help" }}>{na(k.score)}</td>
           <td className={td} style={{ maxWidth: 280, wordBreak: "break-all" }}>{k.url || ""}</td>
-          {editable && <td className={td}><button disabled={working} style={small} onClick={() => edit({ action: "shortlist_edit", remove: [k.keyword] }, () => `Removed "${k.keyword}". It stays out of future shortlists.`)}>Remove</button></td>}</tr>
+          {editable && <td className={td} style={{ whiteSpace: "nowrap" }}>
+            <button disabled={working} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => setKwEdit({ row: i, from: k.keyword, to: k.keyword })}>Edit</button>
+            <button disabled={working} style={small} onClick={() => edit({ action: "shortlist_edit", remove: [k.keyword] }, () => `Removed "${k.keyword}". It stays out of future shortlists.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No shortlist yet" why={d.shortlist.note} />}
       {editable && kw && (
         <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); const add = newKw.split(/[,\n]/).map((x) => x.trim()).filter(Boolean); if (add.length) edit({ action: "shortlist_edit", add }, (r) => { setNewKw(""); return `Shortlist saved: ${r.count} keywords. Added keywords stay in future shortlists.`; }); }}>
@@ -534,9 +607,22 @@ function GeoTab({ d, siteId, act, reload }) {
       )}
 
       <H>Prompt set</H>
-      {d.shortlist.prompts.length ? <Table head={["Code", "Campaign", "Prompt", "Based on", ...(editable ? [""] : [])]} rows={d.shortlist.prompts.map((p, i) => (
-        <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td><td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
-          {editable && <td className={td}><button disabled={working} style={small} onClick={() => edit({ action: "prompts_edit", remove_ids: [p.id] }, (r) => `Prompt ${p.code} removed. The set now has ${r.count} prompts.`)}>Remove</button></td>}</tr>
+      {d.shortlist.prompts.length ? <Table head={["Code", "Campaign", "Prompt", "Target page", "Based on", ...(editable ? [""] : [])]} rows={d.shortlist.prompts.map((p, i) => (
+        pEdit && pEdit.prompt_id === p.prompt_id
+          ? <tr key={i} style={{ borderTop: "1px solid #F1F1F4", background: "#FAFAFB" }}><td className={td}>{p.code}</td>
+              <td className={td}><select value={pEdit.campaign} onChange={(e) => setPEdit({ ...pEdit, campaign: e.target.value })} style={{ ...inputStyle, padding: "5px 8px" }}>
+                {["Citation Commercial", "Mentions", "Citation Information"].map((c) => <option key={c}>{c}</option>)}</select></td>
+              <td className={td}><textarea autoFocus value={pEdit.prompt} onChange={(e) => setPEdit({ ...pEdit, prompt: e.target.value })} maxLength={400} rows={2} style={{ ...inputStyle, padding: "5px 8px", minWidth: 300, width: "100%" }} /></td>
+              <td className={td}><input value={pEdit.target_url} onChange={(e) => setPEdit({ ...pEdit, target_url: e.target.value })} placeholder={`https://${d.site.host}/page or empty`} style={{ ...inputStyle, padding: "5px 8px", minWidth: 200 }} /></td>
+              <td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
+              <td className={td} style={{ whiteSpace: "nowrap" }}>
+                <button disabled={working || pEdit.prompt.trim().length < 10} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => edit({ action: "prompt_edit", prompt_id: p.prompt_id, prompt: pEdit.prompt, campaign: pEdit.campaign, ...((pEdit.target_url.trim() || null) !== (p.target_url || null) ? { target_url: pEdit.target_url.trim() || null } : {}) }, (r) => { setPEdit(null); return `Prompt ${r.code} changed (${r.changed.join(", ")}). Prompt set version ${r.version}; the changed prompt is asked in the next weekly check.`; })}>Save</button>
+                <button disabled={working} style={{ ...small, color: "#6B7280" }} onClick={() => setPEdit(null)}>Cancel</button></td></tr>
+          : <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td>
+              <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{na(p.target_url)}</td><td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
+              {editable && <td className={td} style={{ whiteSpace: "nowrap" }}>
+                <button disabled={working} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => setPEdit({ prompt_id: p.prompt_id, prompt: p.prompt || "", campaign: p.campaign || "Citation Information", target_url: p.target_url || "" })}>Edit</button>
+                <button disabled={working} style={small} onClick={() => edit({ action: "prompts_edit", remove_ids: [p.id] }, (r) => `Prompt ${p.code} removed. The set now has ${r.count} prompts.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No prompt set yet" why="It is written from the keyword shortlist and real Search Console questions after the first analysis." />}
       {editable && d.shortlist.prompts.length > 0 && (
         <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next weekly check.`; }); }}>
@@ -972,7 +1058,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
           })} />
           <H>Shortlist</H>
           {d.shortlist.keyword_set || d.shortlist.prompt_set
-            ? <div style={{ fontSize: 13.5, color: "#374151" }}>{d.shortlist.keyword_set?.items.length || 0} keywords (set v{d.shortlist.keyword_set?.version ?? "?"}), {d.shortlist.prompts.length} prompts (set v{d.shortlist.prompt_set?.version ?? "?"}).</div>
+            ? <div style={{ fontSize: 13.5, color: "#374151" }}>{kwCount(d.shortlist.keyword_set)} keywords (set v{d.shortlist.keyword_set?.version ?? "?"}), {d.shortlist.prompts.length} prompts (set v{d.shortlist.prompt_set?.version ?? "?"}).</div>
             : <Empty title="No shortlist yet" why={d.shortlist.note} />}
           <H>Measure</H>
           {d.measure.weeks.length

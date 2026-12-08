@@ -113,11 +113,14 @@ def build(site: dict) -> dict:
     rankings, avg_rank, ranked = None, None, []
     if kw and kw.get("items"):
         gpos = {q["query"].lower(): q.get("position") for q in (gsc or {}).get("top_queries") or []}
-        for it in kw["items"]:
+        # Items are per location; ranks are measured for the main (first) location only.
+        main = (kw.get("locations") or [None])[0]
+        kitems = [it for it in kw["items"] if it.get("location") in (None, main)] or kw["items"]
+        for it in kitems:
             p = gpos.get(it["keyword"]) or it.get("position")
             if p:
                 ranked.append(p)
-        rankings = sum(1 for p in ranked if p <= 10) / len(kw["items"]) * 100
+        rankings = sum(1 for p in ranked if p <= 10) / len(kitems) * 100
         avg_rank = round(sum(ranked) / len(ranked), 1) if ranked else None
     else:
         missing.append("keyword shortlist")

@@ -16,13 +16,17 @@ def run(job: dict, lease) -> dict:
     brand = llm_runs.brand_terms(site)
     notes = []
 
-    # B9: shortlist from real ranking data (DataForSEO + Search Console).
+    # B9: shortlist from real data (DataForSEO ranked keywords, keyword ideas and
+    # overview per profile location, Search Console), scored with the site's weights.
     lease.progress("shortlist", "scoring keywords")
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
-    items = shortlist.build_keywords(site, (dfs or {}).get("items") or [], gsc, brand)
-    items = shortlist.apply_overrides(site_id, items, gsc)
-    kw = shortlist.save_keyword_set(site_id, items, (dfs or {}).get("location_name")) if items else None
+    sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
+    notes += sl["notes"]
+    kw = shortlist.save_keyword_set(site_id, sl["items"], sl["locations"], sl["weights"], sl["weights_version"],
+                                    sl["shortlist_note"], sl["notes"]) if sl["items"] else None
+    if sl["shortlist_note"]:
+        notes.append(sl["shortlist_note"])
     if not kw:
         notes.append("No keyword shortlist: there is no ranking data yet (DataForSEO found no keywords and Search Console is not connected or empty).")
 
@@ -31,8 +35,7 @@ def run(job: dict, lease) -> dict:
     if not ps and kw:
         lease.progress("prompts", "writing the prompt set")
         prompts, why = shortlist.build_prompts(site, kw, gsc, brand)
-        if len(prompts) >= 10:
-            shortlist.save_prompt_set(site_id, prompts, kw["version"])
+        if len(prompts) >= shortlist.MIN_PROMPTS and shortlist.save_prompt_set(site_id, prompts, kw["version"]):
             ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
         else:
             notes.append(why or "The prompt set could not be written.")
@@ -48,5 +51,5 @@ def run(job: dict, lease) -> dict:
     # F: weekly report and scores.
     lease.progress("measure", "weekly report")
     report = measure.build(site)
-    return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"])}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
+    return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
             "ai_runs": runs, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}
