@@ -98,10 +98,32 @@ export const isCitationGap = (r) => /citation/i.test(String(r?.rule_family || ""
 // A weekly or page narrative may be stored as plain text or as { text }.
 const narrativeText = (n) => (typeof n === "string" ? n : n && typeof n.text === "string" ? n.text : null);
 
-// DataForSEO pulls happen inside the analysis job; show the last one honestly.
+// Paid data (DataForSEO, Claude) is fetched once per calendar month (UTC),
+// owner decision 2026-12-08, stored and reused until the 1st of the next
+// month. Every paid value carries the date it was fetched so nothing cached
+// is shown as fresh. at = fetch date, monthStart = the month it counts for.
+function paidStamp(at, monthStart) {
+  const m = monthKey(monthStart || at);
+  if (!m) return null;
+  const cur = monthKey(new Date());
+  const label = monthName(m);
+  const isCur = m === cur;
+  return {
+    fetched_at: iso(at), month_start: `${m}T00:00:00.000Z`, period: m.slice(0, 7), month_label: label,
+    is_current_month: isCur, refreshes_at: `${nextMonthKey(cur)}T00:00:00.000Z`,
+    label: isCur ? `Data from ${label}, refreshes on the 1st.` : `Data from ${label}, an earlier month. This month's pull has not run yet.`,
+  };
+}
+const PAID_POLICY = "Paid data (DataForSEO keyword data, AI answer checks, LLM mentions, written summaries and suggested text) is fetched once a month, stored and reused until the 1st of the next month. The crawl, rule checks, Search Console, GA4, Bing and rank checks run every week.";
+
+// DataForSEO pulls happen inside the analysis job, once a month; show the last one honestly.
 function dfsSource(snap) {
-  if (!snap) return { status: "missing", last_pulled_at: null, rows: null, note: "Keyword volumes, difficulty and ranking pages appear after the first analysis. A monthly cost cap applies." };
-  if (snap.status === "ok") return { status: "ok", last_pulled_at: iso(snap.created_at), rows: snap.row_count ?? null, note: `Ranked keywords in ${snap.location_name}.` };
+  if (!snap) return { status: "missing", last_pulled_at: null, rows: null, note: "Keyword volumes, difficulty and ranking pages appear after the first analysis. They are pulled once a month, under a monthly cost cap." };
+  if (snap.status === "ok") {
+    const paid = paidStamp(snap.created_at, snap.month_start);
+    return { status: "ok", last_pulled_at: iso(snap.created_at), rows: snap.row_count ?? null, paid,
+      note: `Ranked keywords in ${snap.location_name}, pulled ${new Date(snap.created_at).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" })} (monthly). ${paid?.label || ""}`.trim() };
+  }
   if (snap.status === "skipped") return { status: "missing", last_pulled_at: iso(snap.created_at), rows: null, note: snap.error };
   return { status: "error", last_pulled_at: iso(snap.created_at), rows: null, note: snap.error || "The last DataForSEO pull failed." };
 }
@@ -234,7 +256,7 @@ export async function buildDashboard(site, key) {
   for (const n of narrDocs) {
     const text = narrativeText(n.text);
     if (!n.url || !text || pageNarr.has(n.url)) continue;
-    pageNarr.set(n.url, { url: n.url, text, ruleset_version: n.ruleset_version || null, created_at: iso(n.created_at) });
+    pageNarr.set(n.url, { url: n.url, text, ruleset_version: n.ruleset_version || null, created_at: iso(n.created_at), paid: paidStamp(n.created_at, n.month_start) });
   }
   // Prompt text for recs that only carry a prompt_id (ve_prompts id or its _id).
   const promptText = new Map();
@@ -313,6 +335,14 @@ export async function buildDashboard(site, key) {
   const mentions = await llmMentions(siteId);
   const uiChecks = await uiCheckStatus(siteId, monthRuns, monthOf, latestMonth);
   const aiPeriod = await aiPeriodOf(siteId, prSet, monthRuns.filter((r) => monthOf(r) === latestMonth), latestMonth, curMonth);
+  // Newest paid metrics fetch on the keyword set (set level, else per item).
+  const metricsAt = kwSet ? (kwSet.metrics_fetched_at || (kwSet.items || []).reduce((m, i) => (i?.metrics_fetched_at && (!m || new Date(i.metrics_fetched_at) > new Date(m)) ? i.metrics_fetched_at : m), null)) : null;
+  // Claude summary: written once a month. A later weekly report of the month
+  // shows the month's summary, labelled with the week it was written from.
+  const narrOf = (w) => (w && narrativeText(w.narrative) ? w : null);
+  const narrAt = (w) => w.narrative?.created_at || w.created_at;
+  const narrWeek = narrOf(lastWeek) || (lastWeek ? weeks.find((w) => narrOf(w) && monthKey(narrAt(w)) === monthKey(lastWeek.created_at)) || null : null);
+  const copyNext = nextMonthKey(curMonth);
 
   return {
     generated_at: new Date().toISOString(),
@@ -328,6 +358,8 @@ export async function buildDashboard(site, key) {
       email_masked: site.linked_email ? String(site.linked_email).replace(/^(.)[^@]*(@.*)$/, "$1***$2") : null,
     },
     sources,
+    // Which data is paid and monthly (cached) versus free and weekly.
+    paid_data: { policy: PAID_POLICY, month_label: monthName(curMonth), refreshes_at: `${nextMonthKey(curMonth)}T00:00:00.000Z` },
     // The analysis job (crawl, DataForSEO, rules, suggested text) runs on the engine.
     engine: { job, countries: ANALYZE_COUNTRIES },
     // Connect Google for this website (never the token itself).
@@ -393,13 +425,17 @@ export async function buildDashboard(site, key) {
         ruleset_version: crawl.ruleset_version || null,
       } : null,
       keywords: dfsOk ? {
-        created_at: iso(dfsOk.created_at), location_name: dfsOk.location_name, location_source: dfsOk.location_source || null,
+        created_at: iso(dfsOk.created_at), paid: paidStamp(dfsOk.created_at, dfsOk.month_start),
+        location_name: dfsOk.location_name, location_source: dfsOk.location_source || null,
         total_count: dfsOk.total_count ?? null, items: (dfsOk.items || []).slice(0, 300),
       } : null,
       keywords_note: dfsOk ? null : (dfsSnap?.error || "Keyword data appears after the first analysis pulls it from DataForSEO."),
     },
     shortlist: {
-      keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at), weights: kwSet.weights || null, weights_version: kwSet.weights_version ?? null,
+      keyword_set: kwSet ? { version: kwSet.version, created_at: iso(kwSet.created_at),
+        // When the paid keyword metrics (volume, difficulty, intent) were fetched; null when not stored.
+        metrics_fetched_at: iso(metricsAt), metrics_paid: metricsAt ? paidStamp(metricsAt) : null,
+        weights: kwSet.weights || null, weights_version: kwSet.weights_version ?? null,
         locations: kwSet.locations || [], items: kwSet.items || [], shortlist_note: kwSet.shortlist_note || null } : null,
       // Latest saved scoring weights (or the defaults); the next analysis uses them.
       weights,
@@ -439,8 +475,12 @@ export async function buildDashboard(site, key) {
         const pid = x.prompt_id != null ? String(x.prompt_id) : null;
         return { ...x, query: x.query ?? x.evidence?.query ?? null, prompt_id: pid,
           prompt: x.prompt ?? x.evidence?.prompt ?? x.evidence?.metrics?.prompt ?? (pid ? promptText.get(pid) || null : null),
-          competitor_source: x.competitor_source ?? x.evidence?.competitor_source ?? null, citation_gap: isCitationGap(x) };
+          competitor_source: x.competitor_source ?? x.evidence?.competitor_source ?? null, citation_gap: isCitationGap(x),
+          copy_written_at: iso(x.copy_written_at), copy_pending: !x.copy && !!x.copy_note, copy_paid: x.copy && x.copy_written_at ? paidStamp(x.copy_written_at, x.copy_month) : null };
       }),
+      // Suggested text (Claude) is written once a month; recs found later wait for the next monthly update.
+      copy_next_at: `${copyNext}T00:00:00.000Z`,
+      copy_note: `Suggested text is written once a month. Recommendations found later in the month get theirs with the monthly update on ${new Date(`${copyNext}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" })}.`,
       citation_gap_count: recs.filter(isCitationGap).length,
       note: recs.length ? null : crawl?.status === "ok" ? "The last analysis found nothing to fix." : "No recommendations yet. They appear when the first analysis of the whole site finishes.",
     },
@@ -461,13 +501,16 @@ export async function buildDashboard(site, key) {
     },
     // Written summaries. Never a source of numbers; shown only when stored.
     narratives: {
-      weekly: lastWeek && narrativeText(lastWeek.narrative)
-        ? { text: narrativeText(lastWeek.narrative), week_start: iso(lastWeek.week_start), ruleset_version: lastWeek.narrative?.ruleset_version || lastWeek.ruleset_version || null, created_at: iso(lastWeek.narrative?.created_at || lastWeek.created_at) }
+      // week_start = the weekly report whose numbers the text was written from.
+      weekly: narrWeek
+        ? { text: narrativeText(narrWeek.narrative), week_start: iso(narrWeek.narrative?.source_week_start || narrWeek.narrative?.week_start || narrWeek.week_start),
+          ruleset_version: narrWeek.narrative?.ruleset_version || narrWeek.ruleset_version || null, created_at: iso(narrAt(narrWeek)),
+          is_latest_week: narrWeek === lastWeek && (!narrWeek.narrative?.source_week_start || iso(narrWeek.narrative.source_week_start) === iso(lastWeek.week_start)), paid: paidStamp(narrAt(narrWeek), narrWeek.narrative?.month_start) }
         : null,
-      weekly_note: !lastWeek ? "No weekly report yet, so there is no written summary." : narrativeText(lastWeek.narrative) ? null : "This week's report has no written summary yet.",
+      weekly_note: !lastWeek ? "No weekly report yet, so there is no written summary." : narrWeek ? null : "No written summary this month yet. It is written once a month, with the first weekly report of the month.",
       // Only pages that still have an open recommendation; a summary of a page whose recs all resolved is stale.
       pages: [...pageNarr.values()].filter((n) => openRecUrls.has(n.url)),
-      pages_note: [...pageNarr.keys()].some((u) => openRecUrls.has(u)) ? null : "No page summaries have been written yet. They are added after an analysis, for pages with open recommendations.",
+      pages_note: [...pageNarr.keys()].some((u) => openRecUrls.has(u)) ? null : "No page summaries have been written yet. They are written once a month, for pages with open recommendations.",
     },
     llm_mentions: mentions,
     ui_checks: uiChecks,

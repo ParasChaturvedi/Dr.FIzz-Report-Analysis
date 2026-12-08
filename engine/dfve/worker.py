@@ -13,7 +13,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, config, geo, jobs, ranks, ui_check
+from . import analyze, config, geo, jobs, paid_cache, ranks, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
@@ -89,7 +89,9 @@ def work_one(worker_id: str) -> bool:
     log.info("job %s %s site=%s attempt=%s", job["_id"], job["type"], job["site_id"], job["attempts"])
     with jobs.Lease(job, worker_id) as lease:
         try:
-            result = HANDLERS[job["type"]](job, lease)
+            # Claude calls made by this job are written to the cost ledger for its site.
+            with paid_cache.claude_context(job["site_id"], job.get("host") or "", job["_id"]):
+                result = HANDLERS[job["type"]](job, lease)
         except Exception as e:  # noqa: BLE001 - recorded on the job, then retried
             log.error("job %s failed: %s", job["_id"], traceback.format_exc())
             jobs.fail(job, worker_id, f"{type(e).__name__}: {e}", retry=True)

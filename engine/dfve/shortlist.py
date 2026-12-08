@@ -21,7 +21,7 @@ import math
 import re
 from datetime import datetime, timezone
 
-from . import budget, config, dataforseo
+from . import budget, config, dataforseo, paid_cache
 from .db import col
 
 DEFAULT_WEIGHTS = {"relevance": 0.35, "volume": 0.25, "winnability": 0.25, "intent": 0.15}
@@ -229,6 +229,14 @@ def apply_overrides(site_id: str, items: list, gsc: dict | None) -> list:
     return out
 
 
+def ideas_key(location: str, language: str) -> str:
+    return paid_cache.key_hash({"kind": "dfs_keyword_ideas", "location": location, "language": language})
+
+
+def overview_key(location: str, language: str) -> str:
+    return paid_cache.key_hash({"kind": "dfs_keyword_overview", "location": location, "language": language})
+
+
 def top_up(site: dict, items: list, services: list[str], brand: list[str], location: str | None, language: str,
            job_id, removed: set | None = None) -> tuple[list, str | None]:
     """Under 30 keywords: add DataForSEO keyword ideas that match the business
@@ -246,12 +254,23 @@ def top_up(site: dict, items: list, services: list[str], brand: list[str], locat
     have = {i["keyword"].lower() for i in items} | (removed or set())
     seeds = list(services[:10]) + [i["keyword"] for i in sorted(items, key=lambda x: -(x.get("score") or 0))[:10]]
     host = site.get("host") or ""
-    try:
-        r = dataforseo.keyword_ideas(seeds, location, language, host=host, site_id=site.get("site_id") or "", job_id=job_id)
-    except budget.CapReached as e:
-        return items, f"Keyword ideas were not pulled: {e}"
-    except dataforseo.DfsError as e:
-        return items, f"Keyword ideas were not pulled: {e}"
+    # Paid, so pulled once a month per location and language (owner decision 2026-12-08). The seeds are left
+    # out of the key on purpose: they drift with the shortlist every week, and the filters below are free.
+    hit = paid_cache.get(site.get("site_id") or "", "dfs_keyword_ideas", ideas_key(location, language))
+    if hit:
+        r = {"items": (hit.get("data") or {}).get("items") or []}
+        fetched_at = hit["fetched_at"]
+    else:
+        try:
+            r = dataforseo.keyword_ideas(seeds, location, language, host=host, site_id=site.get("site_id") or "", job_id=job_id)
+        except budget.CapReached as e:
+            return items, f"Keyword ideas were not pulled: {e}"
+        except dataforseo.DfsError as e:
+            return items, f"Keyword ideas were not pulled: {e}"
+        fetched_at = paid_cache.put(site.get("site_id") or "", host, "dfs_keyword_ideas", ideas_key(location, language),
+                                    inputs={"location": location, "language": language, "seeds": seeds[:20]},
+                                    status="ok" if r["items"] else "empty", data={"items": r["items"]}, cost_usd=r.get("cost_usd"),
+                                    job_id=job_id)["fetched_at"]
     brand_re = _brand_re(brand)
     picks = []
     for c in r["items"]:
@@ -268,7 +287,8 @@ def top_up(site: dict, items: list, services: list[str], brand: list[str], locat
     picks.sort(key=lambda x: (-x[0], -(x[1].get("volume") or 0), x[1]["keyword"]))
     added = [{"keyword": c["keyword"], "volume": c.get("volume"), "difficulty": c.get("difficulty"), "intent": c.get("intent"),
               "serp_features": c.get("serp_features"), "position": None, "url": None, "impressions": None, "clicks": None,
-              "sources": ["keyword_ideas"], "metrics_source": "dataforseo_overview", "metrics_location": location}
+              "sources": ["keyword_ideas"], "metrics_source": "dataforseo_overview", "metrics_location": location,
+              "metrics_fetched_at": fetched_at}
              for _, c in picks[:need]]
     out = items + added
     if len(out) < MIN_KEYWORDS:
@@ -298,7 +318,7 @@ def enrich_metrics(site: dict, items: list, locations: list[str], ranked_locatio
             row = {**i, "location": loc, "metrics_note": None}
             from_here = i.get("metrics_location", ranked_location) == loc
             if not from_here and i.get("metrics_source") in ("dataforseo_ranked", "dataforseo_overview"):
-                row.update(volume=None, difficulty=None, intent=None, serp_features=None, cpc=None,
+                row.update(volume=None, difficulty=None, intent=None, serp_features=None, cpc=None, metrics_fetched_at=None,
                            metrics_source="gsc_only" if "search_console" in (i.get("sources") or []) else ("manual" if i.get("source") == "manual" else None))
             if loc != main:
                 row["position"] = None  # ranks are measured for the main location only
@@ -306,32 +326,53 @@ def enrich_metrics(site: dict, items: list, locations: list[str], ranked_locatio
             rows.append(row)
         need = [r for r in rows if r.get("volume") is None or r.get("difficulty") is None or r.get("intent") is None]
         if need:
+            # Paid, so each keyword is asked once a month per location (owner decision 2026-12-08): the month's
+            # answers, including "no data" ones, are kept in ve_paid_cache and only keywords not asked yet are sent.
+            ok_ = overview_key(loc, language)
+            hit = paid_cache.get(site_id, "dfs_keyword_overview", ok_)
+            known = {m["keyword"]: m for m in ((hit or {}).get("data") or {}).get("keywords") or []}
+            ask = [r["keyword"] for r in need if r["keyword"] not in known]
             why = None
-            if not dataforseo.configured():
+            if ask and not dataforseo.configured():
                 why = "DataForSEO is not set up on the engine."
-            else:
+            elif ask:
                 try:
-                    res = dataforseo.keyword_overview([r["keyword"] for r in need], loc, language, host=host, site_id=site_id, job_id=job_id)
+                    res = dataforseo.keyword_overview(ask, loc, language, host=host, site_id=site_id, job_id=job_id)
+                    now = paid_cache._now()
                     got = {m["keyword"]: m for m in res["items"]}
-                    for r in need:
-                        m = got.get(r["keyword"])
-                        if not m:
-                            r["metrics_note"] = f"DataForSEO has no keyword data for this keyword in {loc}."
-                            continue
-                        filled = False
-                        for f in ("volume", "difficulty", "intent", "serp_features"):
-                            if r.get(f) is None and m.get(f) is not None:
-                                r[f] = m[f]
-                                filled = True
-                        if filled and r.get("metrics_source") != "dataforseo_ranked":
-                            r["metrics_source"] = "dataforseo_overview"
+                    for k in dict.fromkeys(a.strip().lower() for a in ask):
+                        known[k] = {**(got.get(k) or {"keyword": k}), "keyword": k, "no_data": k not in got, "fetched_at": now}
+                    data = {"keywords": list(known.values())}
+                    if hit:
+                        paid_cache.update_data(site_id, "dfs_keyword_overview", ok_, data)
+                    else:
+                        paid_cache.put(site_id, host, "dfs_keyword_overview", ok_, inputs={"location": loc, "language": language},
+                                       status="ok", data=data, cost_usd=res.get("cost_usd"), job_id=job_id, now=now)
                 except budget.CapReached as e:
                     why = str(e)
                 except dataforseo.DfsError as e:
                     why = str(e)
+            for r in need:
+                m = known.get(r["keyword"])
+                if not m:
+                    if why:
+                        r["metrics_note"] = f"Metrics not looked up for {loc}: {why}"
+                    continue
+                at = paid_cache._aware(m.get("fetched_at"))
+                if m.get("no_data"):
+                    r["metrics_note"] = (f"DataForSEO has no keyword data for this keyword in {loc} "
+                                         f"(checked {at.date().isoformat() if at else 'this month'}, monthly).")
+                    continue
+                filled = False
+                for f in ("volume", "difficulty", "intent", "serp_features"):
+                    if r.get(f) is None and m.get(f) is not None:
+                        r[f] = m[f]
+                        filled = True
+                if filled:
+                    r["metrics_fetched_at"] = at
+                    if r.get("metrics_source") != "dataforseo_ranked":
+                        r["metrics_source"] = "dataforseo_overview"
             if why:
-                for r in need:
-                    r["metrics_note"] = f"Metrics not looked up for {loc}: {why}"
                 notes.append(f"Keyword metrics for {loc} were not looked up: {why}")
         out.extend(rows)
     return out, notes
@@ -368,6 +409,11 @@ def build_shortlist(site: dict, dfs: dict | None, gsc: dict | None, brand: list[
 
     rows, mnotes = enrich_metrics(site, items, locations, ranked_loc, language, job_id)
     notes += mnotes
+    # Ranked keyword metrics carry the date of the monthly DataForSEO pull they came from.
+    dfs_at = paid_cache._aware((dfs or {}).get("created_at"))
+    for r in rows:
+        if r.get("metrics_source") == "dataforseo_ranked" and not r.get("metrics_fetched_at"):
+            r["metrics_fetched_at"] = dfs_at
     score_items(rows, weights, services)
     order = {l: n for n, l in enumerate(locations)}
     rows.sort(key=lambda x: (order.get(x.get("location"), 0), -x["score"], x["keyword"]))
@@ -392,6 +438,10 @@ def save_keyword_set(site_id: str, items: list, locations=None, weights: dict | 
            "weights_version": weights_version, "locations": [l for l in (locations or []) if l], "items": items,
            "keyword_count": len({i["keyword"] for i in items}), "shortlist_note": note, "metrics_notes": metrics_notes or [],
            "source": "engine"}
+    # Paid metrics are pulled monthly and reused: the set says when the newest of them was fetched.
+    stamps = [paid_cache._aware(i.get("metrics_fetched_at")) for i in items if i.get("metrics_fetched_at")]
+    doc["metrics_fetched_at"] = max(stamps) if stamps else None
+    doc["metrics_month"] = paid_cache.month_label(budget.month_start(doc["metrics_fetched_at"])) if stamps else None
     doc["_id"] = c.insert_one(doc).inserted_id
     return doc
 
@@ -424,9 +474,34 @@ def unique_prompt(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", str(text or "").lower())).strip()
 
 
+_CLAUDE_CALLS = [0]  # Claude calls that returned (and so were paid), for the monthly prompt set gate
+
+
+def build_prompts_monthly(site: dict, kw_set: dict, gsc: dict | None, brand: list[str], job_id=None) -> tuple[list[dict], str | None]:
+    """build_prompts behind the monthly gate (owner decision 2026-12-08): at most one paid attempt
+    (1 to 2 Claude calls) per site per month. A short or rejected result is stored with its note and the
+    next attempt waits for next month; an attempt that made no paid call (no key, API error) does not count."""
+    site_id = site.get("site_id") or ""
+    hit = paid_cache.get(site_id, "claude_prompt_set", "month")
+    if hit:
+        return [], (f"No prompt set yet: this month's attempt on {hit['fetched_at'].date().isoformat()} did not give a usable set "
+                    f"({(hit.get('data') or {}).get('note') or 'too few prompts'}). The next attempt is with the monthly update on "
+                    f"{paid_cache.next_month_start().date().isoformat()}.")
+    before = _CLAUDE_CALLS[0]
+    prompts, why = build_prompts(site, kw_set, gsc, brand)
+    if _CLAUDE_CALLS[0] > before:
+        paid_cache.put(site_id, site.get("host") or "", "claude_prompt_set", "month",
+                       inputs={"keyword_set_version": kw_set.get("version")}, status="ok" if len(prompts) >= MIN_PROMPTS else "empty",
+                       data={"prompts": len(prompts), "note": why}, job_id=job_id)
+    return prompts, why
+
+
 def _claude(messages: list[dict]) -> str:
     import anthropic
     msg = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY).messages.create(model=config.COPY_MODEL, max_tokens=12000, messages=messages)
+    from . import paid_cache
+    paid_cache.record_claude(msg, config.COPY_MODEL, "prompt_set")
+    _CLAUDE_CALLS[0] += 1
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
 

@@ -39,7 +39,7 @@ def run(job: dict, lease) -> dict:
     ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
     if not ps and kw:
         lease.progress("prompts", "writing the prompt set")
-        prompts, why = shortlist.build_prompts(site, kw, gsc, brand)
+        prompts, why = shortlist.build_prompts_monthly(site, kw, gsc, brand, job["_id"])
         if len(prompts) >= shortlist.MIN_PROMPTS and shortlist.save_prompt_set(site_id, prompts, kw["version"]):
             ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
         else:

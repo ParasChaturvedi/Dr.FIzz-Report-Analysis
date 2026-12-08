@@ -119,7 +119,7 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
     from dfve import config, copywriter
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     sid = "engine-test-e2e"
-    for c in ("plugin_sites", "plugin_inventory", "ve_crawls", "ve_crawl_pages", "ve_findings", "ve_recommendations", "ve_dfs_snapshots"):
+    for c in ("plugin_sites", "plugin_inventory", "ve_crawls", "ve_crawl_pages", "ve_findings", "ve_recommendations", "ve_dfs_snapshots", "ve_paid_cache"):
         col(c).delete_many({"site_id": sid})
     col("plugin_sites").insert_one({"site_id": sid, "status": "connected", "host": "127.0.0.1", "site_url": fake_site + "/",
                                     "meta": {"timezone": "UTC", "locale": "en"}, "last_inventory": {"sync_id": "s1"}})
@@ -150,7 +150,7 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
         r3 = analyze.run({**job, "_id": __import__("bson").ObjectId()}, FakeLease())
         assert r3["resolved"] == 1
     finally:
-        for c in ("plugin_sites", "plugin_inventory", "ve_crawls", "ve_crawl_pages", "ve_findings", "ve_recommendations", "ve_dfs_snapshots"):
+        for c in ("plugin_sites", "plugin_inventory", "ve_crawls", "ve_crawl_pages", "ve_findings", "ve_recommendations", "ve_dfs_snapshots", "ve_paid_cache"):
             col(c).delete_many({"site_id": sid})
 
 

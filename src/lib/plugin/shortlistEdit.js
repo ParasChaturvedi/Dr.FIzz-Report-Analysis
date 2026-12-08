@@ -5,7 +5,7 @@
 // kept as per-site overrides (ve_shortlist_overrides) that the engine applies on
 // top of each rebuild. Removed keywords stay out, added ones stay in.
 // Prompts: the engine writes the prompt set once and keeps it, so an edit saves
-// a new active version. Prompts kept from the old version reuse this week's
+// a new active version. Prompts kept from the old version reuse this month's
 // answers (matched by prompt text), so nothing is paid for twice.
 //
 // Scoring weights: one versioned doc per save in ve_shortlist_weights; the

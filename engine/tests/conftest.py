@@ -62,3 +62,14 @@ def fake_site():
     t.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     srv.shutdown()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_paid_cache():
+    """The monthly paid-call cache (ve_paid_cache) is per site and month: every test starts without the
+    entries of the test sites (all named engine-test-*), so one test's cached result never feeds another."""
+    from dfve.db import col
+    q = {"site_id": {"$regex": "^engine-test"}}
+    col("ve_paid_cache").delete_many(q)
+    yield
+    col("ve_paid_cache").delete_many(q)

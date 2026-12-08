@@ -11,7 +11,7 @@ from dfve.db import col
 from dfve.llm_runs import week_start
 
 SID = "engine-test-copy-narrative"
-COLS = ("plugin_sites", "ve_weekly_reports", "ve_recommendations", "ve_page_narratives", "ve_changes", "ve_crawls", "ve_findings",
+COLS = ("plugin_sites", "ve_paid_cache", "ve_weekly_reports", "ve_recommendations", "ve_page_narratives", "ve_changes", "ve_crawls", "ve_findings",
         "ve_keyword_sets", "ve_prompt_sets", "ve_prompts", "ve_platform_runs", "ve_gsc_snapshots", "ve_bing_snapshots", "ve_ga4_snapshots")
 DASH = re.compile("[\u2013\u2014]")
 SKILLS = ("seo-geo-serp-gap-analyst", "seo-geo-citation-reverse-engineer", "seo-geo-content-writer-expert",
@@ -274,10 +274,12 @@ def test_narrative_written_checked_and_cached(db, monkeypatch):
     assert a["text"].count(".") == 3, "cut to 3 sentences"
     assert a["ruleset_version"] == ruleset.version()
     assert {"site_id", "url", "text", "ruleset_version", "created_at"} <= set(a)
-    # Same facts again: no new Claude calls.
+    # Same month again: no new Claude calls, the month's narratives are reused.
     n = len(fc.calls)
     doc = col("ve_weekly_reports").find_one({"site_id": db, "week_start": doc["week_start"]})
-    assert narrative.build({"site_id": db}, doc) == {"weekly": False, "pages": 0, "notes": []} and len(fc.calls) == n
+    assert narrative.build({"site_id": db}, doc) == {"weekly": False, "pages": 0, "notes": [], "weekly_cached": True,
+                                                     "pages_cached": 2} and len(fc.calls) == n
+    assert nar["month_start"] and nar["source_week_start"] == doc["week_start"] and nar["created_at"]
     # The system prompt forbids invented numbers.
     assert "Never invent" in fc.calls[0]["system"]
 

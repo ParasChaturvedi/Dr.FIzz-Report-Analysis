@@ -420,6 +420,17 @@ def _request(it: dict) -> dict:
             "answer_format": {"links": [{"anchor": "...", "target": "<candidate url>", "reason": "pillar | sibling | service"}]}}
 
 
+def item_hash(it: dict) -> str:
+    """Content key of one copy item for the monthly copy cache: the request Claude would get (minus
+    the run-local key), the model and the skill bundles. Same inputs in the same month: no new call."""
+    import hashlib
+    req = {k: v for k, v in _request(it).items() if k != "key"}
+    kind = item_kind(it)
+    bundle = hashlib.sha256(system_prompt(KIND_SKILLS.get(kind, ())).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps({"req": req, "kind": kind, "model": config.COPY_MODEL, "skills": bundle},
+                                     sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()[:24]
+
+
 WRITE_INSTRUCTIONS = (
     "Write the copy asked for in each item below, following the skill rules above.\n"
     "Hard rules: use only facts present in the item; never invent numbers, prices, rates, dates, awards, locations, sources or claims; "
@@ -446,6 +457,8 @@ def _call(client, system: str, prompt: str, max_tokens: int) -> dict:
     if system:  # the skill bundles are the same on every call: let the API cache them
         kw["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
     msg = client.messages.create(**kw)
+    from . import paid_cache
+    paid_cache.record_claude(msg, config.COPY_MODEL, "copy")
     return _json("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
 
 

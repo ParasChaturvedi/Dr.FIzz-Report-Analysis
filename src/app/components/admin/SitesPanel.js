@@ -42,7 +42,7 @@ function NarrativeCard({ n, title = "Written summary" }) {
     <div className="rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
       <div style={{ fontWeight: 700, fontSize: 14, color: "#111" }}>{title}</div>
       <div style={{ fontSize: 13.5, color: "#374151", marginTop: 6, whiteSpace: "pre-wrap", maxWidth: "80ch" }}>{n.text}</div>
-      <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 6 }}>Written {when(n.created_at)}{n.week_start ? ` for the week of ${date(n.week_start)}` : ""}{n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}. Numbers come from the measurements, not from this text.</div>
+      <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 6 }}>Written {when(n.created_at)}{n.week_start ? ` from the report of the week of ${date(n.week_start)}` : ""}{n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}. {n.is_latest_week === false ? "The numbers it describes are that week's, not the latest week's. " : ""}{n.paid?.label ? `Written once a month. ${n.paid.label} ` : ""}Numbers come from the measurements, not from this text.</div>
     </div>
   );
 }
@@ -71,6 +71,8 @@ function when(d) {
   return date(d);
 }
 function date(d) { try { return new Date(d).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }); } catch { return ""; } }
+// Paid data (DataForSEO, Claude) is fetched once a month and cached: "Data from December 2026, refreshes on the 1st."
+const paidLine = (p) => (p?.label ? p.label : "");
 
 function Pill({ tone = "idle", children }) {
   const c = { ok: ["#DCFCE7", "#166534"], warn: ["#FEF3C7", "#92400E"], bad: ["#FEE2E2", "#B91C1C"], idle: ["#F3F4F6", "#4B5563"] }[tone];
@@ -699,8 +701,8 @@ function GeoTab({ d, siteId, act, reload }) {
       </div>
       {w ? <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 8 }}>Week of {date(w.week_start)}, updated {when(w.created_at)}.{w.missing?.length ? ` Not in the score yet: ${w.missing.join(", ")}.` : ""} Every recommendation is aimed at taking both scores to 100.{w.ruleset_version ? ` Ruleset ${w.ruleset_version}.` : ""}</div>
         : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis and AI answer check. They update every week on their own." /></div>}
-      {w && (d.narratives?.weekly ? <div className="mt-3"><NarrativeCard n={d.narratives.weekly} title="This week in writing" /></div>
-        : <div className="mt-3"><Empty title="No written summary yet" why={d.narratives?.weekly_note || "This week's report has no written summary yet."} /></div>)}
+      {w && (d.narratives?.weekly ? <div className="mt-3"><NarrativeCard n={d.narratives.weekly} title="Written summary" /></div>
+        : <div className="mt-3"><Empty title="No written summary yet" why={d.narratives?.weekly_note || "No written summary this month yet."} /></div>)}
 
       <H>{t.ai_period?.fallback_previous_month ? `AI answers, cached from ${t.ai_period.label || monthLabel(t.ai_period.month_start)}` : "AI answers this month"}</H>
       <AiPeriodLine p={t.ai_period} />
@@ -737,11 +739,14 @@ function GeoTab({ d, siteId, act, reload }) {
       <H>Keyword shortlist</H>
       {msg && <div style={{ fontSize: 12.5, color: "#374151", margin: "6px 0" }}>{msg}</div>}
       {(d.shortlist.shortlist_note || kw?.shortlist_note) && <div style={{ fontSize: 12.5, color: "#92400E", margin: "6px 0" }}>{d.shortlist.shortlist_note || kw.shortlist_note}</div>}
+      {kw && <div style={{ fontSize: 12.5, color: "#6B7280", margin: "6px 0" }}>{kw.metrics_paid
+        ? `Volume, difficulty and intent from DataForSEO, fetched ${date(kw.metrics_fetched_at)} (monthly). ${paidLine(kw.metrics_paid)}`
+        : "Volume, difficulty and intent come from DataForSEO, fetched once a month and reused until the 1st."} Keywords added by hand are measured in the next monthly pull.</div>}
       <WeightsPanel d={d} siteId={siteId} act={act} reload={reload} editable={editable && d.capabilities?.shortlist_weights} />
       {kw ? <Table head={["Keyword", "Location", "Position", "Volume", "Difficulty", "Intent", "SERP features", "Score", "Page", ...(editable ? [""] : [])]} rows={kw.items.map((k, i) => (
         <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
           <td className={td}>{kwEdit && kwEdit.row === i
-            ? <form className="flex gap-1 flex-wrap items-center" onSubmit={(e) => { e.preventDefault(); const to = kwEdit.to.trim(); if (to) edit({ action: "keyword_edit", from: k.keyword, to }, (r) => { setKwEdit(null); return `Renamed "${k.keyword}" to "${r.keyword}". ${r.metrics_kept ? "Its numbers are kept." : "Its numbers are cleared until the next analysis measures the new text."} The rename stays in future shortlists.`; }); }}>
+            ? <form className="flex gap-1 flex-wrap items-center" onSubmit={(e) => { e.preventDefault(); const to = kwEdit.to.trim(); if (to) edit({ action: "keyword_edit", from: k.keyword, to }, (r) => { setKwEdit(null); return `Renamed "${k.keyword}" to "${r.keyword}". ${r.metrics_kept ? "Its numbers are kept." : "Its numbers are cleared until the next monthly keyword pull measures the new text."} The rename stays in future shortlists.`; }); }}>
                 <input autoFocus value={kwEdit.to} onChange={(e) => setKwEdit({ ...kwEdit, to: e.target.value })} maxLength={120} style={{ ...inputStyle, padding: "5px 8px", minWidth: 200 }} />
                 <button type="submit" disabled={working || kwEdit.to.trim().length < 2} style={{ ...small, color: RUST }}>Save</button>
                 <button type="button" onClick={() => setKwEdit(null)} style={{ ...small, color: "#6B7280" }}>Cancel</button>
@@ -776,7 +781,7 @@ function GeoTab({ d, siteId, act, reload }) {
               <td className={td}><input value={pEdit.target_url} onChange={(e) => setPEdit({ ...pEdit, target_url: e.target.value })} placeholder={`https://${d.site.host}/page or empty`} style={{ ...inputStyle, padding: "5px 8px", minWidth: 200 }} /></td>
               <td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
               <td className={td} style={{ whiteSpace: "nowrap" }}>
-                <button disabled={working || pEdit.prompt.trim().length < 10} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => edit({ action: "prompt_edit", prompt_id: p.prompt_id, prompt: pEdit.prompt, campaign: pEdit.campaign, ...((pEdit.target_url.trim() || null) !== (p.target_url || null) ? { target_url: pEdit.target_url.trim() || null } : {}) }, (r) => { setPEdit(null); return `Prompt ${r.code} changed (${r.changed.join(", ")}). Prompt set version ${r.version}; the changed prompt is asked in the next AI answer check.`; })}>Save</button>
+                <button disabled={working || pEdit.prompt.trim().length < 10} style={{ ...small, color: RUST, marginRight: 8 }} onClick={() => edit({ action: "prompt_edit", prompt_id: p.prompt_id, prompt: pEdit.prompt, campaign: pEdit.campaign, ...((pEdit.target_url.trim() || null) !== (p.target_url || null) ? { target_url: pEdit.target_url.trim() || null } : {}) }, (r) => { setPEdit(null); return `Prompt ${r.code} changed (${r.changed.join(", ")}). Prompt set version ${r.version}; the changed prompt is asked in the next AI answer check. A changed or new prompt is a new paid check, even within this month.`; })}>Save</button>
                 <button disabled={working} style={{ ...small, color: "#6B7280" }} onClick={() => setPEdit(null)}>Cancel</button></td></tr>
           : <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{p.code}</td><td className={td}>{p.campaign}</td><td className={td} style={{ maxWidth: 420 }}>{p.prompt}</td>
               <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{na(p.target_url)}</td><td className={td}>{p.source === "manual" ? "added by hand" : p.source_query || ""}</td>
@@ -785,7 +790,7 @@ function GeoTab({ d, siteId, act, reload }) {
                 <button disabled={working} style={small} onClick={() => edit({ action: "prompts_edit", remove_ids: [p.id] }, (r) => `Prompt ${p.code} removed. The set now has ${r.count} prompts.`)}>Remove</button></td>}</tr>
       ))} /> : <Empty title="No prompt set yet" why="It is written from the keyword shortlist and real Search Console questions after the first analysis." />}
       {editable && d.shortlist.prompts.length > 0 && (
-        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next AI answer check.`; }); }}>
+        <form className="flex gap-2 flex-wrap items-center mt-2" onSubmit={(e) => { e.preventDefault(); edit({ action: "prompts_edit", add: [{ prompt: newPrompt, campaign }] }, (r) => { setNewPrompt(""); return `Prompt added. The set now has ${r.count} prompts; new prompts are asked in the next AI answer check. A new prompt is a new paid check, even within this month.`; }); }}>
           <input value={newPrompt} onChange={(e) => setNewPrompt(e.target.value)} minLength={10} maxLength={400} placeholder="Add a prompt, as a buyer would ask an AI assistant" style={{ ...inputStyle, minWidth: 380, flex: 1 }} />
           <select value={campaign} onChange={(e) => setCampaign(e.target.value)} style={inputStyle}>
             {["Citation Commercial", "Mentions", "Citation Information"].map((c) => <option key={c}>{c}</option>)}
@@ -958,7 +963,7 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
         <div className="flex flex-wrap items-center gap-3 justify-between">
           <div className="min-w-0">
             <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Full site analysis</div>
-            <div style={{ fontSize: 12.5, color: "#6B7280" }}>Crawls every page from your sitemap, pulls the keywords you rank for, checks every page against fixed rules and turns what it finds into recommendations. It runs on its own when a site connects and then every week.</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280" }}>Crawls every page from your sitemap, checks every page against fixed rules and turns what it finds into recommendations. It runs on its own when a site connects and then every week. Paid data (DataForSEO keywords, AI answer checks, written summaries and suggested text) is fetched once a month and reused until the 1st, so running it again this month adds no paid calls unless you pick another country.</div>
           </div>
           {canRun && (
             <div className="flex items-center gap-2 flex-wrap">
@@ -978,6 +983,7 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
           {job?.status === "failed" && <span><Pill tone="bad">Failed</Pill> {job.error}</span>}
           {(job?.result?.notes || []).map((n, i) => <div key={i} style={{ fontSize: 12.5, color: "#9A3412", marginTop: 4 }}>{n}</div>)}
           {job?.result?.dataforseo?.error && <div style={{ fontSize: 12.5, color: "#9A3412", marginTop: 4 }}>{job.result.dataforseo.error}</div>}
+          {job?.result?.dataforseo?.cached && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 4 }}>Keyword data reused from this month's pull{job.result.dataforseo.fetched_at ? ` of ${date(job.result.dataforseo.fetched_at)}` : ""}; no new DataForSEO call. It refreshes on the 1st.</div>}
         </div>
       </div>
 
@@ -1047,7 +1053,7 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, siteId, act, reload }) {
         <H>Keywords you rank for</H>
         {!kw ? <Empty title="No keyword data yet" why={a.keywords_note} /> : (
           <>
-            <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>Google, {kw.location_name} ({kw.location_source}), from DataForSEO, {when(kw.created_at)}. {kw.total_count != null ? `${kw.total_count} keywords in total, top ${kw.items.length} by volume shown.` : ""}</div>
+            <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>Google, {kw.location_name} ({kw.location_source}), from DataForSEO, pulled {when(kw.created_at)} (monthly). {paidLine(kw.paid)} {kw.total_count != null ? `${kw.total_count} keywords in total, top ${kw.items.length} by volume shown.` : ""}</div>
             {kw.items.length ? <Table head={["Keyword", "Volume", "Difficulty", "Intent", "Position", "Page"]} rows={kw.items.map((k, i) => (
               <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}>
                 <td className={td}>{k.keyword}</td>
@@ -1287,7 +1293,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
         {d.key?.expires_at && <div style={{ fontSize: 13, color: "#4B5563" }}>Access until <b style={{ color: "#111" }}>{date(d.key.expires_at)}</b></div>}
         <div className="flex gap-2">
           <button onClick={load} style={btn(false)}>Refresh</button>
-          <button onClick={downloadPdf} disabled={pdfBusy} style={btn(false)} title="Scores, weekly changes, open recommendations, targets and baseline">{pdfBusy ? "Building PDF…" : "Download PDF"}</button>
+          <button onClick={downloadPdf} disabled={pdfBusy} style={btn(false)} title="Scores, weekly changes, open recommendations, targets and baseline. Paid data in it is this month's cached pull, labelled with its date.">{pdfBusy ? "Building PDF…" : "Download PDF"}</button>
           {!isAdmin && <button onClick={unlink} disabled={busy} style={btn(false)}>Remove</button>}
         </div>
       </div>
@@ -1339,6 +1345,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
       {tab === "stages" && (
         <div>
           <H>Data sources</H>
+          {d.paid_data?.policy && <div style={{ fontSize: 12.5, color: "#6B7280", marginBottom: 8 }}>{d.paid_data.policy}</div>}
           <Table head={["Source", "Status", "Last pulled", "Rows", "Note"]} rows={Object.keys(SOURCE_NAMES).map((k) => {
             const s = d.sources[k];
             if (!s) return null;
@@ -1384,14 +1391,14 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
 
       {tab === "recommend" && (
         <div className="mt-3">
-          {d.narratives?.weekly && <div className="mb-3"><NarrativeCard n={d.narratives.weekly} title="This week in writing" /></div>}
+          {d.narratives?.weekly && <div className="mb-3"><NarrativeCard n={d.narratives.weekly} title="Written summary" /></div>}
           {!d.recommend.items.length ? <Empty title="No recommendations yet" why={d.recommend.note} /> : (() => {
             const gaps = d.recommend.items.filter((r) => r.citation_gap);
             const shown = recView === "gaps" ? gaps : d.recommend.items;
             return (
             <>
               <div className="flex items-center gap-3 flex-wrap" style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.</div>
+                <div style={{ fontSize: 12.5, color: "#6B7280", flex: "1 1 300px" }}>Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.{d.recommend.copy_note ? ` ${d.recommend.copy_note}` : ""}</div>
                 <select value={recView} onChange={(e) => setRecView(e.target.value)} style={inputStyle} aria-label="Which recommendations">
                   <option value="all">All ({d.recommend.items.length})</option>
                   <option value="gaps">Citation gaps ({gaps.length})</option>
@@ -1417,7 +1424,8 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                     {r.ruleset_version && <div style={{ fontSize: 11.5, color: "#9CA3AF" }}>Ruleset {r.ruleset_version}</div>}
                   </td>
                   <td className={td}>{r.fix}</td>
-                  <td className={td} style={{ fontSize: 12.5 }}>{r.copy || ""}</td>
+                  <td className={td} style={{ fontSize: 12.5 }}>{r.copy ? <>{r.copy}{r.copy_written_at ? <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 4 }}>Written {date(r.copy_written_at)} (monthly)</div> : null}</>
+                    : r.status === "proposed" && r.copy_pending && d.recommend.copy_next_at ? <span style={{ fontSize: 11.5, color: "#9CA3AF" }}>Written with the monthly update on {date(d.recommend.copy_next_at)}</span> : ""}</td>
                   <td className={td}>
                     <Pill tone={r.status === "proposed" ? "warn" : r.status === "rejected" ? "idle" : "ok"}>{r.status}</Pill>
                     {r.status === "proposed" && d.live && d.key_state === "active" && (
@@ -1439,7 +1447,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                 <tr key={n.url} style={{ borderTop: "1px solid #F1F1F4" }}>
                   <td className={td} style={{ maxWidth: 260, wordBreak: "break-all" }}><a href={n.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{n.url}</a></td>
                   <td className={td} style={{ whiteSpace: "pre-wrap", minWidth: 320 }}>{n.text}</td>
-                  <td className={td} style={{ fontSize: 12, color: "#6B7280" }}>{when(n.created_at)}{n.ruleset_version ? <div>Ruleset {n.ruleset_version}</div> : null}</td>
+                  <td className={td} style={{ fontSize: 12, color: "#6B7280" }}>{when(n.created_at)}{n.paid?.label ? <div>{n.paid.label}</div> : null}{n.ruleset_version ? <div>Ruleset {n.ruleset_version}</div> : null}</td>
                 </tr>
               ))} />
             : <Empty title="No page summaries yet" why={d.narratives?.pages_note || "No page summaries have been written yet."} />}

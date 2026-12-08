@@ -153,6 +153,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     ["Report date", fmtDate(now)],
     ["Week of", cur ? fmtDate(cur.week_start) : "no weekly report yet"],
     ["AI engine runs", aiP ? `${aiP.fallback_previous_month ? "cached from " : ""}${aiMonth || "unknown month"}, ${aiP.passes_done} of ${aiP.runs_planned} runs done` : "no AI answer runs yet"],
+    ["Keyword data (DataForSEO)", d.analyze?.keywords?.paid ? `${d.analyze.keywords.paid.month_label}, pulled ${fmtDate(d.analyze.keywords.created_at)}, monthly` : "not pulled yet"],
     ["Ruleset (recommendations)", rulesetRecs || "no recommendations yet"],
     ["Ruleset (weekly scores)", rulesetWeek || "no weekly report yet"],
     ...(rulesetCrawl && rulesetCrawl !== rulesetRecs ? [["Ruleset (last crawl)", rulesetCrawl]] : []),
@@ -161,6 +162,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   ]);
   y += 10;
   para("Every number in this report comes from stored measurements: the site crawl, Google Search Console, GA4, Bing Webmaster Tools, DataForSEO and the recorded AI engine answers. Where data is missing the report says so instead of estimating. Written summaries, when present, were produced from those measurements and contain no numbers of their own.", { size: 9.5, color: MUTED });
+  para(d.paid_data?.policy || "Paid data (DataForSEO keyword data, AI answer checks, LLM mentions, written summaries and suggested text) is fetched once a month, stored and reused until the 1st of the next month. The crawl, rule checks, Search Console, GA4, Bing and rank checks run every week.", { size: 9.5, color: MUTED });
 
   // ---------- scores ----------
   doc.addPage(); y = M;
@@ -216,7 +218,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   if (wn?.text) {
     heading("Summary");
     para(wn.text, { size: 10 });
-    para(`Written ${fmtDate(wn.created_at)} from the week of ${fmtDate(wn.week_start)}${wn.ruleset_version ? `, ruleset ${wn.ruleset_version}` : ""}.`, { size: 8.5, color: MUTED });
+    para(`Written ${fmtDate(wn.created_at)} from the report of the week of ${fmtDate(wn.week_start)}${wn.ruleset_version ? `, ruleset ${wn.ruleset_version}` : ""}. The summary is written once a month${wn.is_latest_week === false ? ", so the numbers it describes are that week's, not the latest week's" : ""}.${wn.paid?.label ? ` ${wn.paid.label}` : ""}`, { size: 8.5, color: MUTED });
   }
 
   // ---------- week by week ----------
@@ -254,7 +256,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
           ...(r.competitor_source ? [["Winning source", r.competitor_source]] : []),
           ...(ev ? [["Evidence", ev]] : []),
           ["Fix", r.fix || ""],
-          ...(r.copy ? [["Suggested text", r.copy]] : []),
+          ...(r.copy ? [["Suggested text", r.copy_written_at ? `${r.copy} (written ${fmtDate(r.copy_written_at)}, monthly)` : r.copy]] : []),
           ["Status", `${r.status || "proposed"}${r.rule_id ? `, rule ${r.rule_id}` : ""}${r.ruleset_version ? `, ruleset ${r.ruleset_version}` : ""}`],
         ]);
       }
@@ -269,7 +271,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
       ensure(40);
       para(n.url, { style: "bold", size: 9.5, gap: 1 });
       para(n.text, { size: 9.5, gap: 1 });
-      para(`Written ${fmtDate(n.created_at)}${n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}.`, { size: 8, color: MUTED, gap: 6 });
+      para(`Written ${fmtDate(n.created_at)}${n.ruleset_version ? `, ruleset ${n.ruleset_version}` : ""}.${n.paid?.label ? ` Written once a month. ${n.paid.label}` : ""}`, { size: 8, color: MUTED, gap: 6 });
     }
     if (pages.length > 60) para(`${pages.length - 60} more page summaries are on the My Website page.`, { size: 9, color: MUTED });
   }

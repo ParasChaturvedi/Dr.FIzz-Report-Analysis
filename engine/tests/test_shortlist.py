@@ -242,3 +242,82 @@ def test_relevance_and_winnability_parts():
     assert shortlist.winnability(8, None) == 1.0 and shortlist.winnability(2, None) == 0.5
     assert shortlist.winnability(None, 20) == 0.8 and shortlist.winnability(None, None) is None
     assert budget  # imported for the ledger checks above
+
+
+# ---------------- monthly paid calls (owner decision 2026-12-08) ----------------
+
+def test_keyword_ideas_and_overview_are_pulled_once_a_month(env, monkeypatch):
+    """Second and third weekly shortlist builds in the same month make no DataForSEO call; the month's
+    cached ideas and metrics (with their fetch date) are reused, and next month pulls again."""
+    from datetime import datetime, timedelta, timezone
+    from dfve import paid_cache
+    profile()
+    t0 = datetime(2027, 3, 2, 9, tzinfo=timezone.utc)
+    monkeypatch.setattr(paid_cache, "_now", lambda: t0)
+    ideas = [kwd(f"seo services company idea {i}", 500 - i, 40, "commercial") for i in range(25)]
+    overview = {"India": {"seo consultant": kwd("seo consultant", 900, 30, "commercial")}}
+    fake = FakeDfs(ideas=ideas, overview=overview)
+    monkeypatch.setattr(dataforseo.httpx, "post", fake)
+    gsc = {"top_queries": [{"query": "seo consultant", "impressions": 400, "position": 12},
+                           {"query": "seo services unknown term", "impressions": 50, "position": 30}]}
+    dfs = {"location_name": "India", "items": ranked(4), "created_at": t0 - timedelta(hours=1)}
+    first = shortlist.build_shortlist(SITE, dfs, gsc, ["acme"], None)
+    n = len(fake.calls)
+    assert any(c[0].endswith("keyword_ideas/live") for c in fake.calls) and any(c[0].endswith("keyword_overview/live") for c in fake.calls)
+    row = next(i for i in first["items"] if i["keyword"] == "seo consultant")
+    assert row["volume"] == 900 and row["metrics_fetched_at"] == t0
+    assert all(i.get("metrics_fetched_at") for i in first["items"] if i.get("metrics_source") == "dataforseo_ranked")
+    unknown = next(i for i in first["items"] if i["keyword"] == "seo services unknown term")
+    assert "no keyword data" in unknown["metrics_note"] and "monthly" in unknown["metrics_note"]
+    for wk in (7, 14):  # the second and third weekly runs of the month
+        monkeypatch.setattr(paid_cache, "_now", lambda wk=wk: t0 + timedelta(days=wk))
+        again = shortlist.build_shortlist(SITE, dfs, gsc, ["acme"], None)
+        assert len(fake.calls) == n, "no DataForSEO call later in the same month"
+        assert {i["keyword"] for i in again["items"]} == {i["keyword"] for i in first["items"]}
+        r2 = next(i for i in again["items"] if i["keyword"] == "seo consultant")
+        assert r2["volume"] == 900 and r2["metrics_fetched_at"] == t0, "cached metrics keep their fetch date"
+    kw = shortlist.save_keyword_set(SID, again["items"], again["locations"])
+    assert kw["metrics_fetched_at"] and kw["metrics_month"] == "2027-03"
+    # A keyword added mid-month is the only one asked (the month's answers are reused for the rest).
+    gsc2 = {"top_queries": gsc["top_queries"] + [{"query": "seo audit price", "impressions": 30, "position": 15}]}
+    shortlist.build_shortlist(SITE, dfs, gsc2, ["acme"], None)
+    asked = [c[1]["keywords"] for c in fake.calls[n:] if c[0].endswith("keyword_overview/live")]
+    assert asked == [["seo audit price"]] and not any(c[0].endswith("keyword_ideas/live") for c in fake.calls[n:])
+    # Next month: pulled again.
+    monkeypatch.setattr(paid_cache, "_now", lambda: t0 + timedelta(days=31))
+    m = len(fake.calls)
+    shortlist.build_shortlist(SITE, dfs, gsc, ["acme"], None)
+    assert any(c[0].endswith("keyword_ideas/live") for c in fake.calls[m:]) and any(c[0].endswith("keyword_overview/live") for c in fake.calls[m:])
+
+
+def test_prompt_set_attempt_is_monthly(env, monkeypatch):
+    """A short prompt set costs one attempt a month; an API failure (nothing paid) does not use it up."""
+    from dfve import paid_cache
+    from types import SimpleNamespace
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "test")
+    calls = []
+
+    class Client:
+        def __init__(self, api_key=None):
+            self.messages = SimpleNamespace(create=self.create)
+
+        def create(self, **kw):
+            calls.append(kw)
+            if fail[0]:
+                raise RuntimeError("credit out")
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=json.dumps(
+                [{"campaign": "Mentions", "prompt": "best seo agency for small shops in pune", "fanout": False}]))],
+                usage=SimpleNamespace(input_tokens=1000, output_tokens=500))
+    import sys
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=Client))
+    kw_set = {"version": 1, "items": [{"keyword": "seo audit"}]}
+    fail = [True]
+    prompts, why = shortlist.build_prompts_monthly(SITE, kw_set, None, [], None)
+    assert not prompts and "could not write it" in why and len(calls) == 1
+    assert not paid_cache.get(SID, "claude_prompt_set", "month"), "a failed call is not a paid attempt"
+    fail[0] = False
+    prompts, why = shortlist.build_prompts_monthly(SITE, kw_set, None, [], None)
+    assert len(prompts) < shortlist.MIN_PROMPTS and len(calls) == 3  # first call plus the follow-up
+    n = len(calls)
+    prompts, why = shortlist.build_prompts_monthly(SITE, kw_set, None, [], None)
+    assert len(calls) == n and not prompts and "monthly update on" in why and "—" not in why

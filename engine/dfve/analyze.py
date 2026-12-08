@@ -13,7 +13,7 @@ from bson import ObjectId
 
 from datetime import timedelta
 
-from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, profile, rules, signals
+from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, paid_cache, profile, rules, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -78,6 +78,65 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+RANKED_LIMIT = 300
+
+
+def ranked_input_hash(host: str, location_name: str | None, language_code: str, limit: int = RANKED_LIMIT) -> str:
+    """Key of one ranked keywords pull: a change of host, location, language or limit is a new paid pull."""
+    return paid_cache.key_hash({"kind": "ranked_keywords", "host": host, "location_name": location_name,
+                                "language_code": language_code, "limit": limit})
+
+
+def monthly_copy(site_id: str, host: str, want: list[dict], job: dict, lease) -> tuple:
+    """(copy {key: text}, written_at {key: datetime}, deferred keys, info, note). Claude is called at most
+    once a month per site (ve_paid_cache kind claude_copy_run); an item whose content key
+    (copywriter.item_hash) was written this month reuses that text with its original date. A call that
+    could not run (no key, API error before any text) is not counted, so a later job may try again."""
+    copy, at, todo = {}, {}, []
+    reused = 0
+    hashes = {}
+    for it in want:
+        h = hashes[str(it["key"])] = copywriter.item_hash(it)
+        hit = paid_cache.get(site_id, "claude_copy", h)
+        if hit:
+            if hit["status"] == "ok" and (hit.get("data") or {}).get("text"):
+                copy[str(it["key"])] = hit["data"]["text"]
+                at[str(it["key"])] = hit["fetched_at"]
+                reused += 1
+            continue  # written (or rejected by the checks) earlier this month: no new call
+        todo.append(it)
+    info = {"written_now": 0, "reused_from_cache": reused, "deferred": 0, "claude_called": False}
+    if not todo:
+        return copy, at, set(), info, None
+    gate = paid_cache.get(site_id, "claude_copy_run", "month")
+    if gate:
+        info["deferred"] = len(todo)
+        return copy, at, {str(it["key"]) for it in todo}, info, (
+            f"Suggested text for {len(todo)} recommendation(s) waits for the monthly update on "
+            f"{paid_cache.next_month_start().date().isoformat()}: this month's copy was written "
+            f"{gate['fetched_at'].date().isoformat()}.")
+    lease.progress("copy", f"writing {len(todo)} suggested copy items")
+    calls_before = paid_cache.claude_calls()
+    out, note = copywriter.write(todo)
+    out = {str(k): v for k, v in (out or {}).items()}
+    # Claude ran (a paid answer came back, even one that could not be parsed): this month's copy is now written.
+    if out or note is None or paid_cache.claude_calls() > calls_before:
+        now = _now()
+        for it in todo:
+            k = str(it["key"])
+            text = out.get(k)
+            if text or note is None:
+                paid_cache.put(site_id, host, "claude_copy", hashes[k], inputs={"url": it.get("url"), "kind": copywriter.item_kind(it)},
+                               status="ok" if text else "empty", data={"text": text, "kind": copywriter.item_kind(it)},
+                               job_id=job["_id"], now=now)
+            if text:
+                copy[k], at[k] = text, now
+        paid_cache.put(site_id, host, "claude_copy_run", "month", inputs={"items": len(todo)}, status="ok",
+                       data={"items": len(todo), "written": len(out)}, job_id=job["_id"], now=now)
+        info.update(written_now=len(out), claude_called=True)
+    return copy, at, set(), info, note
+
+
 def run(job: dict, lease) -> dict:
     site = col("plugin_sites").find_one({"site_id": job["site_id"]})
     if not site or site.get("status") != "connected":
@@ -107,31 +166,45 @@ def run(job: dict, lease) -> dict:
     if pages:
         col("ve_crawl_pages").insert_many([{**p, "crawl_id": crawl_id, "site_id": site_id, "created_at": _now()} for p in pages])
 
-    # 2. DataForSEO ranked keywords (skipped honestly when not possible)
+    # 2. DataForSEO ranked keywords (skipped honestly when not possible). Paid, so pulled once a
+    # month per input (owner decision 2026-12-08): a later run in the same month with the same host,
+    # location, language and limit reuses that month's snapshot and makes no call.
     keywords, dfs = [], None
     if c["status"] == "ok":
         prof = profile.latest(site_id)
         loc, loc_src = pick_location(payload, site.get("meta") or {}, prof)
+        ms = budget.month_start()
         snap = {"site_id": site_id, "host": host, "kind": "ranked_keywords", "created_at": None, "location_name": loc,
                 "location_source": loc_src, "language_code": payload.get("language_code") or profile.language(prof) or "en",
-                "profile_version": (prof or {}).get("version"), "job_id": str(job["_id"])}
-        if not loc:
+                "profile_version": (prof or {}).get("version"), "job_id": str(job["_id"]), "month_start": ms}
+        snap["input_hash"] = ranked_input_hash(host, loc, snap["language_code"])
+        cached = col("ve_dfs_snapshots").find_one({"site_id": site_id, "kind": "ranked_keywords", "status": "ok", "month_start": ms,
+                                                   "input_hash": snap["input_hash"]}, sort=[("created_at", -1)]) if loc else None
+        if cached:
+            keywords = cached.get("items") or []
+            at = cached["created_at"] if cached["created_at"].tzinfo else cached["created_at"].replace(tzinfo=timezone.utc)
+            dfs = {"status": "ok", "error": None, "row_count": cached.get("row_count"), "location_name": loc, "cost_usd": 0,
+                   "cached": True, "fetched_at": at, "month_start": ms, "snapshot_id": str(cached["_id"]),
+                   "note": f"Ranked keywords in {loc} pulled {at.date().isoformat()} (monthly); reused from the database, no new DataForSEO call."}
+        elif not loc:
             snap.update(status="skipped", error=f"Keyword data was not pulled: {loc_src}. Add the target country in the Business tab in DoctorFizz.")
         elif not dataforseo.configured():
             snap.update(status="skipped", error="Keyword data was not pulled: DataForSEO is not set up on the engine.")
         else:
             lease.progress("keywords", f"DataForSEO ranked keywords, {loc}")
             try:
-                r = dataforseo.ranked_keywords(host, loc, snap["language_code"], host=host, site_id=site_id, job_id=job["_id"])
+                r = dataforseo.ranked_keywords(host, loc, snap["language_code"], host=host, site_id=site_id, job_id=job["_id"], limit=RANKED_LIMIT)
                 keywords = r["items"]
                 snap.update(status="ok", error=None, row_count=len(keywords), total_count=r["total_count"], items=keywords, cost_usd=r["cost_usd"])
             except budget.CapReached as e:
                 snap.update(status="capped", error=str(e))
             except dataforseo.DfsError as e:
                 snap.update(status="error", error=str(e))
-        snap["created_at"] = _now()
-        col("ve_dfs_snapshots").insert_one(snap)
-        dfs = {k: snap.get(k) for k in ("status", "error", "row_count", "location_name", "cost_usd")}
+        if not cached:
+            snap["created_at"] = _now()
+            col("ve_dfs_snapshots").insert_one(snap)
+            dfs = {**{k: snap.get(k) for k in ("status", "error", "row_count", "location_name", "cost_usd")}, "cached": False,
+                   "fetched_at": snap["created_at"] if snap["status"] == "ok" else None, "month_start": ms}
 
     # 2b. Search Console + GA4 (pulled by the app; only when Google is connected)
     gres = None
@@ -249,21 +322,46 @@ def run(job: dict, lease) -> dict:
     inv = inventory_map(site)
     by_url = {(p.get("final_url") or p["url"]): p for p in pages}
     # Suggested copy (5.11): titles and descriptions as before, plus answer-first intros, FAQ blocks and link anchors.
-    want = copywriter.select([it for it in (copywriter.build_item(str(i), f, by_url.get(f["url"]) or {}, pages)
-                                            for i, f in enumerate(new)) if it])
+    # Claude is paid, so copy is written once a month (owner decision 2026-12-08): the month's first analysis writes
+    # it for new recs and for open proposed recs that fired again without copy; later runs that month reuse cached
+    # text for the same inputs and leave the rest for the next monthly update.
+    fired_by_key = {families.rec_key(f): f for f in findings}
+    backfill = [(r, fired_by_key[k]) for k, r in existing.items()
+                if r["status"] == "proposed" and not r.get("copy") and k in fired_by_key] if c["status"] == "ok" else []
+    want = copywriter.select([it for it in (
+        [copywriter.build_item(str(i), f, by_url.get(f["url"]) or {}, pages) for i, f in enumerate(new)]
+        + [copywriter.build_item(f"r{r['_id']}", f, by_url.get(f["url"]) or {}, pages) for r, f in backfill]) if it])
     kinds = {str(it["key"]): copywriter.item_kind(it) for it in want}
-    copy, copy_note = ({}, None)
-    if want:
-        lease.progress("copy", f"writing {len(want)} suggested copy items")
-        copy, copy_note = copywriter.write(want)
+    copy, copy_at, deferred, copy_info, copy_note = monthly_copy(site_id, host, want, job, lease)
     if copy_note:
         notes.append(copy_note)
+    ms_label = paid_cache.month_label(budget.month_start())
+    later = paid_cache.next_month_start().date().isoformat()
+    deferred_note = f"Suggested text is written with the monthly update on {later}."
+
+    def copy_fields(key: str) -> dict:
+        at = copy_at.get(key)
+        return {"copy_written_at": at, "copy_month": budget.month_start(at) if at else None,
+                "copy_note": deferred_note if key in deferred else None}
+
+    backfilled = 0
+    for r, f in backfill:
+        key = f"r{r['_id']}"
+        text = copy.get(key)
+        item = inv.get(_norm(f["url"]))
+        upd = {**copy_fields(key)}
+        if text:
+            upd.update(copy=text, copy_kind=kinds.get(key),
+                       apply={"field": f["apply_field"], "value": text} if (f.get("apply_field") and item) else r.get("apply"))
+            backfilled += 1
+        if text or upd["copy_note"] != r.get("copy_note"):
+            rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": upd})
 
     docs = []
     for i, f in enumerate(new):
         item = inv.get(_norm(f["url"]))
         text = copy.get(str(i))
-        docs.append({
+        docs.append({**copy_fields(str(i)),
             "site_id": site_id, "crawl_id": str(crawl_id), "ruleset_version": rv, "rule_id": f["rule_id"], "family": f["family"],
             "priority": f["priority"], "url": f["url"], "post_id": item.get("id") if item else None,
             "problem": f["problem"], "evidence": f["evidence"], "fix": f["fix"], "copy": text,
@@ -286,5 +384,6 @@ def run(job: dict, lease) -> dict:
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "suggested_text": len(copy),
+            "copy": {**copy_info, "backfilled": backfilled, "month": ms_label},
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,
             "families": fam["status"], "family_findings": len(fam["findings"])}

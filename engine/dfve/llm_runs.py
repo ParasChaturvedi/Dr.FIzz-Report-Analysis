@@ -18,8 +18,8 @@ fresh, logged-out chat every time).
 Cost: the month's prompt list is planned once, at run 1, and stored in
 ve_llm_month_plans; runs 2 and 3 reuse that list. It is sized so that all the
 month's passes fit in the money left for AI runs: the money left this month,
-after LLM Mentions (run first in the geo job) and after a reserve for the weekly
-analysis DataForSEO calls still to come this month (see other_weekly_usd).
+after LLM Mentions (run first in the geo job) and after a reserve for the month's
+single analysis DataForSEO pull when it has not happened yet (see other_monthly_usd).
 Fewer prompts with 3 runs come first; only when that would leave fewer than
 MIN_PROMPTS prompts does the plan drop to 2 or 1 run, and the note says so.
 Every call still checks the monthly limit first and the real charge is written
@@ -57,12 +57,13 @@ MIN_PROMPTS = 5
 RUNS_PER_MONTH = 3  # spec decision 2, per calendar month (owner decision 2026-12-08)
 PASS_GAP = timedelta(days=6)  # a new pass starts at most once a week (weekly geo job, a day of slack)
 MONTH_PLANS = "ve_llm_month_plans"
-# Floor for the weekly DataForSEO spend outside the AI checks (USD). One analysis week pulls ranked
-# keywords (limit 300: about 0.011 + 0.00011 x 300 = 0.044), keyword ideas for the shortlist (limit 200:
-# about 0.03) and keyword overview for keywords still missing metrics, about 0.01 to 0.02 per location
-# for up to 3 locations (about 0.06). That is about 0.13 a week; 0.15 leaves a little slack.
-OTHER_WEEKLY_FLOOR_USD = 0.15
-AI_ENDPOINT_PREFIXES = ("ai_optimization/",) + tuple(v[0] for v in SERP_ENGINES.values())
+# Floor for the month's single analysis DataForSEO pull outside the AI checks (USD), pulled once a month
+# since the owner decision of 2026-12-08: ranked keywords (limit 300: about 0.011 + 0.00011 x 300 = 0.044),
+# keyword ideas for the shortlist (limit 200: about 0.03) and keyword overview for keywords still missing
+# metrics, about 0.01 to 0.02 per location for up to 3 locations (about 0.06). About 0.13; 0.15 leaves slack.
+OTHER_MONTHLY_FLOOR_USD = 0.15
+RANKED_ENDPOINT = "dataforseo_labs/google/ranked_keywords/live"
+ANALYSIS_ENDPOINT_PREFIXES = ("dataforseo_labs/",)
 
 # Session mode (spec decision 3). DataForSEO calls are stateless API requests with no
 # account or chat history, so every run is a fresh logged-out session.
@@ -140,32 +141,25 @@ def brand_terms(site: dict) -> list[str]:
     return sorted((t for t in terms if len(t) >= 3), key=len, reverse=True)
 
 
-def other_weekly_usd(host: str, now: datetime | None = None) -> tuple[float, str]:
-    """(USD, how it was worked out): what one week of DataForSEO calls outside the AI checks costs
-    this site (ranked keywords in the weekly analysis, keyword ideas and overview for the shortlist).
-    The most any of the last 5 weeks spent on those endpoints, from the ledger, and never less than
-    OTHER_WEEKLY_FLOOR_USD."""
+def other_monthly_usd(host: str, now: datetime | None = None) -> tuple[float, str]:
+    """(USD, how it was worked out): money kept back for this month's single analysis DataForSEO pull
+    (ranked keywords, keyword ideas and keyword overview). Since the owner decision of 2026-12-08 these are
+    pulled once a month and reused, so once this month's ranked keywords pull is in the ledger the reserve
+    is 0. Before it, the reserve is the most a recent month spent on them (ledger), never less than
+    OTHER_MONTHLY_FLOOR_USD."""
     now = now or _now()
-    rows = col("ve_cost_ledger").find({"host": budget.bare_host(host), "provider": "dataforseo",
-                                       "at": {"$gte": week_start(now) - timedelta(days=28)}}, {"usd": 1, "endpoint": 1, "at": 1})
-    weeks: dict = {}
-    for r in rows:
-        if str(r.get("endpoint") or "").startswith(AI_ENDPOINT_PREFIXES):
-            continue
-        at = r["at"] if r["at"].tzinfo else r["at"].replace(tzinfo=timezone.utc)
-        weeks[week_start(at)] = weeks.get(week_start(at), 0.0) + float(r.get("usd") or 0)
-    seen = max(weeks.values(), default=0.0)
-    if seen > OTHER_WEEKLY_FLOOR_USD:
-        return round(seen, 4), f"the most a recent week spent on other DataForSEO calls (USD {seen:.2f}, from the ledger)"
-    return OTHER_WEEKLY_FLOOR_USD, (f"the estimate for one week of other DataForSEO calls (USD {OTHER_WEEKLY_FLOOR_USD:.2f}: ranked keywords, "
-                                    f"keyword ideas and keyword overview; the ledger shows USD {seen:.2f} at most)")
-
-
-def weeks_left_after(now: datetime) -> int:
-    """Weeks of analysis still to pay for this month after the current one, counted with one week of
-    slack: ceil(days left / 7), so a weekly job that drifts a day later is still covered."""
-    days = (next_month_start(now) - now).total_seconds() / 86400
-    return max(0, math.ceil(days / 7))
+    h = budget.bare_host(host)
+    ms = month_start(now)
+    if col("ve_cost_ledger").find_one({"host": h, "provider": "dataforseo", "endpoint": RANKED_ENDPOINT,
+                                       "at": {"$gte": ms, "$lt": next_month_start(ms)}}, {"_id": 1}):
+        return 0.0, "this month's analysis DataForSEO data is already pulled (it is reused for the rest of the month)"
+    prev = month_start(ms - timedelta(days=1))
+    rows = col("ve_cost_ledger").find({"host": h, "provider": "dataforseo", "at": {"$gte": prev, "$lt": ms}}, {"usd": 1, "endpoint": 1})
+    seen = round(sum(float(r.get("usd") or 0) for r in rows if str(r.get("endpoint") or "").startswith(ANALYSIS_ENDPOINT_PREFIXES)), 4)
+    if seen > OTHER_MONTHLY_FLOOR_USD:
+        return seen, f"what last month's analysis DataForSEO pull cost (USD {seen:.2f}, from the ledger)"
+    return OTHER_MONTHLY_FLOOR_USD, (f"the estimate for this month's analysis DataForSEO pull (USD {OTHER_MONTHLY_FLOOR_USD:.2f}: ranked "
+                                     f"keywords, keyword ideas and keyword overview), not pulled yet this month")
 
 
 def passes_possible(now: datetime) -> int:
@@ -177,20 +171,20 @@ def passes_possible(now: datetime) -> int:
 def plan_month(site: dict, total: int, *, per_prompt: float | None = None, now: datetime | None = None) -> dict:
     """{prompts, runs, note, budget}: how many prompts run this month and how many passes, sized so
     every pass fits in the money left for AI runs. Money left for AI runs = money left this month
-    (LLM Mentions already paid, they run first) minus a reserve for the weekly analysis DataForSEO
-    calls still to come this month. Fewer prompts with all passes come first; fewer passes only
+    (LLM Mentions already paid, they run first) minus a reserve for the month's analysis DataForSEO
+    pull when it is not in the ledger yet (0 once it is). Fewer prompts with all passes come first; fewer passes only
     when that would leave fewer than MIN_PROMPTS prompts. Never silent: any cut has a note."""
     now = now or _now()
     per_prompt = per_prompt or PER_PROMPT
     b = budget.get_budget(site.get("host") or "")
     left = max(0.0, float(b["left"]))
-    wk_usd, wk_basis = other_weekly_usd(site.get("host") or "", now)
-    weeks = weeks_left_after(now)
-    reserve = round(wk_usd * weeks, 4)
+    reserve, basis = other_monthly_usd(site.get("host") or "", now)
+    reserve = round(reserve, 4)
     for_ai = max(0.0, left - reserve)
-    money = {"left": round(left, 4), "cap": b["cap"], "other_weekly_usd": wk_usd, "other_weekly_basis": wk_basis,
-             "weeks_reserved": weeks, "reserve_other_usd": reserve, "left_for_ai": round(for_ai, 4), "per_prompt_usd": round(per_prompt, 4)}
-    reserve_txt = f"USD {reserve:.2f} kept for {weeks} more week{'s' if weeks != 1 else ''} of other DataForSEO calls"
+    money = {"left": round(left, 4), "cap": b["cap"], "other_monthly_usd": reserve, "other_monthly_basis": basis,
+             "reserve_other_usd": reserve, "left_for_ai": round(for_ai, 4), "per_prompt_usd": round(per_prompt, 4)}
+    reserve_txt = (f"USD {reserve:.2f} kept for this month's analysis DataForSEO pull" if reserve
+                   else "nothing kept back: this month's analysis DataForSEO pull is done")
     target = passes_possible(now)
     floor = max(1, min(MIN_PROMPTS, total))
     for runs in range(target, 0, -1):
@@ -391,6 +385,8 @@ def extract_brands_status(answers: list[str]) -> tuple[list[list[str]], list[str
                   'Answer with JSON only: [{"i":0,"brands":["..."]}]\n\n' + json.dumps(payload, ensure_ascii=False))
         try:
             msg = client.messages.create(model=config.EXTRACT_MODEL, max_tokens=8000, messages=[{"role": "user", "content": prompt}])
+            from . import paid_cache
+            paid_cache.record_claude(msg, config.EXTRACT_MODEL, "brand_extraction")
             text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
             got = set()
             for d in json.loads(re.search(r"\[.*\]", text, re.S).group(0)):
@@ -443,15 +439,14 @@ def ai_cost_ratio(host: str, now: datetime | None = None, since: datetime | None
 
 def fit_pass(site: dict, todo: list, k: int, now: datetime | None = None) -> tuple[list, str | None]:
     """(todo, note): this pass trimmed to whole prompts, in plan order, so it never spends the
-    reserve kept for the weekly analysis DataForSEO calls still to come this month. The plan was
+    reserve kept for the month's analysis DataForSEO pull (0 once it is done). The plan was
     sized on estimates; each call is priced here at its estimate times ai_cost_ratio, so real
-    charges above the estimates cut the pass instead of the weekly analysis."""
+    charges above the estimates cut the pass instead of the monthly analysis pull."""
     if not todo:
         return todo, None
     now = now or _now()
     host = site.get("host") or ""
-    wk_usd, _ = other_weekly_usd(host, now)
-    reserve = wk_usd * weeks_left_after(now)
+    reserve, _ = other_monthly_usd(host, now)
     room = float(budget.get_budget(host)["left"]) - reserve
     ratio = ai_cost_ratio(host, now)
     groups: dict = {}
@@ -468,7 +463,7 @@ def fit_pass(site: dict, todo: list, k: int, now: datetime | None = None) -> tup
         return todo, None
     kept = len({t[0]["_id"] for t in keep})
     return keep, (f"Run {k} asked {kept} of {len(groups)} prompts: the rest would have used the USD {reserve:.2f} kept for "
-                  f"the weekly analysis DataForSEO calls still to come this month"
+                  f"this month's analysis DataForSEO pull"
                   + (f" (real AI charges this month ran {ratio:.2f} times the estimates)." if ratio > 1.001 else "."))
 
 

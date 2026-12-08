@@ -186,6 +186,8 @@ def build(site: dict) -> dict:
         "seo_parts": {k: round(v) if v is not None else None for k, v in seo_parts.items()},
         "geo_parts": {k: round(v) if v is not None else None for k, v in geo_parts.items()},
         "missing": missing, "source": "engine",
+        # Paid data is pulled once a month and reused (owner decision 2026-12-08): the report says when it was fetched.
+        "paid_data": paid_data_stamps(site_id, kw),
         # Ruleset in force when these scores were worked out; crawl_ruleset_version is the stamp on the findings they count.
         "ruleset_version": ruleset.version(), "crawl_ruleset_version": (crawl or {}).get("ruleset_version"),
     }
@@ -197,6 +199,19 @@ def build(site: dict) -> dict:
     out = {k: doc[k] for k in ("seo_score", "geo_score", "runs", "citation_rate", "mention_rate", "share_of_voice", "missing", "ruleset_version")}
     out["narrative"] = nar
     return out
+
+
+def paid_data_stamps(site_id: str, kw: dict | None) -> dict:
+    """When the paid inputs of this report were fetched: the newest ranked keywords pull and the keyword
+    metrics of the shortlist. Each is {fetched_at, month, monthly: True} or None when there is none."""
+    def one(at):
+        if not at:
+            return None
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        return {"fetched_at": at, "month": llm_runs.month_label(llm_runs.month_start(at)), "monthly": True}
+    dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "kind": "ranked_keywords"},
+                                           {"created_at": 1}, sort=[("created_at", -1)])
+    return {"ranked_keywords": one((dfs or {}).get("created_at")), "keyword_metrics": one((kw or {}).get("metrics_fetched_at"))}
 
 
 RATE_METHOD = ("citation_rate and mention_rate are cited (or mentioned) runs divided by answered runs, all runs of the month (up to 3 per prompt and engine); "

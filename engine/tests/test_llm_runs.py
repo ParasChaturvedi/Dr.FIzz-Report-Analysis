@@ -47,19 +47,19 @@ def _clock(monkeypatch, when):
 
 
 def _reserve(now=WEEK1):
-    """Money the plan keeps for the weekly analysis DataForSEO calls (empty ledger: the floor estimate)."""
-    return llm_runs.OTHER_WEEKLY_FLOOR_USD * llm_runs.weeks_left_after(now)
+    """Money the plan keeps for the month's analysis DataForSEO pull (empty ledger: the floor estimate)."""
+    return llm_runs.OTHER_MONTHLY_FLOOR_USD
 
 
 # ---------------- 6.1 monthly budget for 3 runs ----------------
 
 def test_plan_keeps_three_runs_and_cuts_prompts_first(db, monkeypatch):
     per3 = llm_runs.PER_PROMPT * 3
-    assert llm_runs.weeks_left_after(WEEK1) == 5 and llm_runs.passes_possible(WEEK1) == 3
+    assert llm_runs.passes_possible(WEEK1) == 3
     _budget(monkeypatch, left=per3 * 20 + _reserve() + 0.01)
     p = llm_runs.plan_month(SITE, 20, now=WEEK1)
     assert (p["prompts"], p["runs"], p["note"]) == (20, 3, None)
-    assert p["budget"]["reserve_other_usd"] == round(_reserve(), 4) and p["budget"]["weeks_reserved"] == 5
+    assert p["budget"]["reserve_other_usd"] == round(_reserve(), 4) and "not pulled yet" in p["budget"]["other_monthly_basis"]
     # the same money without the reserve would have covered 20 prompts: the reserve is really kept back
     _budget(monkeypatch, left=per3 * 20 + 0.01)
     assert llm_runs.plan_month(SITE, 20, now=WEEK1)["prompts"] < 20
@@ -90,23 +90,32 @@ def test_plan_late_in_the_month_fits_fewer_passes(db, monkeypatch):
     assert (p["prompts"], p["runs"]) == (20, 1) and "month ends before 3 weekly passes fit" in p["note"]
 
 
-def test_other_weekly_usd_reads_the_ledger_and_skips_ai_calls(db):
+def test_other_monthly_usd_reserves_the_single_analysis_pull_then_zero(db):
+    """The analysis DataForSEO data is pulled once a month: before that pull the plan keeps its cost back
+    (last month's ledger, at least the floor, AI calls left out); once it is in this month's ledger, 0."""
     host = "reserve.example"
     col("ve_cost_ledger").delete_many({"host": host})
     try:
-        usd, basis = llm_runs.other_weekly_usd(host, WEEK1)
-        assert usd == llm_runs.OTHER_WEEKLY_FLOOR_USD and "estimate" in basis
+        usd, basis = llm_runs.other_monthly_usd(host, WEEK1)
+        assert usd == llm_runs.OTHER_MONTHLY_FLOOR_USD and "estimate" in basis
         col("ve_cost_ledger").insert_many([
             {"host": host, "provider": "dataforseo", "usd": 0.25, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 - timedelta(days=7)},
             {"host": host, "provider": "dataforseo", "usd": 0.1, "endpoint": "dataforseo_labs/google/keyword_ideas/live", "at": WEEK1 - timedelta(days=6)},
-            {"host": host, "provider": "dataforseo", "usd": 0.2, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 - timedelta(days=14)},
-            # AI checks and LLM Mentions are not part of the weekly analysis cost
+            # AI checks and LLM Mentions are not part of the analysis pull
             {"host": host, "provider": "dataforseo", "usd": 5.0, "endpoint": "ai_optimization/claude/llm_responses/live", "at": WEEK1 - timedelta(days=7)},
             {"host": host, "provider": "dataforseo", "usd": 1.0, "endpoint": "ai_optimization/llm_mentions/target_metrics/live", "at": WEEK1 - timedelta(days=7)},
             {"host": host, "provider": "dataforseo", "usd": 2.0, "endpoint": "serp/google/ai_mode/live/advanced", "at": WEEK1 - timedelta(days=7)},
+            # two months ago: not counted
+            {"host": host, "provider": "dataforseo", "usd": 3.0, "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 - timedelta(days=40)},
         ])
-        usd, basis = llm_runs.other_weekly_usd(host, WEEK1)
+        usd, basis = llm_runs.other_monthly_usd(host, WEEK1)
         assert usd == 0.35 and "ledger" in basis and not DASH.search(basis)
+        col("ve_cost_ledger").insert_one({"host": host, "provider": "dataforseo", "usd": 0.04,
+                                          "endpoint": "dataforseo_labs/google/ranked_keywords/live", "at": WEEK1 + timedelta(hours=1)})
+        usd, basis = llm_runs.other_monthly_usd(host, WEEK1 + timedelta(days=8))
+        assert usd == 0.0 and "already pulled" in basis
+        p = llm_runs.plan_month({**SITE, "host": host}, 5, now=WEEK1 + timedelta(days=8))
+        assert p["budget"]["reserve_other_usd"] == 0.0 and not DASH.search(p["note"] or "")
     finally:
         col("ve_cost_ledger").delete_many({"host": host})
 
@@ -600,8 +609,8 @@ def test_fifty_prompt_site_three_runs_never_exceeds_the_monthly_cap(db, monkeypa
         assert prompts_by_pass[1] == prompts_by_pass[2] == prompts_by_pass[3]
         cap = budget.get_budget(host)["cap"]
         assert cap == config.DEFAULT_CAP_USD
-        # the AI runs leave the weekly analysis reserve unspent
-        assert spent_by_week[-1] <= cap - llm_runs.OTHER_WEEKLY_FLOOR_USD * llm_runs.weeks_left_after(WEEK1) + 1e-9
+        # the AI runs leave the reserve for the month's analysis pull unspent (it was not pulled in this test)
+        assert spent_by_week[-1] <= cap - llm_runs.OTHER_MONTHLY_FLOOR_USD + 1e-9
         assert peak[0] >= 1
     finally:
         col("ve_cost_ledger").delete_many({"host": host})

@@ -10,16 +10,22 @@ narrative must already be in the facts passed in, or the narrative is rejected.
 
 The facts are worked out here in code (deltas, percentages), so the model never
 computes a number. Skipped with a note when there is no Anthropic key or the API
-call fails (credit out, rate limit). A narrative is only rewritten when its facts
-changed (input_hash), so reruns in the same week cost nothing."""
+call fails (credit out, rate limit).
+
+Monthly (owner decision 2026-12-08, Claude is paid): the weekly narrative is written
+once a month, from the first weekly report of the month; later weekly reports that
+month carry the same text with its own date (created_at) and the week it was written
+from (source_week_start), so it is never shown as this week's. Page narratives are
+written once per URL per month (ve_page_narratives keyed by month_start). An attempt
+that was paid but rejected by the checks is recorded in ve_paid_cache, so it is not
+paid for again until next month."""
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
 
-from . import config, copywriter, ruleset
+from . import config, copywriter, paid_cache, ruleset
 from .db import col
 
 PAGE_MAX = 25
@@ -120,6 +126,7 @@ def _call(cl, prompt: str, max_tokens: int) -> dict:
     msg = cl.messages.create(model=config.COPY_MODEL, max_tokens=max_tokens,
                              system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
                              messages=[{"role": "user", "content": prompt}])
+    paid_cache.record_claude(msg, config.COPY_MODEL, "narrative")
     return copywriter._json("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
 
 
@@ -141,7 +148,9 @@ def write_weekly(cl, facts: dict) -> tuple[dict | None, str | None]:
     return {"text": text, "summary": summary, "changed": changed, "actions": actions}, None
 
 
-def write_pages(cl, pages: list[dict]) -> tuple[dict, list[str]]:
+def write_pages(cl, pages: list[dict], paid: set | None = None) -> tuple[dict, list[str]]:
+    """({url: text}, notes). paid, when given, gets the url of every page whose Claude answer came back
+    (so was paid for), whether or not its text passed the checks. A failed call stops the rest and is noted."""
     out, notes, rejected = {}, [], 0
     for i in range(0, len(pages), PAGE_BATCH):
         chunk = pages[i:i + PAGE_BATCH]
@@ -150,7 +159,16 @@ def write_pages(cl, pages: list[dict]) -> tuple[dict, list[str]]:
                   f"For each key write {PAGE_SENTENCES[0]} to {PAGE_SENTENCES[1]} sentences for the site owner: what is holding this page "
                   "back and what to fix first. Use only these facts.\n"
                   'Answer with one JSON object only: {"<key>": "<text>", ...}')
-        data = _call(cl, prompt, 3000)
+        before = paid_cache.claude_calls()
+        try:
+            data = _call(cl, prompt, 3000)
+        except Exception as e:  # noqa: BLE001 - keep the pages already written; the rest wait for a later job
+            if paid is not None and paid_cache.claude_calls() > before:
+                paid.update(p["url"] for p in chunk)
+            notes.append(f"Some page summaries could not be written ({type(e).__name__}).")
+            break
+        if paid is not None:
+            paid.update(p["url"] for p in chunk)
         for k, p in keyed.items():
             t = _clean(data.get(k))
             s = _sentences(t)
@@ -175,36 +193,69 @@ def build(site: dict, doc: dict) -> dict:
     if not cl:
         res["notes"].append(note.replace("Suggested text", "The written summary"))
         return res
-    now = datetime.now(timezone.utc)
+    now = paid_cache._now()
+    ms = paid_cache.month_start(now)
     rv = ruleset.version()
+    host = site.get("host") or ""
+    wr = col("ve_weekly_reports")
     try:
-        facts = weekly_facts(site_id, doc)
-        h = _hash(facts)
-        if ((doc.get("narrative") or {}).get("input_hash")) != h:
-            nar, n = write_weekly(cl, facts)
+        # Weekly narrative: once a month. A narrative already written this month is carried onto this week's report
+        # with its own date and source week, so it is never shown as this week's.
+        month_nar = None
+        for w in wr.find({"site_id": site_id, "narrative.month_start": ms}).sort("week_start", 1):
+            month_nar = w["narrative"]
+            break
+        own = (doc.get("narrative") or {})
+        if month_nar:
+            if own.get("created_at") != month_nar.get("created_at"):
+                wr.update_one({"site_id": site_id, "week_start": doc["week_start"]}, {"$set": {"narrative": {**month_nar, "reused": True}}})
+            res["weekly_cached"] = True
+        elif paid_cache.get(site_id, "claude_narrative_weekly", "month"):
+            res["notes"].append("This month's written summary was rejected by the checks; the next one is written with the monthly "
+                                f"update on {paid_cache.next_month_start(now).date().isoformat()}.")
+        else:
+            facts = weekly_facts(site_id, doc)
+            calls_before = paid_cache.claude_calls()
+            try:
+                nar, n = write_weekly(cl, facts)
+            except Exception:
+                # A paid answer that could not be read (bad JSON) is not paid for again this month.
+                if paid_cache.claude_calls() > calls_before:
+                    paid_cache.put(site_id, host, "claude_narrative_weekly", "month", inputs={"week_start": doc["week_start"]},
+                                   status="empty", data={"note": "the answer could not be read"}, now=now)
+                raise
+            # The call was paid either way: a rejected narrative is recorded so it is not paid for again this month.
+            paid_cache.put(site_id, host, "claude_narrative_weekly", "month", inputs={"week_start": doc["week_start"]},
+                           status="ok" if nar else "empty", data={"note": n}, now=now)
             if nar:
-                col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": doc["week_start"]}, {"$set": {"narrative": {
-                    **nar, "input_hash": h, "ruleset_version": rv, "model": config.COPY_MODEL, "created_at": now}}})
+                wr.update_one({"site_id": site_id, "week_start": doc["week_start"]}, {"$set": {"narrative": {
+                    **nar, "input_hash": _hash(facts), "ruleset_version": rv, "model": config.COPY_MODEL, "created_at": now,
+                    "month_start": ms, "source_week_start": doc["week_start"], "reused": False}}})
                 res["weekly"] = True
             if n:
                 res["notes"].append(n)
+        # Page narratives: once per URL per month. A page whose recs change later in the month keeps its dated text.
         pages = page_facts(site_id)
-        todo = []
-        for p in pages:
-            ph = _hash(p)
-            last = col("ve_page_narratives").find_one({"site_id": site_id, "url": p["url"]}, sort=[("created_at", -1)])
-            if not last or last.get("input_hash") != ph:
-                todo.append((p, ph))
+        done = {d["url"] for d in col("ve_page_narratives").find({"site_id": site_id, "month_start": ms}, {"url": 1})}
+        todo = [(p, _hash(p)) for p in pages if p["url"] not in done
+                and not paid_cache.get(site_id, "claude_page_narrative", paid_cache.key_hash({"url": p["url"]}), now)]
+        if done & {p["url"] for p in pages}:
+            res["pages_cached"] = len(done & {p["url"] for p in pages})
         if todo:
-            texts, pnotes = write_pages(cl, [p for p, _ in todo])
+            paid_urls: set = set()
+            texts, pnotes = write_pages(cl, [p for p, _ in todo], paid_urls)
             res["notes"] += pnotes
             for p, ph in todo:
                 if p["url"] in texts:
                     col("ve_page_narratives").update_one(
-                        {"site_id": site_id, "url": p["url"], "week_start": doc["week_start"]},
-                        {"$set": {"text": texts[p["url"]], "ruleset_version": rv, "created_at": now, "input_hash": ph, "model": config.COPY_MODEL}},
+                        {"site_id": site_id, "url": p["url"], "month_start": ms},
+                        {"$set": {"text": texts[p["url"]], "ruleset_version": rv, "created_at": now, "input_hash": ph,
+                                  "model": config.COPY_MODEL, "week_start": doc["week_start"]}},
                         upsert=True)
                     res["pages"] += 1
+                elif p["url"] in paid_urls:  # paid but rejected by the checks: not asked again this month
+                    paid_cache.put(site_id, host, "claude_page_narrative", paid_cache.key_hash({"url": p["url"]}),
+                                   inputs={"url": p["url"]}, status="empty", now=now)
     except Exception as e:  # noqa: BLE001 - credit out, rate limit, bad JSON: the report ships without words
         res["notes"].append(f"The written summary could not be written ({type(e).__name__}). The report is shown without it.")
     return res
