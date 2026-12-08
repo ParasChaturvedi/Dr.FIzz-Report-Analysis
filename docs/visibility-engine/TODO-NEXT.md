@@ -52,15 +52,15 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 5.13 PDF report (recommendations + weekly report)
 - [x] 5.14 Claude narrative layer: a written summary per report and per page (the PDF says the LLM writes the narrative; today only title/meta copy exists)
 
-## Block 6. AI engine runs
-- [ ] 6.1 3 runs per prompt per engine per week, run_number stored, report as "2 of 3"
-- [ ] 6.2 Record session mode; run each engine from the target location where possible
-- [ ] 6.3 Read the full answer for brand extraction (not only the first 2,000 characters)
-- [ ] 6.4 Record whether Claude/engine web search really ran
-- [ ] 6.5 DataForSEO LLM Mentions for brand and competitors
-- [ ] 6.6 Copilot run on the VPS browser (expand +N chips, map stems to domains)
-- [ ] 6.7 Monthly UI spot check of ChatGPT, Gemini, Claude, Perplexity
-- [ ] 6.8 Share of voice per engine
+## Block 6. AI engine runs (BUILT 2026-12-08; 6.6/6.7 code done but OFF until residential proxy + Copilot session + CAPTCHA decision)
+- [x] 6.1 3 runs per prompt per engine per week, run_number stored, report as "2 of 3"
+- [x] 6.2 Record session mode; run each engine from the target location where possible
+- [x] 6.3 Read the full answer for brand extraction (not only the first 2,000 characters)
+- [x] 6.4 Record whether Claude/engine web search really ran
+- [x] 6.5 DataForSEO LLM Mentions for brand and competitors
+- [~] 6.6 Copilot run on the VPS browser (expand +N chips, map stems to domains)
+- [~] 6.7 Monthly UI spot check of ChatGPT, Gemini, Claude, Perplexity
+- [x] 6.8 Share of voice per engine
 
 ## Block 7. Plugin and applying changes
 - [ ] 7.1 Resubmit sitemap right after an approved change, and list changed URLs for manual Request Indexing

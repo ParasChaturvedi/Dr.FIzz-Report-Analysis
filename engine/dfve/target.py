@@ -462,10 +462,14 @@ def freeze_baseline(site_id: str) -> dict:
         missing.append("no AI answer runs yet for this prompt set")
 
     per_engine, per_prompt = {}, {}
+    # All run numbers of the week count (spec decision 2); a repeat of one run number (a retried job) keeps the newest.
+    week_runs = {}
     for r in weeks.get(chosen, []) if chosen is not None else []:
         pid = by_oid.get(r.get("prompt_id")) or by_text.get((r.get("prompt") or "").lower())
-        if pid is None:
-            continue
+        if pid is not None:
+            # Runs stored before run numbers existed count as run 1, the same rule measure.py uses (runs are oldest first).
+            week_runs[(pid, r["engine"], r.get("run_number") or 1)] = (pid, r)
+    for pid, r in week_runs.values():
         e = per_engine.setdefault(r["engine"], {"runs": 0, "answered": 0, "cited": 0, "mentioned": 0})
         e["runs"] += 1
         pp = per_prompt.setdefault((pid, r["engine"]), {"prompt_id": pid, "engine": r["engine"], "runs": 0, "answered": 0, "cited_runs": 0, "mentioned_runs": 0})
@@ -483,14 +487,24 @@ def freeze_baseline(site_id: str) -> dict:
     for e in per_engine.values():
         e["citation_rate"] = round(e["cited"] / e["answered"], 4) if e["answered"] else None
         e["mention_rate"] = round(e["mentioned"] / e["answered"], 4) if e["answered"] else None
-    pp_list = [{**p, "cited": p["cited_runs"] > 0, "mentioned": p["mentioned_runs"] > 0} for p in per_prompt.values()]
+    # Per prompt: "k of n" plus a majority label (more than half of the answered runs), the same rule measure.py uses.
+    pp_list = [{**p, "cited": p["cited_runs"] * 2 > p["answered"] if p["answered"] else None,
+                "mentioned": p["mentioned_runs"] * 2 > p["answered"] if p["answered"] else None,
+                "cited_any": p["cited_runs"] > 0, "mentioned_any": p["mentioned_runs"] > 0,
+                "cited_label": f"{p['cited_runs']} of {p['answered']}" if p["answered"] else None,
+                "mentioned_label": f"{p['mentioned_runs']} of {p['answered']}" if p["answered"] else None} for p in per_prompt.values()]
     pp_list.sort(key=lambda x: (x["prompt_id"], x["engine"]))
+    from .llm_runs import RUNS_PER_WEEK
+    short = sum(1 for p in pp_list if p["runs"] < RUNS_PER_WEEK)
 
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok", "kind": "ranked_keywords"}, sort=[("created_at", -1)])
     per_keyword, rmiss = _ranks(site_id, kw, gsc, dfs)
     missing += rmiss
     notes = [] if gsc else ["no Search Console data, so per query CTR and position are empty"]
+    if short:
+        notes.append(f"{short} of {len(pp_list)} prompt and engine pairs had fewer than {RUNS_PER_WEEK} runs in the baseline week "
+                     "(monthly limit or runs stored before 3 runs a week), so their rates are noisier")
 
     doc = {**ident, "created_at": _now(), "week_start": chosen, "engines_expected": engines, "per_engine": per_engine,
            "per_prompt": pp_list, "per_keyword": per_keyword, "complete": not missing, "missing": missing, "notes": notes,

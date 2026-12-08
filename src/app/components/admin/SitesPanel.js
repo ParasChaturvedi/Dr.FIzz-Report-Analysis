@@ -475,6 +475,100 @@ const STEP_LABEL = { crawl: "Crawling the site", keywords: "Pulling keyword data
 /* ---------------- SEO & GEO: scores, AI answers, shortlist, weekly ---------------- */
 const MEASURED = ["chatgpt", "claude", "gemini", "perplexity", "google_aio", "google_ai_mode"];
 const pct = (v) => (v == null ? "" : `${Math.round(v * 100)}%`);
+const SESSION_NAMES = { api_logged_out: "API, logged out", serp_api: "Search results API", browser_persistent_profile: "Browser, saved profile", browser_logged_in: "Browser, logged in", browser_logged_in_stored_session: "Browser, stored login", browser_logged_out: "Browser, logged out", unknown: "Browser, session unknown" };
+const ERROR_NAMES = { blocked: "blocked by a bot check", no_session: "no login session", login_wall: "login wall", timeout: "timed out", collector_error: "collector error", empty: "empty answer" };
+const engName = (k) => ENGINE_NAMES[k] || (String(k).endsWith("_ui") ? `${ENGINE_NAMES[String(k).slice(0, -3)] || k} web UI` : k);
+const grey = (t) => <span style={{ color: "#9CA3AF" }}>{t}</span>;
+// "k of n runs" for one prompt on one engine (latest week).
+function RunsCell({ e }) {
+  if (!e || (!e.runs && !e.no_answer)) return grey("not run");
+  if (!e.runs) return grey(e.errors ? `no answer (${e.errors} failed)` : "no AI answer");
+  return (<div style={{ whiteSpace: "nowrap" }}>
+    <div>{e.cited ? <Pill tone="ok">Cited {e.cited} of {e.runs}</Pill> : <span style={{ color: "#6B7280" }}>Cited 0 of {e.runs}</span>}</div>
+    <div style={{ marginTop: 3 }}>{e.mentioned ? <Pill tone="warn">Named {e.mentioned} of {e.runs}</Pill> : <span style={{ color: "#6B7280" }}>Named 0 of {e.runs}</span>}</div>
+    {(e.run_numbers?.length || e.no_answer) ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{e.run_numbers?.length ? `runs ${e.run_numbers.join(", ")}` : ""}{e.no_answer ? `${e.run_numbers?.length ? ", " : ""}${e.no_answer} without an answer` : ""}</div> : null}
+  </div>);
+}
+function webSearchText(r) {
+  if (r.web_search === true) return "ran";
+  if (r.web_search === false) return "did not run";
+  return r.web_search_evidence && /^not applicable/.test(r.web_search_evidence) ? "not applicable" : "unknown";
+}
+
+function SovByEngine({ m }) {
+  const rows = Object.entries(m.sov_by_engine || {});
+  return (<>
+    <H>Share of voice by engine</H>
+    {!rows.length ? <Empty title="No share of voice per engine yet" why={m.sov_note || "No AI answers were counted in the latest weekly report."} /> : <>
+      <Table head={["Engine", "Share of voice", "Answers counted", "Named this site", "Named a tracked competitor", "Competitors named"]} rows={rows.map(([k, e]) => {
+        const comps = Object.entries(e.competitor_mentions || {}).filter(([, n]) => n > 0);
+        return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{engName(k)}</td>
+          <td className={td}>{e.sov == null ? <span title={e.note || ""} style={{ color: "#9CA3AF" }}>not available{e.note ? `: ${e.note}` : ""}</span> : <b>{pct(e.sov)}</b>}</td>
+          <td className={td}>{e.runs ?? 0}</td><td className={td}>{e.brand_mentions ?? 0}</td>
+          <td className={td}>{(e.total_mentions ?? 0) - (e.brand_mentions ?? 0)}</td>
+          <td className={td} style={{ maxWidth: 320 }}>{comps.length ? comps.map(([n, c]) => `${n} ${c}`).join(", ") : grey("none")}</td></tr>);
+      })} />
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine in the week of {date(m.sov_week)}.</div>
+    </>}
+  </>);
+}
+
+function LlmMentions({ lm }) {
+  const rows = lm?.rows || [];
+  return (<>
+    <H>LLM Mentions (DataForSEO)</H>
+    {!rows.length ? <Empty title="No LLM mention data yet" why={lm?.note || "No LLM mention data yet."} /> : <>
+      <Table head={["Who", "Looked up as", "Platform", "Mentions", "AI search volume", "Top sources", "Status"]} rows={rows.map((m) => (
+        <tr key={m.id} style={{ borderTop: "1px solid #F1F1F4", background: m.is_brand ? "#FFF7F3" : undefined }}>
+          <td className={td}>{m.is_brand ? <b>This site</b> : m.name || m.target?.value || ""}</td>
+          <td className={td}>{m.target ? `${m.target.type === "domain" ? "domain" : "name"}: ${m.target.value}` : ""}</td>
+          <td className={td}>{m.platform === "google+chat_gpt" ? "Google AI and ChatGPT" : m.platform === "google" ? "Google AI" : na(m.platform)}{m.location ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{m.location}{m.language_code ? `, ${m.language_code}` : ""}</div> : null}</td>
+          <td className={td}>{na(m.mentions)}</td>
+          <td className={td}>{na(m.ai_search_volume)}</td>
+          <td className={td} style={{ maxWidth: 260 }}>{m.top_sources?.length ? m.top_sources.slice(0, 5).map((x) => `${x.domain} ${x.mentions ?? ""}`).join(", ") : grey("none")}</td>
+          <td className={td}>{m.status === "ok" ? <Pill tone="ok">ok</Pill> : <span title={m.note || ""} style={{ color: m.status === "error" ? "#B91C1C" : "#9CA3AF" }}>{m.status || "unknown"}{m.note ? `: ${m.note}` : ""}</span>}</td></tr>
+      ))} />
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Week of {date(lm.week_start)}. Mentions count AI answers in DataForSEO's index that name the brand or domain. Impressions are not shown: DataForSEO no longer returns them.</div>
+    </>}
+  </>);
+}
+
+function UiChecks({ ui }) {
+  const c = ui?.copilot, s = ui?.spot;
+  const errs = (o) => Object.entries(o || {}).map(([k, n]) => `${ERROR_NAMES[k] || k} ${n}`).join(", ");
+  return (<>
+    <H>Copilot and web UI spot checks</H>
+    {!c || c.status === "not_enabled" ? <Empty title="Copilot: not enabled" why={c?.note || "Copilot checks are not switched on."} />
+      : <div className="rounded-xl p-3" style={{ background: "#FAFAFB", border: "1px solid #ECECEF", fontSize: 13, color: "#374151" }}>
+        <div style={{ fontWeight: 700, color: "#111" }}>Copilot</div>
+        {c.status === "no_data" ? <div style={{ color: "#6B7280" }}>{c.note}</div> : <div>
+          Week of {date(c.week_start)}{c.is_latest_week ? "" : " (not the latest week)"}: {c.runs} runs, {c.answered} answered, cited in {c.cited} of {c.answered}, named in {c.mentioned} of {c.answered}.
+          {c.session_mode ? ` Session: ${SESSION_NAMES[c.session_mode] || c.session_mode}.` : ""}{c.proxy ? ` Proxy: ${c.proxy}.` : ""}
+          {Object.keys(c.error_codes || {}).length ? <div style={{ color: "#B91C1C" }}>Runs without an answer: {errs(c.error_codes)}.</div> : null}
+          {c.hidden_sources ? <div style={{ color: "#6B7280" }}>{c.hidden_sources} sources were hidden behind "+N" chips and could not be read.</div> : null}
+        </div>}
+        {c.job ? <div style={{ fontSize: 12, color: "#9CA3AF", marginTop: 4 }}>Last job {c.job.status || "unknown"}, {when(c.job.finished_at || c.job.created_at)}{c.job.error ? `: ${c.job.error}` : c.job.note ? `: ${c.job.note}` : ""}</div> : null}
+      </div>}
+    <div className="mt-2" />
+    {!s || s.status !== "ok" ? <Empty title={s?.status === "no_data" ? "UI spot check: no result yet" : "UI spot check: not enabled"} why={s?.note || "Monthly UI spot checks are not switched on."} />
+      : <>
+        <Table head={["Web UI", "Status", "Agree with API", "Disagree", "Compared", "Session"]} rows={s.engines.map((e) => (
+          <tr key={e.engine} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{engName(e.engine)}</td>
+            <td className={td}>{e.status === "ok" ? <Pill tone="ok">ok</Pill> : <span style={{ color: e.status === "error" ? "#B91C1C" : "#9CA3AF" }}>{e.status === "not_run" ? "not run" : e.status || "unknown"}</span>}{e.note ? <div style={{ fontSize: 11.5, color: "#6B7280", maxWidth: 320 }}>{e.note}</div> : null}</td>
+            <td className={td}>{na(e.agree)}</td><td className={td}>{na(e.disagree)}</td><td className={td}>{e.compared} of {e.prompts}</td>
+            <td className={td}>{e.session_mode ? SESSION_NAMES[e.session_mode] || e.session_mode : grey("not available")}</td></tr>
+        ))} />
+        {s.engines.some((e) => e.details.some((x) => x.agree === false)) && <Table head={["Web UI", "Prompt", "Differs on", "Web UI answer", "API answer"]} rows={s.engines.flatMap((e) => e.details.filter((x) => x.agree === false).map((x, i) => (
+          <tr key={`${e.engine}${i}`} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{engName(e.engine)}</td><td className={td} style={{ maxWidth: 320 }}>{x.prompt}</td>
+            <td className={td}>{x.differs_on.map((k) => (k === "cited" ? "cited" : "named")).join(", ")}</td>
+            <td className={td}>{x.ui ? `${x.ui.cited ? "cited" : "not cited"}, ${x.ui.mentioned ? "named" : "not named"}` : ""}</td>
+            <td className={td}>{x.api ? `${x.api.cited ? "cited" : "not cited"}, ${x.api.mentioned ? "named" : "not named"}` : ""}</td></tr>
+        )))} />}
+        <div style={{ fontSize: 12, color: "#6B7280", marginTop: 4 }}>Month {s.month}. A sample of prompts is asked in each engine's web app and compared with the API answer for the same prompt on whether the site is cited and named. Spot checks are not counted in the weekly scores.</div>
+      </>}
+  </>);
+}
+
 const PART_NAMES = { technical: "Technical", on_page: "On page", rankings: "Rankings (top 10)", citations: "Cited by AI", mentions: "Named by AI", readiness: "AI readiness" };
 
 function ScoreCard({ title, score, parts, what }) {
@@ -567,7 +661,8 @@ function GeoTab({ d, siteId, act, reload }) {
   const w = d.measure.weeks[0] || null;
   const t = d.target;
   const kw = d.shortlist.keyword_set;
-  const mark = (e) => (e && !e.runs && e.no_answer ? <span style={{ color: "#9CA3AF" }}>no AI answer</span> : !e || !e.runs ? <span style={{ color: "#9CA3AF" }}>not run</span> : e.cited ? <Pill tone="ok">Cited</Pill> : e.mentioned ? <Pill tone="warn">Named</Pill> : <span style={{ color: "#6B7280" }}>No</span>);
+  // Copilot is shown only once it has runs (it needs the VPS browser collector).
+  const engCols = (t.engines_latest?.copilot?.runs || t.engines_latest?.copilot?.no_answer) ? [...MEASURED, "copilot"] : MEASURED;
   return (
     <div>
       <div className="flex flex-wrap gap-3 mt-3">
@@ -580,19 +675,21 @@ function GeoTab({ d, siteId, act, reload }) {
         : <div className="mt-3"><Empty title="No written summary yet" why={d.narratives?.weekly_note || "This week's report has no written summary yet."} /></div>)}
 
       <H>AI answers this week</H>
-      <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={MEASURED.map((k) => {
+      <Table head={["Engine", "Answers", "Cited the site", "Named the business"]} rows={engCols.map((k) => {
         const e = t.engines_latest?.[k] || { runs: 0, cited: 0, mentioned: 0 };
         return (<tr key={k} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{ENGINE_NAMES[k]}</td><td className={td}>{e.runs}{e.no_answer ? <span style={{ color: "#9CA3AF" }}> (no AI answer for {e.no_answer} more)</span> : null}</td>
           <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td>
           <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "#9CA3AF" }}>no runs</span>}</td></tr>);
       })} />
-      {w && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.</div>}
+      {w && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.{w.runs_per_prompt_max ? ` Up to ${w.runs_per_prompt_max} runs per prompt per engine this week.` : ""}{w.brand_extraction_failed_runs ? ` Brand extraction failed on ${w.brand_extraction_failed_runs} answers.` : ""}</div>}
+      <SovByEngine m={d.measure} />
 
       {t.prompt_rates?.length > 0 && (<>
         <H>Prompt by prompt</H>
-        <Table head={["Prompt", ...MEASURED.map((k) => ENGINE_NAMES[k])]} rows={t.prompt_rates.map((r, i) => (
-          <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ maxWidth: 420 }}>{r.prompt}</td>
-            {MEASURED.map((k) => <td key={k} className={td}>{mark(r.engines?.[k])}</td>)}</tr>
+        <div style={{ fontSize: 12, color: "#6B7280", marginBottom: 4 }}>Week of {date(t.latest_week)}. Each prompt is asked up to 3 times per engine per week; each cell shows in how many of the answered runs the site was cited (linked) and named.</div>
+        <Table head={["Prompt", ...engCols.map((k) => ENGINE_NAMES[k])]} rows={t.prompt_rates.map((r, i) => (
+          <tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td} style={{ maxWidth: 360 }}>{r.prompt_code ? <span style={{ color: "#9CA3AF" }}>{r.prompt_code} </span> : null}{r.prompt}</td>
+            {engCols.map((k) => <td key={k} className={td}><RunsCell e={r.engines?.[k]} /></td>)}</tr>
         ))} />
       </>)}
 
@@ -605,6 +702,8 @@ function GeoTab({ d, siteId, act, reload }) {
         <H>Who AI answers name instead</H>
         <Table head={["Brand", "Answers naming it"]} rows={w.top_brands.map((b, i) => (<tr key={i} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{b.brand}{b.competitor ? <span style={{ color: "#92400E" }}> (your competitor)</span> : ""}</td><td className={td}>{b.answers}</td></tr>))} />
       </>)}
+      <LlmMentions lm={d.llm_mentions} />
+      <UiChecks ui={d.ui_checks} />
 
       <H>Keyword shortlist</H>
       {msg && <div style={{ fontSize: 12.5, color: "#374151", margin: "6px 0" }}>{msg}</div>}
@@ -668,10 +767,16 @@ function GeoTab({ d, siteId, act, reload }) {
 
       {t.runs?.length > 0 && (<>
         <H>Latest AI answers</H>
-        <Table head={["When", "Engine", "Prompt", "Result", "Sources cited"]} rows={t.runs.slice(0, 40).map((r) => (
-          <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{when(r.captured_at)}</td><td className={td}>{ENGINE_NAMES[r.engine] || r.engine}</td>
-            <td className={td} style={{ maxWidth: 320 }}>{r.prompt}</td><td className={td}>{r.cited ? <Pill tone="ok">Cited</Pill> : r.mentioned ? <Pill tone="warn">Named</Pill> : "Not cited"}</td>
-            <td className={td} style={{ maxWidth: 320, wordBreak: "break-all", color: "#6B7280" }}>{(r.cited_urls || []).slice(0, 4).join(", ")}</td></tr>
+        <Table head={["When", "Engine", "Run", "Prompt", "Result", "Session", "Location", "Web search", "Sources cited"]} rows={t.runs.slice(0, 40).map((r) => (
+          <tr key={r.id} style={{ borderTop: "1px solid #F1F1F4" }}><td className={td}>{when(r.captured_at)}</td><td className={td}>{engName(r.engine)}{r.purpose === "ui_spot_check" ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>monthly spot check</div> : null}</td>
+            <td className={td}>{r.run_number != null ? `${r.run_number}${r.runs_planned ? ` of ${r.runs_planned}` : ""}` : grey("not recorded")}</td>
+            <td className={td} style={{ maxWidth: 300 }}>{r.prompt}</td>
+            <td className={td}>{!r.has_answer ? <span style={{ color: r.error_code ? "#B91C1C" : "#9CA3AF" }}>{r.error_code ? `No answer: ${ERROR_NAMES[r.error_code] || r.error_code}` : "No AI answer"}</span> : r.cited ? <Pill tone="ok">Cited</Pill> : r.mentioned ? <Pill tone="warn">Named</Pill> : "Not cited"}
+              {r.brands_status === "failed" ? <div style={{ fontSize: 11, color: "#B45309" }}>brand extraction failed</div> : null}</td>
+            <td className={td}>{r.session_mode ? SESSION_NAMES[r.session_mode] || r.session_mode : grey("not recorded")}{r.proxy ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>proxy: {r.proxy}</div> : null}</td>
+            <td className={td} style={{ maxWidth: 200 }}>{r.location ? `${r.location}${r.location_code && r.location_code !== r.location ? ` (${r.location_code})` : ""}` : grey("none")}{r.location_note ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{r.location_note}</div> : null}</td>
+            <td className={td} title={r.web_search_evidence || ""}>{webSearchText(r)}</td>
+            <td className={td} style={{ maxWidth: 280, wordBreak: "break-all", color: "#6B7280" }}>{(r.cited_urls || []).slice(0, 4).join(", ")}{r.hidden_source_count ? ` (+${r.hidden_source_count} hidden)` : ""}</td></tr>
         ))} />
       </>)}
 

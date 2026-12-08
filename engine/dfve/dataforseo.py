@@ -21,16 +21,19 @@ def configured() -> bool:
 def post(endpoint: str, task: dict, *, host: str, site_id: str, job_id, estimate: float) -> dict:
     if not configured():
         raise DfsError("DataForSEO credentials are not set on the engine.")
-    budget.check(host, estimate)
+    budget.reserve(host, estimate)  # the monthly check, counting calls still in flight
     try:
-        r = httpx.post(f"{API}/{endpoint}", json=[task], auth=(config.DATAFORSEO_LOGIN, config.DATAFORSEO_PASSWORD), timeout=120)
-    except httpx.HTTPError as e:
-        raise DfsError(f"DataForSEO did not answer ({type(e).__name__}).") from e
-    try:
-        data = r.json()
-    except ValueError as e:
-        raise DfsError(f"DataForSEO returned HTTP {r.status_code} with no JSON.") from e
-    budget.record(host, site_id, float(data.get("cost") or 0), endpoint, job_id)
+        try:
+            r = httpx.post(f"{API}/{endpoint}", json=[task], auth=(config.DATAFORSEO_LOGIN, config.DATAFORSEO_PASSWORD), timeout=120)
+        except httpx.HTTPError as e:
+            raise DfsError(f"DataForSEO did not answer ({type(e).__name__}).") from e
+        try:
+            data = r.json()
+        except ValueError as e:
+            raise DfsError(f"DataForSEO returned HTTP {r.status_code} with no JSON.") from e
+        budget.record(host, site_id, float(data.get("cost") or 0), endpoint, job_id)
+    finally:
+        budget.release(host, estimate)
     if r.status_code != 200 or data.get("status_code") != 20000:
         raise DfsError(f"DataForSEO error {data.get('status_code')}: {data.get('status_message')}")
     t = (data.get("tasks") or [{}])[0]
@@ -112,3 +115,20 @@ def keyword_ideas(seeds: list[str], location_name: str, language_code: str, *, h
     res = (t.get("result") or [{}])[0] or {}
     items = [{**r, "keyword": r["keyword"].lower()} for r in (_kw_data(it) for it in res.get("items") or []) if r["keyword"]]
     return {"items": items, "cost_usd": t.get("cost")}
+
+
+LLM_MENTIONS_ESTIMATE = 0.13  # USD 0.10 per task plus USD 0.001 per row (DataForSEO pricing, Dec 2026)
+
+
+def llm_mentions(target: dict, location_name: str, language_code: str, *, platform: str | None, host: str, site_id: str, job_id) -> dict:
+    """How often AI answers mention one target (DataForSEO AI Optimization, LLM Mentions
+    target metrics). `target` is one documented entity: {"domain": ...} or {"keyword": ...}.
+    `platform` is "google" (AI Overviews) or "chat_gpt"; None asks for both. Returns the
+    task's aggregated_metrics as given; anything DataForSEO leaves out stays None."""
+    body = {"target": [target], "location_name": location_name, "language_code": language_code, "internal_list_limit": 10}
+    if platform:
+        body["platform"] = platform
+    t = post("ai_optimization/llm_mentions/target_metrics/live", body,
+             host=host, site_id=site_id, job_id=job_id, estimate=LLM_MENTIONS_ESTIMATE)
+    res = (t.get("result") or [{}])[0] or {}
+    return {"aggregated_metrics": res.get("aggregated_metrics"), "cost_usd": t.get("cost")}

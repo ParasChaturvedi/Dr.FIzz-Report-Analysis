@@ -13,11 +13,12 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, config, geo, jobs, ranks
+from . import analyze, config, geo, jobs, ranks, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
-HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run}
+HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
+            "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job}
 SCHEDULE_EVERY = 300
 
 
@@ -41,6 +42,7 @@ def schedule() -> int:
     due = datetime.now(timezone.utc) - timedelta(days=config.REANALYZE_DAYS)
     for s in live_sites():
         n += schedule_ranks(s, due)
+        n += schedule_ui(s)
         last = col("ve_jobs").find_one({"type": "analyze", "site_id": s["site_id"]}, sort=[("created_at", -1)])
         if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
             continue
@@ -59,6 +61,25 @@ def schedule_ranks(s: dict, due: datetime) -> int:
         return 0
     jobs.enqueue("ranks", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
     return 1
+
+
+def schedule_ui(s: dict) -> int:
+    """Weekly Copilot runs (6.6) and the monthly UI spot check (6.7) on the VPS browser:
+    only when the collector is set up and the site has a prompt set, at most once per
+    site per week (Copilot) or calendar month (spot check), counted from job creation."""
+    if not col("ve_prompt_sets").find_one({"site_id": s["site_id"], "status": "active"}, {"_id": 1}):
+        return 0
+    n = 0
+    for kind, job_type in ui_check.JOB_TYPES.items():
+        if not ui_check.enabled(kind):
+            continue
+        last = col("ve_jobs").find_one({"type": job_type, "site_id": s["site_id"]}, sort=[("created_at", -1)])
+        if last and (last["status"] in jobs.OPEN or last["created_at"] >= ui_check.period_start(kind)):
+            continue
+        jobs.enqueue(job_type, s["site_id"], s.get("host"), payload={"kind": kind}, requested_by="engine",
+                     reason="weekly" if kind == "copilot_weekly" else "monthly")
+        n += 1
+    return n
 
 
 def work_one(worker_id: str) -> bool:

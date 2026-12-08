@@ -115,19 +115,54 @@ def prompt_key(run: dict, idx: tuple[dict, dict]) -> tuple[str, dict | None]:
     return str(run.get("prompt_code") or run.get("prompt_id") or (run.get("prompt") or "")[:80]), None
 
 
+def merge_engine_runs(runs: list[dict]) -> dict:
+    """One record for all of an engine's runs of a prompt this week (spec decision 2: up to 3).
+    The newest run gives the base fields; cited URLs, source names and brands are the union over
+    runs; the answer is every answered run's text; cited and mentioned are by majority of the
+    answered runs (2 of 3), with the counts kept as cited_runs, mentioned_runs and answered_runs."""
+    runs = sorted(runs, key=lambda r: (r.get("captured_at") is not None, r.get("captured_at") or 0, r.get("run_number") or 1))
+    if len(runs) == 1:
+        r = runs[0]
+        ans = 1 if (r.get("has_answer") or r.get("answer")) else 0
+        return {**r, "cited_runs": int(bool(r.get("cited"))) if ans else 0, "mentioned_runs": int(bool(r.get("mentioned"))) if ans else 0,
+                "answered_runs": ans, "run_count": 1}
+    base = dict(runs[-1])
+    answered = [r for r in runs if r.get("has_answer") or r.get("answer")]
+
+    def union(field):
+        out = []
+        for r in answered:
+            for v in r.get(field) or []:
+                if v not in out:
+                    out.append(v)
+        return out
+    c = sum(bool(r.get("cited")) for r in answered)
+    m = sum(bool(r.get("mentioned")) for r in answered)
+    base.update({
+        "cited_urls": union("cited_urls"), "cited_names": union("cited_names"), "brands_named": union("brands_named"),
+        "answer": "\n\n".join(r.get("answer") or "" for r in answered if r.get("answer")),
+        "has_answer": bool(answered), "cited": c * 2 > len(answered) if answered else False,
+        "mentioned": m * 2 > len(answered) if answered else False,
+        "cited_runs": c, "mentioned_runs": m, "answered_runs": len(answered), "run_count": len(runs),
+    })
+    return base
+
+
 def group_runs(ctx: dict) -> dict:
-    """{prompt id: {"prompt": doc or None, "text": str, "runs": [newest run per engine]}}."""
+    """{prompt id: {"prompt": doc or None, "text": str, "runs": [one merged record per engine]}}."""
     idx = prompt_index(ctx)
     out = {}
     for r in ctx.get("platform_runs") or []:
         pid, p = prompt_key(r, idx)
         g = out.setdefault(pid, {"prompt": p, "text": (p or {}).get("prompt") or r.get("prompt") or "", "runs": {}})
         eng = r.get("engine") or "unknown"
-        prev = g["runs"].get(eng)
+        by_num = g["runs"].setdefault(eng, {})
+        k = r.get("run_number") or 1  # runs stored before run numbers existed are run 1
+        prev = by_num.get(k)
         if prev is None or (r.get("captured_at") and prev.get("captured_at") and r["captured_at"] > prev["captured_at"]):
-            g["runs"][eng] = r
+            by_num[k] = r  # a repeat of one run number (a retried job): the newest wins
     for g in out.values():
-        g["runs"] = [g["runs"][e] for e in sorted(g["runs"])]
+        g["runs"] = [merge_engine_runs(list(g["runs"][e].values())) for e in sorted(g["runs"])]
     return out
 
 
@@ -300,6 +335,8 @@ def evaluate(ctx: dict):
             "prompt": g["text"], "prompt_id": pid, "prompt_code": (g["prompt"] or {}).get("code") or missing[0].get("prompt_code"),
             "week_start": ctx.get("platform_runs_week"), "target_url": url, "target_action": action if tgt else None,
             "engines_answered": [r["engine"] for r in answered], "engines_citing_site": cited_by,
+            "runs_by_engine": {r["engine"]: {"cited_runs": r.get("cited_runs"), "answered_runs": r.get("answered_runs"),
+                                             "label": f"cited in {r.get('cited_runs')} of {r.get('answered_runs')} runs"} for r in answered},
             "engines_not_citing_site": [r["engine"] for r in missing],
             "top_source": {"url": top["url"], "domain": top["domain"], "engines": top["engines"], "type": top_type, "type_basis": top_basis},
             "sources": [{"domain": d["domain"], "type": classify(d["domain"], th, comp, brands)[0], "engines": d["engines"],

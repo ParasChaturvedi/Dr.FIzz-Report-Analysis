@@ -174,6 +174,20 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     }
   }
 
+  // ---------- share of voice per engine ----------
+  heading("Share of voice by engine");
+  const sovRows = Object.entries(d.measure?.sov_by_engine || {});
+  if (!sovRows.length) empty(d.measure?.sov_note || "No share of voice per engine yet.");
+  else {
+    para(`Week of ${fmtDate(d.measure.sov_week)}. Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine.`, { size: 9.5, color: MUTED });
+    table(["Engine", "Share of voice", "Answers", "Named this site", "Named a competitor", "Competitors named"],
+      sovRows.map(([k, e]) => {
+        const comps = Object.entries(e.competitor_mentions || {}).filter(([, n]) => n > 0).map(([n, c]) => `${n} ${c}`).join(", ");
+        return [k, e.sov == null ? `not available${e.note ? `: ${e.note}` : ""}` : pct(e.sov), num(e.runs), num(e.brand_mentions),
+          num(e.total_mentions != null && e.brand_mentions != null ? e.total_mentions - e.brand_mentions : null), comps || "none"];
+      }), [1.4, 2, 0.8, 1, 1.1, 2]);
+  }
+
   // ---------- written summary (only when stored) ----------
   const wn = d.narratives?.weekly;
   if (wn?.text) {

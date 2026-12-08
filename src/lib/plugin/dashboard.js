@@ -35,6 +35,9 @@ export const VE = {
   weekly: "ve_weekly_reports",
   connections: "ve_connections",
   pageNarratives: "ve_page_narratives",
+  llmMentions: "ve_llm_mentions",
+  uiSpotChecks: "ve_ui_spot_checks",
+  jobs: "ve_jobs",
 };
 export const veCol = (name) => getCollection(name);
 
@@ -218,13 +221,24 @@ export async function buildDashboard(site, key) {
   const isCited = (r) => r.cited === true || (Array.isArray(r.cited_domains) && r.cited_domains.some((d) => bareHost(d) === host));
   const isMentioned = (r) => r.mentioned === true || (r.our_position != null && r.our_position !== false);
   const weekOf = (r) => (r.week_start ? iso(r.week_start).slice(0, 10) : r.captured_at ? weekStart(r.captured_at) : "unknown");
-  const weeksSeen = [...new Set(runs.map(weekOf))].sort();
+  // Monthly UI spot checks (engine "<engine>_ui", no week_start) are a comparison, not a weekly measure.
+  const isSpot = (r) => r.purpose === "ui_spot_check" || /_ui$/.test(String(r.engine || ""));
+  // A retried job can store the same run number twice; only the newest copy counts (runs are newest first).
+  const seenRun = new Set();
+  const weeklyRuns = runs.filter((r) => {
+    if (isSpot(r)) return false;
+    const k = `${weekOf(r)}|${String(r.prompt || "").toLowerCase()}|${r.engine}|${r.run_number || 1}`;
+    if (seenRun.has(k)) return false;
+    seenRun.add(k);
+    return true;
+  });
+  const weeksSeen = [...new Set(weeklyRuns.map(weekOf))].sort();
   const baselineWeek = weeksSeen[0] || null;
   const latestWeek = weeksSeen[weeksSeen.length - 1] || null;
   const tally = (wk) => {
     const out = {};
     for (const e of ENGINES) out[e] = { runs: 0, cited: 0, mentioned: 0, no_answer: 0, last_run_at: null };
-    for (const r of runs) {
+    for (const r of weeklyRuns) {
       if (weekOf(r) !== wk) continue;
       const p = out[r.engine];
       if (!p) continue;
@@ -240,12 +254,13 @@ export async function buildDashboard(site, key) {
   const latestEngine = tally(latestWeek);
   // Per prompt per engine for the latest week ("cited in 2 of 3 runs").
   const promptRates = {};
-  for (const r of runs) {
+  for (const r of weeklyRuns) {
     if (weekOf(r) !== latestWeek) continue;
     const k = String(r.prompt_id || r.prompt || "");
-    const row = (promptRates[k] ||= { prompt_id: r.prompt_id ? String(r.prompt_id) : null, prompt: r.prompt || null, engines: {} });
-    const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0, no_answer: 0 });
-    if (r.has_answer === false) { e.no_answer += 1; continue; }
+    const row = (promptRates[k] ||= { prompt_id: r.prompt_id ? String(r.prompt_id) : null, prompt_code: r.prompt_code || null, prompt: r.prompt || null, engines: {} });
+    const e = (row.engines[r.engine] ||= { runs: 0, cited: 0, mentioned: 0, no_answer: 0, run_numbers: [], errors: 0 });
+    e.run_numbers.push(r.run_number || 1);
+    if (r.has_answer === false) { e.no_answer += 1; if (r.error_code) e.errors += 1; continue; }
     e.runs += 1;
     if (isCited(r)) e.cited += 1;
     if (isMentioned(r)) e.mentioned += 1;
@@ -253,12 +268,21 @@ export async function buildDashboard(site, key) {
   // Latest raw runs for audit: engine, mode, model, location, sources, brands.
   const runLog = recentRuns.map((r) => ({
     id: String(r._id), captured_at: iso(r.captured_at), engine: r.engine, mode: r.mode || null, model: r.model || null,
-    location: r.location || null, prompt: r.prompt || null, cited: isCited(r), mentioned: isMentioned(r),
+    location: r.location || null, location_code: r.location_code || null, location_note: r.location_note || null,
+    run_number: r.run_number ?? null, runs_planned: r.runs_planned ?? null, session_mode: r.session_mode || null,
+    web_search: r.web_search ?? null, web_search_evidence: r.web_search_evidence || null,
+    source: r.source || null, purpose: r.purpose || null, proxy: r.proxy || null, error: r.error || null, error_code: r.error_code || null,
+    brands_status: r.brands_status || null, hidden_source_count: r.hidden_source_count ?? null, citations_complete: r.citations_complete ?? null,
+    prompt_code: r.prompt_code || null,
+    prompt: r.prompt || null, cited: isCited(r), mentioned: isMentioned(r),
     our_position: r.our_position ?? null, has_answer: r.has_answer !== false, cited_urls: (r.cited_urls || []).slice(0, 20), brands_named: (r.brands_named || []).slice(0, 20),
     answer_excerpt: r.answer ? String(r.answer).slice(0, 600) : null,
   }));
+  for (const row of Object.values(promptRates)) for (const e of Object.values(row.engines)) e.run_numbers.sort((a, b) => a - b);
   const budget = await getBudget(site.host);
   const weights = await getWeights(siteId);
+  const mentions = await llmMentions(siteId);
+  const uiChecks = await uiCheckStatus(siteId, weeklyRuns, weekOf, latestWeek);
 
   return {
     generated_at: new Date().toISOString(),
@@ -370,7 +394,7 @@ export async function buildDashboard(site, key) {
       latest_week: latestWeek,
       prompt_rates: Object.values(promptRates),
       runs: runLog,
-      note: runs.length ? null : "No AI answers checked yet. They run on their own after the first analysis builds the shortlist and prompt set, then every week.",
+      note: weeklyRuns.length ? null : "No AI answers checked yet. They run on their own after the first analysis builds the shortlist and prompt set, then every week.",
     },
     recommend: {
       ruleset_version: recs[0]?.ruleset_version || null,
@@ -386,7 +410,15 @@ export async function buildDashboard(site, key) {
       note: recs.length ? null : crawl?.status === "ok" ? "The last analysis found nothing to fix." : "No recommendations yet. They appear when the first analysis of the whole site finishes.",
     },
     measure: {
-      weeks: weeks.map(strip),
+      // Per prompt rows are only sent for the latest week; older weeks keep their totals.
+      weeks: weeks.map((w, i) => (i === 0 ? strip(w) : strip({ ...w, per_prompt: undefined }))),
+      sov_by_engine: lastWeek?.sov_by_engine || null,
+      sov_week: lastWeek ? iso(lastWeek.week_start) : null,
+      sov_note: !lastWeek ? "No weekly report yet, so there is no share of voice per engine."
+        : lastWeek.sov_by_engine ? null : "This weekly report was worked out before share of voice per engine was recorded. It appears from the next weekly report.",
+      rate_method: lastWeek?.rate_method || null,
+      runs_per_prompt_max: lastWeek?.runs_per_prompt_max ?? null,
+      brand_extraction_failed_runs: lastWeek?.brand_extraction_failed_runs ?? null,
       ruleset_version: lastWeek?.ruleset_version || null,
       note: weeks.length ? null : "The weekly report and the SEO and GEO scores are worked out after the first analysis, then every week.",
     },
@@ -400,6 +432,86 @@ export async function buildDashboard(site, key) {
       pages: [...pageNarr.values()].filter((n) => openRecUrls.has(n.url)),
       pages_note: [...pageNarr.keys()].some((u) => openRecUrls.has(u)) ? null : "No page summaries have been written yet. They are added after an analysis, for pages with open recommendations.",
     },
+    llm_mentions: mentions,
+    ui_checks: uiChecks,
     changes: changes.map(strip),
   };
+}
+
+// DataForSEO LLM Mentions for the brand and tracked competitors, latest week only.
+async function llmMentions(siteId) {
+  const c = await veCol(VE.llmMentions);
+  const last = c ? await c.findOne({ site_id: siteId }, { sort: { week_start: -1, created_at: -1 } }) : null;
+  if (!last) return { week_start: null, rows: [], note: "No LLM mention data yet. It is pulled from DataForSEO once a week with the AI answer checks." };
+  const docs = await c.find({ site_id: siteId, week_start: last.week_start }).sort({ is_brand: -1, created_at: 1 }).limit(50).toArray();
+  return {
+    week_start: iso(last.week_start),
+    rows: docs.map((m) => ({
+      id: String(m._id), is_brand: !!m.is_brand, name: m.is_brand ? null : m.competitor_name || null,
+      target: m.target || null, platform: m.platform || null, location: m.location || null, language_code: m.language_code || null,
+      status: m.status || null, mentions: m.mentions ?? null, ai_search_volume: m.ai_search_volume ?? null,
+      impressions: m.impressions ?? null, impressions_note: m.impressions_note || null,
+      by_platform: (m.by_platform || []).slice(0, 10), top_sources: (m.top_sources || []).slice(0, 10),
+      note: m.note || null, created_at: iso(m.created_at),
+    })),
+    note: null,
+  };
+}
+
+// Copilot weekly runs and monthly web UI spot checks (VPS browser). "not_enabled"
+// means the engine has never queued either job for this site and there is no data.
+async function uiCheckStatus(siteId, weeklyRuns, weekOf, latestWeek) {
+  const jc = await veCol(VE.jobs);
+  const lastJob = async (type) => {
+    const j = jc ? await jc.findOne({ type, site_id: siteId }, { sort: { created_at: -1 } }) : null;
+    return j ? { status: j.status || null, error: j.error || null, note: j.result?.note || null, created_at: iso(j.created_at), finished_at: iso(j.finished_at) } : null;
+  };
+  const [copJob, spotJob] = await Promise.all([lastJob("ui_copilot"), lastJob("ui_spot")]);
+
+  const cop = weeklyRuns.filter((r) => r.engine === "copilot");
+  const copWeek = cop.length ? [...new Set(cop.map(weekOf))].sort().pop() : null;
+  const copThis = cop.filter((r) => weekOf(r) === copWeek);
+  const errorCodes = {};
+  for (const r of copThis) if (r.has_answer === false && r.error_code) errorCodes[r.error_code] = (errorCodes[r.error_code] || 0) + 1;
+  const copAnswered = copThis.filter((r) => r.has_answer !== false);
+  const copilot = !cop.length && !copJob
+    ? { status: "not_enabled", note: "Copilot checks are not switched on. They need the VPS browser collector, a residential proxy and a Copilot login session on the engine." }
+    : {
+      status: cop.length ? "ok" : "no_data", week_start: copWeek, is_latest_week: copWeek != null && copWeek === latestWeek,
+      runs: copThis.length, answered: copAnswered.length,
+      cited: copAnswered.filter((r) => r.cited === true).length, mentioned: copAnswered.filter((r) => r.mentioned === true).length,
+      error_codes: errorCodes, session_mode: copThis.find((r) => r.session_mode)?.session_mode || null,
+      proxy: copThis.find((r) => r.proxy)?.proxy || null,
+      hidden_sources: copThis.reduce((n, r) => n + (r.hidden_source_count || 0), 0),
+      job: copJob,
+      note: cop.length ? null : "Copilot is switched on but no Copilot run is stored yet.",
+    };
+
+  const sc = await veCol(VE.uiSpotChecks);
+  const lastSpot = sc ? await sc.findOne({ site_id: siteId }, { sort: { month: -1, created_at: -1 } }) : null;
+  let spot;
+  if (!lastSpot) {
+    spot = spotJob
+      ? { status: "no_data", month: null, engines: [], job: spotJob, note: spotJob.note || "The monthly UI spot check is switched on but has not stored a result yet." }
+      : { status: "not_enabled", month: null, engines: [], job: null, note: "Monthly UI spot checks are not switched on. They need the VPS browser collector on the engine." };
+  } else {
+    const docs = await sc.find({ site_id: siteId, month: lastSpot.month }).sort({ created_at: -1 }).limit(20).toArray();
+    const byEngine = new Map();
+    for (const x of docs) if (!byEngine.has(x.engine)) byEngine.set(x.engine, x);
+    spot = {
+      status: "ok", month: lastSpot.month, job: spotJob, note: null,
+      engines: [...byEngine.values()].map((x) => ({
+        engine: x.engine, status: x.status || null, note: x.note || null, session_mode: x.session_mode || null, proxy: x.proxy || null,
+        prompts: (x.prompts || []).length,
+        agree: x.api_vs_ui?.agree ?? null, disagree: x.api_vs_ui?.disagree ?? null, compared: x.api_vs_ui?.compared ?? 0,
+        details: (x.api_vs_ui?.details || []).slice(0, 10).map((d) => ({
+          prompt_code: d.prompt_code || null, prompt: d.prompt || null, status: d.status || null, agree: d.agree ?? null,
+          differs_on: d.differs_on || [], ui: d.ui ? { has_answer: d.ui.has_answer ?? null, mentioned: d.ui.mentioned ?? null, cited: d.ui.cited ?? null, error: d.ui.error || null } : null,
+          api: d.api ? { mentioned: d.api.mentioned ?? null, cited: d.api.cited ?? null, captured_at: iso(d.api.captured_at) } : null,
+        })),
+        created_at: iso(x.created_at),
+      })),
+    };
+  }
+  return { copilot, spot };
 }

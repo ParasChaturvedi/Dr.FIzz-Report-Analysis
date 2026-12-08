@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import traceback
 
-from . import budget, llm_runs, measure, shortlist, target
+from . import budget, llm_mentions, llm_runs, measure, shortlist, target
 from .db import col
 
 
@@ -63,6 +63,17 @@ def run(job: dict, lease) -> dict:
         if runs.get("note"):
             notes.append(runs["note"])
 
+    # 6.5: LLM Mentions for the brand and tracked competitors, once a week, inside the monthly limit.
+    mentions = None
+    lease.progress("llm_mentions", "counting AI mentions of the brand and competitors")
+    try:
+        mentions = llm_mentions.run(site, job["_id"])
+        if mentions.get("note"):
+            notes.append(mentions["note"])
+    except Exception as e:  # noqa: BLE001 - mentions must not stop the weekly report
+        logging.getLogger("dfve").error("llm mentions failed: %s", traceback.format_exc())
+        notes.append(f"LLM mentions were not checked: {type(e).__name__}.")
+
     # F: weekly report and scores.
     lease.progress("measure", "weekly report")
     report = measure.build(site)
@@ -74,4 +85,4 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
     return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
-            "targets": targets, "baseline": baseline, "ai_runs": runs, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}
+            "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}

@@ -4,6 +4,7 @@ of real charges in ve_cost_ledger since the 1st of this month (UTC)."""
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime, timezone
 
 from . import config
@@ -57,3 +58,32 @@ def record(host: str, site_id: str, usd: float, endpoint: str, job_id, provider:
         "usd": float(usd), "endpoint": endpoint, "job_id": str(job_id) if job_id else None,
         "at": datetime.now(timezone.utc),
     })
+
+
+# Money held for DataForSEO calls that are in flight in this process. The engine runs up to
+# 4 calls at once; without this, each could pass check() before any of them is recorded and
+# together go over the monthly cap.
+_held: dict = {}
+_held_lock = threading.Lock()
+
+
+def reserve(host: str, estimate: float) -> dict:
+    """check() that also counts calls already in flight, then holds this call's estimate."""
+    h = bare_host(host)
+    with _held_lock:
+        b = get_budget(host)
+        held = _held.get(h, 0.0)
+        if b["spent"] + held + estimate > b["cap"]:
+            raise CapReached({**b, "spent": round(b["spent"] + held, 4)}, estimate)
+        _held[h] = held + estimate
+        return b
+
+
+def release(host: str, estimate: float) -> None:
+    h = bare_host(host)
+    with _held_lock:
+        left = _held.get(h, 0.0) - estimate
+        if left > 1e-9:
+            _held[h] = left
+        else:
+            _held.pop(h, None)
