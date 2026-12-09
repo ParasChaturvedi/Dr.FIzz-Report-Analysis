@@ -1,8 +1,8 @@
 {
-  "version": "0.4.1",
+  "version": "0.5.0",
   "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
   "requires": "5.8",
   "requires_php": "7.4",
-  "tested": "6.8",
-  "changelog": "<p>0.4.1: reports the new version to DoctorFizz right after an update. 0.4.0: the plugin now updates itself.</p>"
+  "tested": "7.2",
+  "changelog": "<p>0.5.0: full SEO suite core so a site no longer needs Rank Math: titles and meta templates, editor SEO panel with snippet preview and content analysis, XML sitemaps, robots.txt, llms.txt and AI crawler rules, redirections and 404 monitor, schema and breadcrumbs, Open Graph and X tags, image SEO, IndexNow, Rank Math and Yoast importer, change log with rollback, bulk edit and tools. Stays silent next to Rank Math, Yoast and other SEO plugins until you import and switch.</p>"
 }
