@@ -116,3 +116,105 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
   - Copilot: Bing Webmaster AI Performance data (Copilot/Bing AI citations: API if Bing exposes it, else the CSV upload already built) + the Copilot browser run once enabled (needs residential proxy + session); card with citations per page and per query.
 - [~] Full SEO suite inside the WP plugin (Phase A RELEASED v0.5.0 2026-12-09; Phase B and C next) (Paras 2026-12-09): every Rank Math feature (free + Pro, basic + advanced) plus useful extras Rank Math lacks, easy to use and highly customisable, so sites never need Rank Math. Plan: docs/visibility-engine/SEO-SUITE-PLAN.md (being written), then build in phases A (replace Rank Math core), B (advanced), C (beyond Rank Math).
 - SEO suite progress (wp-plugin repo, local commits only, v0.4.1 not released): slice 1 654f462 (core, compat Auto, React admin, M02, M03), slice 2 791920d (M07, M11, M08, M09, M06 core, M10, M12, M14, role defaults). NEXT slice 3: M20 importer (Rank Math, Yoast) + take_over filters, M05 social, M04 analysis tests, M01 wizard. Slice 4: M22 change log/tools, apply flow per plan section 5, permalink/category base parity, M13/M15/M16/M18/M23 P0 rows. Then staging WP acceptance (Phase A checks 1 to 13) and release.
+- [ ] Path to 100 (Paras 2026-12-09): plan, analysis, recommendations/suggestions, summary and QA all built around "SEO 100/100 and GEO 100/100 using our tool and plugin". Starts after the plugin requirements audit (score component map) and v0.5.1.
+- [ ] Full QC/QA (Paras 2026-12-09): deep read-only audit of the plugin + website connect (app, engine) against the 100/100 goal -> docs/visibility-engine/QA-ISSUES.md (workflow wf_e7278af7-0ae), then fix every real issue batch by batch.
+
+## Definition of done (Paras 2026-12-09)
+- The goal works end to end: on a real connected site (parasbuilds.in first) our tool + plugin produce the plan, analysis, recommendations, summary and QA, the plugin applies the fixes, and SEO and GEO move toward 100/100 with every step verified live.
+- Zero known open bugs or issues in the plugin and the app: every QA-ISSUES.md item fixed and re-verified, then a SECOND full QA pass finds nothing new of high or critical severity.
+- Everything in the PDF and Rank Math parity Phase A done; anything not done is listed as pending above.
+
+## Pending from the PDF (audit 2026-12-09)
+Items already open above (6.6, 6.7, 8.x, Block 9, Block 10, Needs Paras) are not repeated. Full evidence: PLUGIN-REQUIREMENTS-AUDIT.md section 10.
+- [ ] Copilot as a goal engine (PDF p.1, p.4): not measured. Only the Bing AI CSV path (no CSV uploaded yet) or the browser run, which is OFF.
+- [ ] Prompt coverage 30 to 50 prompts on every engine (PDF p.1, p.3): the $10 cap fits about 6 prompts x 3 runs, always the first N. The baseline is never complete. Needs a cap/rotation decision.
+- [ ] Brand consistency in tables and data files (PDF p.2, p.6): the brand family checks body, meta and schema only. CSV/JSON data files and tables loaded outside the HTML are not read.
+- [ ] Facts table for countries other than the UK (PDF p.2, p.6): only 11 GB facts are seeded. India (parasbuilds) and others have none.
+- [ ] crawl.jsonl pointer (PDF p.3, p.6, p.7): crawls are stored in Mongo (ve_crawls) with no stored crawl.jsonl file. Either write it or record an owner decision.
+- [ ] Ready-to-paste copy for every rec (PDF p.3): the first parasbuilds run had suggested text on 14 of 45 recs. Check coverage on the next run and fill the gaps within the monthly Claude budget.
+- [ ] Measure input "approved changes with go-live dates" covers every change (PDF p.4, p.7): edits made in the plugin's SEO suite (editor panel, bulk edit, import, redirects) and manual body edits are not sent to DoctorFizz, so the timeline and annotations miss them (old E7b).
+- [ ] GA4 conversions per target page (PDF p.4, p.7): measure_targets has no conversions or key events per target (site-level only).
+- [ ] Gemini runs at the target location (PDF p.5): the DataForSEO Gemini endpoint has no location parameter. Find another way or state it on every run.
+- [ ] URL Inspection for EVERY target URL (PDF p.6): capped at 100 pages / 60 s per pull. Make sure all target URLs are inspected first.
+- [ ] Rank checks for 30 to 50 keywords PER LOCATION (PDF p.7): measure.py ranks only the main (first) location.
+- [ ] Plugin applies approved meta on sites whose theme or custom code prints its own SEO (PDF p.6, Phase 4): v0.5.1 foreign-output detection (in progress). Then apply must refuse or offer take over. v0.4.1 today would print a second description after an apply.
+- [ ] IndexNow ping after apply runs synchronously inside the dashboard ajax_apply (PDF p.7): move it to the background queue.
+- [ ] Human approval for every site change (PDF p.9): the suite's automatic outputs (titles/meta on by default, auto alt, slug-change redirects) change sites without per-change approval. Paras approved the defaults. Record this as an owner decision against the PDF rule, or add an approval step.
+- [ ] Re-verify VPS hardening (PDF p.9): SSH keys only, fail2ban and unattended upgrades were not re-checked in the audit (port 80 is already 9.4).
+- [ ] Repeat-run determinism test (PDF p.9): run analyze twice on the same crawl and prove identical findings. Record the result.
+
+## Pending: Rank Math parity (audit 2026-12-09)
+Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AUDIT.md section 11.
+
+### Phase A (P0) defects: v0.5.0 shipped without these
+- [ ] M01: wizard steps for noindex empty archives, sitemap, image SEO, 404 and redirects; per-module Simple/Advanced toggle; docs links in contextual help
+- [ ] M02: homepage OG title/description/image; per post type OG image, meta-box visibility and primary taxonomy; per taxonomy meta-box toggle and remove snippet data; author base slug; template variables to 60+
+- [ ] M03: "redirect this post" field (creates an M08 rule); social tab overlay/player/app fields; mount the M06 schema form in the schema tab; pillar filter in post lists
+- [ ] M04: PHP and JS filters for the analysis tests
+- [ ] M05: X player and app cards
+- [ ] M06: 18 core schema types with form editor (Book, Course, Event, JobPosting, Music, Recipe, Restaurant, Review, Service, SoftwareApplication, VideoObject and others); built-in validator + Rich Results/Schema.org test links; own FAQ block; per-type and per-piece developer filters
+- [ ] M07: background sitemap regeneration; GSC resubmit trigger from the plugin
+- [ ] M08: auto redirect on delete/trash with a prompt; redirect import from Redirection, AIOSEO, SEOPress and .htaccess
+- [ ] M13: cache the link rules filter (regex on every render today)
+- [ ] M15: GBP pre-fill of the single location when connected; full LocalBusiness subtype list (193 in Rank Math)
+- [ ] M16: remove parent slugs from product category links
+- [ ] M18: duplicate-tag count in the app live check (liveCheck.js)
+- [ ] M20: score/schema/links/traffic columns + filters; Rank Math import of llms.txt settings and Woo GTIN/brand; Yoast Local/Woo/News/Video add-on import; legacy rank-math/toc-block, rank-math/rich-snippet block, [rank_math_contact_info], [rank_math_local]
+- [ ] M22: recalculate scores and rebuild link index tools
+- [ ] M23: own Gutenberg block set (FAQ, HowTo, TOC)
+- [ ] Phase A acceptance checks 1, 2, 3, 5, 6, 7, 12, 13 with REAL Rank Math and Yoast installed
+
+### Phase B (P1), not built unless marked partial
+- [ ] M01: auto-configure wizard from crawl; Pro module wizard steps
+- [ ] M02: capitalise titles; query-param canonical rules; last updated/reviewed dates; per-URL robots conflict detector (partial)
+- [ ] M03: Elementor panel; Divi/WPBakery/Oxygen/Bricks adapters; rich result preview; keyword suggestions (Rank Math free); link suggestions panel; performance badges
+- [ ] M04: title readability; content readability; product tests; bulk recalculate
+- [ ] M05: Slack enhanced data (twitter:label/data)
+- [ ] M06: extra types (Dataset, ClaimReview and more); schema builder; templates; display conditions; custom field mapping; import from URL; custom JSON-LD; carousel/ItemList; automatic video detection incl. YouTube/Vimeo thumbnail + duration; advanced HowTo; editable HowTo block (partial); TOC block; related posts block; merchant return/shipping; AIOSRS/WP Schema Pro import; coexist mode in the RM/Yoast graph; Elementor/Divi accordion to FAQ schema
+- [ ] M07: accurate lastmod; HTML sitemap; Google News sitemap; video sitemap
+- [ ] M08: redirect debug screen; 404 fallback; Apache/Nginx export; bulk 410/redirect from the post list
+- [ ] M09: advanced monitor detail table, excludes, bot tags (partial); suggested redirect target; AI-referrer 404 tagging
+- [ ] M10: Elementor breadcrumbs widget
+- [ ] M11: .htaccess editor; content signals; curated llms.txt from real data
+- [ ] M12: auto caption/description on upload; missing alt report + bulk alt editor
+- [ ] M13: link index + post list counters; link report; link suggestions with insert; orphan finder; broken link checker; bulk link update/remove; links dashboard + CSV; link health for 3xx
+- [ ] M14: per-URL GSC inspection with reasons and fix hints in WP (partial)
+- [ ] M15: contact info shortcode/block; multiple locations post type
+- [ ] M16: product OG price/availability/brand (partial); remove generator tag + shop archive schema; own GTIN/ISBN/MPN/brand fields incl. variations (partial); ProductGroup for variable products; noindex hidden products
+- [ ] M17: GSC overview + per-post column (partial); GA4 overview + per-post traffic (partial); GA4/GTM/Clarity tag install + Consent v2 + exclude logged-in; index status per URL (partial); rank tracker in WP (partial); winning/losing keywords and posts; position history; ranking queries per post in the editor; CrUX CWV + PageSpeed per URL
+- [ ] M18: site analyzer in WP with how-to-fix (partial)
+- [ ] M19: bulk AI titles and descriptions (single exists, partial)
+- [ ] M20: advanced bulk edit columns (partial); advanced quick edit; CSV import/export of SEO fields; AIOSEO + SEOPress import; TSF/Slim/Squirrly/Redirection import; convert legacy blocks; post list bulk actions; focus keyword CSV; Rank Math locations import
+- [ ] M22: status screen + error log (partial); version rollback, beta channel, auto-update toggle; admin bar menu; WP-CLI; headless REST + WPGraphQL; RSS before/after content; crawl cleanup; new tab for image links (partial); Rank Math getHead alias; admin bar SEO controls
+- [ ] M23: Elementor; builder analysis beyond classic (partial); ACF; WPML/Polylang/TranslatePress/Weglot + hreflang
+- [ ] M24: per-post AI visibility widget (partial); author E-E-A-T fields (partial); reviewed by / fact checked by
+- [ ] Consider moving the M04 search intent label to P1 (Rank Math free has it)
+
+### Phase C (P2), not built unless marked partial
+- [ ] M01: network defaults; update emails; usage opt-in
+- [ ] M03: social/AI/messenger previews; keyword trends; per-user hide; AI visibility panel; SERP/AI gap brief
+- [ ] M04: readability group; synonyms and word forms; answer-first check; intent label
+- [ ] M05: overlay icons; Facebook cache flush; watermark
+- [ ] M06: newer Google types (ProfilePage only, partial); speakable; mentions/about + Wikidata; video key moments; schema display block; key takeaways block; fact and citation block; bbPress QAPage; multiple location schemas; brand fact sheet
+- [ ] M07: KML; per-language sitemaps
+- [ ] M08: redirect categories; scheduled redirects; .htaccess sync; out-of-stock rules; redirect tracer
+- [ ] M09: 404 log exposed to the app
+- [ ] M11: llms-full.txt; per-page Markdown endpoint; ChatGPT readiness check
+- [ ] M12: change case; find and replace; avatar alt; focus keyword in alt; AI alt; LCP hints
+- [ ] M13: affiliate paths as sponsored; auto-link keyword rules; link graph + click depth; pillar workouts; AI internal links apply (partial)
+- [ ] M14: Google Indexing API (with warning); Bing data panel
+- [ ] M15: store locator, map, directions, hours blocks; KML; GBP sync; NAP checker
+- [ ] M16: EDD; Merchant readiness; out-of-stock rules; faceted filter URLs
+- [ ] M17: self-hosted gtag + IP anonymise; country filter; advanced post filtering; content SEO overview; click/download events; merged per-page stats; decay alerts; cannibalisation finder; refresh queue; AI bot crawl log; email reports; AI traffic tracker per engine (partial); low-CTR view (partial); per-fix change impact (partial); white-label reports (partial)
+- [ ] M18: competitor side by side; intent signal; programmatic duplicate detector
+- [ ] M19: research panel; content match; AI toolbar; AI editor + chat; language/tone targeting; MCP tools; one-click AI fixes; command center
+- [ ] M20: tracked keywords import/export
+- [ ] M21: client role preset
+- [ ] M22: search spam protection; slug stop words
+- [ ] M23: Divi; AMP; BuddyPress/bbPress; Web Stories; podcast; per-language templates
+- [ ] M24: transcripts + sentiment; Copilot/Bing panel; citation gap per post (partial); entity builder (partial)
+- [ ] M25: white label; client management (partial); programmatic SEO
+
+## Paras decisions 2026-12-09 (after the requirements audit)
+- 100/100 meaning: SEO and GEO scores measure "fully optimised" (everything our tool and plugin can check and fix: technical, on-page, schema, content, AI readiness), so 100 is reachable. Rankings, AI citations and AI mentions move OUT of the score and are shown next to it as result trends.
+- Content edits: the plugin MAY apply page content changes (answer-first paragraphs, FAQs, internal links, evidence, image alt) after per-change approval, with before/after, change log and one-click rollback.
