@@ -39,6 +39,7 @@ const DEFAULT_KEY_ADMIN_HASHES = ["51df9b229ae0af25bf51bc37bef20db6f310468f75ea7
 export function isKeyAdmin(user) {
   const email = norm(user?.email);
   if (!email) return false;
+  if (user?.plugin_key_admin === true && !user?.disabled) return true; // appointed in the admin console
   const raw = process.env.PLUGIN_KEY_ADMINS;
   if (raw) return raw.split(",").map(norm).filter(Boolean).includes(email);
   return DEFAULT_KEY_ADMIN_HASHES.includes(sha256(email));

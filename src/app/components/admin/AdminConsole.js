@@ -187,7 +187,7 @@ function UserView({ id, onOpenSite, onChanged, onGone }) {
           <div style={{ fontWeight: 800, fontSize: 19 }}>{u.name}</div>
           <div style={{ color: "#6B7280", fontSize: 13.5 }}>{u.email}</div>
           <div className="flex gap-2 flex-wrap mt-1.5">
-            <Pill tone={u.role === "admin" || u.pluginKeyAdmin ? "info" : "idle"}>{u.role === "admin" ? "admin" : u.pluginKeyAdmin ? "key admin" : "user"}</Pill>
+            <Pill tone={u.role === "admin" || u.pluginKeyAdmin ? "info" : "idle"}>{u.pluginKeyAdmin ? "key admin" : u.role === "admin" ? "admin" : "user"}</Pill>
             {u.disabled && <Pill tone="bad">disabled</Pill>}
             <Pill>{u.provider} sign in</Pill>
             <Pill tone="warn">{u.role === "admin" ? "unlimited" : u.credits} credits</Pill>
@@ -270,10 +270,10 @@ function UserView({ id, onOpenSite, onChanged, onGone }) {
       {sub === "manage" && (
         <div className="grid gap-3 mt-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
           <Card title="Edit account">
-            {(() => { const e = edit || { name: u.name, role: u.role, credits: String(u.credits ?? "") }; return (
+            {(() => { const e = edit || { name: u.name, role: u.pluginKeyAdmin || u.key_admin ? "key_admin" : u.role, credits: String(u.credits ?? "") }; return (
               <form className="grid gap-2" onSubmit={async (ev) => { ev.preventDefault(); if (await run({ op: "user_update", id: u.id, name: e.name, role: e.role, credits: e.credits === "" ? undefined : e.credits }, () => "Saved.")) setEdit(null); }}>
                 <label style={{ fontSize: 12.5 }}>Name<br /><input value={e.name} onChange={(x) => setEdit({ ...e, name: x.target.value })} style={{ ...inputStyle, width: "100%" }} /></label>
-                <label style={{ fontSize: 12.5 }}>Role<br /><select value={e.role} onChange={(x) => setEdit({ ...e, role: x.target.value })} style={{ ...inputStyle, width: "100%" }}><option value="user">User</option><option value="admin">Admin</option></select></label>
+                <label style={{ fontSize: 12.5 }}>Role<br /><select value={e.role} onChange={(x) => setEdit({ ...e, role: x.target.value })} style={{ ...inputStyle, width: "100%" }}><option value="user">User</option><option value="admin">Admin</option><option value="key_admin">Key admin</option></select></label>
                 <label style={{ fontSize: 12.5 }}>Credits<br /><input type="number" min="0" value={e.credits} onChange={(x) => setEdit({ ...e, credits: x.target.value })} style={{ ...inputStyle, width: "100%" }} /></label>
                 <div><button type="submit" disabled={busy || !edit} style={btn(true)}>{busy ? "Saving…" : "Save changes"}</button></div>
               </form>
@@ -320,7 +320,7 @@ function Users({ onPick, refreshKey }) {
           onSubmit={async (e) => { e.preventDefault(); if (await run({ op: "user_create", ...form }, () => `Account created for ${form.email}. They sign in with Google, or with Forgot password to set one.`)) setForm(null); }}>
           <label style={{ fontSize: 12.5 }}>Email<br /><input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} style={inputStyle} /></label>
           <label style={{ fontSize: 12.5 }}>Name<br /><input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} style={inputStyle} /></label>
-          <label style={{ fontSize: 12.5 }}>Role<br /><select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} style={inputStyle}><option value="user">User</option><option value="admin">Admin</option></select></label>
+          <label style={{ fontSize: 12.5 }}>Role<br /><select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })} style={inputStyle}><option value="user">User</option><option value="admin">Admin</option><option value="key_admin">Key admin</option></select></label>
           <label style={{ fontSize: 12.5 }}>Credits<br /><input type="number" min="0" value={form.credits} onChange={(e) => setForm({ ...form, credits: e.target.value })} placeholder="default" style={{ ...inputStyle, width: 110 }} /></label>
           <button type="submit" disabled={busy} style={btn(true)}>{busy ? "Creating…" : "Create"}</button>
           <button type="button" onClick={() => setForm(null)} style={btn(false)}>Cancel</button>
@@ -333,10 +333,10 @@ function Users({ onPick, refreshKey }) {
             <tr key={u.id} style={{ borderTop: "1px solid #F1F1F4", opacity: u.disabled ? 0.55 : 1 }}>
               <td className={td}><button onClick={() => onPick(u.id)} style={{ textAlign: "left" }}><div style={{ fontWeight: 600, textDecoration: "underline" }}>{u.name}</div><div style={{ color: "#6B7280", fontSize: 12 }}>{u.email}</div></button>{u.disabled && <Pill tone="bad">disabled</Pill>}</td>
               {edit?.id === u.id ? <>
-                <td className={td}><select value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value })} style={inputStyle}><option value="user">user</option><option value="admin">admin</option></select></td>
+                <td className={td}><select value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value })} style={inputStyle}><option value="user">user</option><option value="admin">admin</option><option value="key_admin">key admin</option></select></td>
                 <td className={td}><input type="number" min="0" value={edit.credits} onChange={(e) => setEdit({ ...edit, credits: e.target.value })} style={{ ...inputStyle, width: 90 }} /></td>
               </> : <>
-                <td className={td}><Pill tone={u.role === "admin" || u.key_admin ? "info" : "idle"}>{u.role === "admin" ? "admin" : u.key_admin ? "key admin" : "user"}</Pill>{u.id === me && <div style={{ fontSize: 11.5, color: "#6B7280", marginTop: 2 }}>you</div>}</td>
+                <td className={td}><Pill tone={u.role === "admin" || u.key_admin ? "info" : "idle"}>{u.key_admin ? "key admin" : u.role === "admin" ? "admin" : "user"}</Pill>{u.id === me && <div style={{ fontSize: 11.5, color: "#6B7280", marginTop: 2 }}>you</div>}</td>
                 <td className={td}>{u.role === "admin" ? "unlimited" : u.credits}</td>
               </>}
               <td className={td}>{u.provider}</td>
@@ -351,7 +351,7 @@ function Users({ onPick, refreshKey }) {
                     <button disabled={busy} onClick={async () => { if (await run({ op: "user_update", id: u.id, role: edit.role, credits: edit.credits === "" ? undefined : edit.credits, name: edit.name }, () => `${u.email} updated.`)) setEdit(null); }} style={btn(true)}>Save</button>
                     <button onClick={() => setEdit(null)} style={btn(false)}>Cancel</button>
                   </> : <>
-                    <button onClick={() => setEdit({ id: u.id, role: u.role, credits: String(u.credits ?? ""), name: u.name })} style={btn(false)}>Edit</button>
+                    <button onClick={() => setEdit({ id: u.id, role: u.key_admin ? "key_admin" : u.role, credits: String(u.credits ?? ""), name: u.name })} style={btn(false)}>Edit</button>
                     {u.id !== me && <><button disabled={busy} onClick={() => run({ op: "user_update", id: u.id, disabled: !u.disabled }, () => `${u.email} ${u.disabled ? "enabled" : "disabled and signed out"}.`)} style={btn(false)}>{u.disabled ? "Enable" : "Disable"}</button>
                     <button disabled={busy} onClick={() => window.confirm(`Delete the account ${u.email}? Their sessions end and their websites are unlinked. Their activity log is kept. This cannot be undone.`) && run({ op: "user_delete", id: u.id }, (r) => `${u.email} deleted, ${r.unlinked} website(s) unlinked.`)} style={btn(false, true)}>Delete</button></>}
                   </>}

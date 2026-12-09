@@ -92,7 +92,7 @@ export async function GET(req) {
     const day = new Date(Date.now() - 86400000), week = new Date(Date.now() - 7 * 86400000);
     const [users, admins, newWeek, active1, active7, events7, sites] = await Promise.all([
       uc.countDocuments({}),
-      uc.find({}, { projection: { email: 1, role: 1 } }).toArray().then((all) => all.filter((u) => u.role === "admin" || isKeyAdmin(u)).length),
+      uc.find({}, { projection: { email: 1, role: 1, plugin_key_admin: 1, disabled: 1 } }).toArray().then((all) => all.filter((u) => u.role === "admin" || isKeyAdmin(u)).length),
       uc.countDocuments({ createdAt: { $gte: week } }),
       ac.distinct("userId", { at: { $gte: day }, userId: { $ne: null } }), ac.distinct("userId", { at: { $gte: week }, userId: { $ne: null } }),
       ac.countDocuments({ at: { $gte: week } }), siteRows(),
@@ -167,13 +167,15 @@ export async function POST(req) {
     const email = norm(body.email);
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "Enter a valid email." }, 400);
     if (await uc.findOne({ email })) return json({ error: "An account with this email already exists." }, 409);
-    const role = body.role === "admin" ? "admin" : "user";
+    const wantKeyAdmin = body.role === "key_admin";
+    if (wantKeyAdmin && !isKeyAdmin(me)) return json({ error: "Only a key admin can appoint another key admin." }, 403);
+    const role = body.role === "admin" || wantKeyAdmin ? "admin" : "user";
     const credits = Number.isFinite(Number(body.credits)) ? Math.max(0, Math.floor(Number(body.credits))) : DEFAULT_CREDITS;
     const now = new Date();
     const doc = { email, name: String(body.name || "").trim().slice(0, 80) || email.split("@")[0], passwordSalt: null, passwordHash: null, provider: "admin",
-      googleId: null, avatar: null, role, credits, newsletter: false, createdAt: now, updatedAt: now, lastLoginAt: null, created_by: norm(me.email) };
+      googleId: null, avatar: null, role, plugin_key_admin: wantKeyAdmin, credits, newsletter: false, createdAt: now, updatedAt: now, lastLoginAt: null, created_by: norm(me.email) };
     const r = await uc.insertOne(doc);
-    await log(`${email} (${role}, ${credits} credits)`);
+    await log(`${email} (${wantKeyAdmin ? "key admin" : role}, ${credits} credits)`);
     return json({ ok: true, id: String(r.insertedId) });
   }
 
@@ -184,9 +186,18 @@ export async function POST(req) {
     const set = { updatedAt: new Date() };
     const changes = [];
     if (body.name != null) { set.name = String(body.name).trim().slice(0, 80) || u.name; changes.push(`name ${set.name}`); }
-    if (body.role === "user" || body.role === "admin") {
-      if (String(u._id) === String(me._id) && body.role !== "admin") return json({ error: "You cannot remove your own admin role." }, 400);
-      set.role = body.role; changes.push(`role ${body.role}`);
+    if (body.role === "user" || body.role === "admin" || body.role === "key_admin") {
+      const self = String(u._id) === String(me._id);
+      const wantKeyAdmin = body.role === "key_admin";
+      if (self && body.role === "user") return json({ error: "You cannot remove your own admin role." }, 400);
+      // Key admin = admin who can also create, extend and revoke plugin API keys.
+      // Only an existing key admin may grant or take it away.
+      if (wantKeyAdmin !== (u.plugin_key_admin === true)) {
+        if (!isKeyAdmin(me)) return json({ error: "Only a key admin can appoint or remove a key admin." }, 403);
+        if (self && !wantKeyAdmin) return json({ error: "You cannot remove your own key admin access." }, 400);
+        set.plugin_key_admin = wantKeyAdmin;
+      }
+      set.role = wantKeyAdmin ? "admin" : body.role; changes.push(`role ${wantKeyAdmin ? "key admin" : body.role}`);
     }
     if (body.credits != null) {
       if (!Number.isFinite(Number(body.credits))) return json({ error: "Credits must be a number." }, 400);
