@@ -29,6 +29,10 @@
 //   { action: "gtm_list", site_id }      → Tag Manager accounts and containers (read only) + suggested container
 //   { action: "gtm_select", site_id, account_id, container_id | null } → save (or clear) the container, then pull once
 //   { action: "indexing_requested", site_id, ids: [id] }                  → mark Request Indexing rows as requested in Search Console
+//   { action: "shortlist_suggestion", site_id, id, decision: "accept"|"dismiss", keywords?: [kw], prompt_ids?: [id] }
+//                                        → accept (optionally only the picked keywords and prompts) or dismiss one
+//                                          Stage 07 shortlist suggestion. Accepted ones are applied by the engine at
+//                                          the start of next month, before that month's first AI run (paid data is monthly).
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
@@ -59,7 +63,8 @@ const LOGGED = { check: "checked a website", link: "linked a website", add_url: 
   bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
   indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
-  clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity" };
+  clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity",
+  shortlist_suggestion: "decided a shortlist suggestion" };
 
 export async function POST(req) {
   const user = await sessionUser(req);
@@ -74,6 +79,7 @@ export async function POST(req) {
     const extra = body.action === "decide" ? ` ${body.decision}` : body.action === "csv_import" ? ` (${body.engine})` : body.action === "bing_submit" ? ` (${Array.isArray(body.urls) ? body.urls.length : 0} URLs)` : body.action === "indexing_requested" ? ` (${Array.isArray(body.ids) ? body.ids.length : 0} URLs)` : body.action === "shortlist_edit" ? ` (+${(body.add || []).length} / -${(body.remove || []).length})` : body.action === "prompts_edit" ? ` (+${(body.add || []).length} / -${(body.remove_ids || []).length})`
       : body.action === "keyword_edit" ? ` ("${String(body.from || "").slice(0, 60)}" to "${String(body.to || "").slice(0, 60)}")`
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
+      : body.action === "shortlist_suggestion" ? ` ${body.decision === "accept" ? "accepted" : body.decision === "dismiss" ? "dismissed" : String(body.decision || "").slice(0, 20)}${body.decision === "accept" && (Array.isArray(body.keywords) || Array.isArray(body.prompt_ids)) ? ` (${Array.isArray(body.keywords) ? body.keywords.length : "all"} keywords, ${Array.isArray(body.prompt_ids) ? body.prompt_ids.length : "all"} prompts)` : ""}`
       : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
       : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
@@ -179,6 +185,38 @@ async function handle(req, user, body) {
       const r = await submitBingUrls(found.site, urls, { reason: "manual" });
       return r.ok ? json({ ok: true, ...r }) : json({ error: r.error }, 409);
     }
+  }
+  if (action === "shortlist_suggestion") {
+    const decision = String(body.decision || "");
+    if (!["accept", "dismiss"].includes(decision)) return json({ error: "Choose accept or dismiss." }, 400);
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    let _id;
+    try { _id = new ObjectId(String(body.id)); } catch { return json({ error: "Suggestion not found." }, 404); }
+    const col = await veCol(VE.shortlistSuggestions);
+    const by = `app:${String(user.email || "").toLowerCase()}`;
+    const sug = await col.findOne({ _id, site_id: found.site.site_id });
+    if (!sug) return json({ error: "Suggestion not found." }, 404);
+    if (decision === "dismiss") {
+      // An accepted suggestion can still be dismissed until the engine applies it.
+      const r = await col.updateOne({ _id, status: { $in: ["suggested", "accepted"] } }, { $set: { status: "dismissed", dismissed_at: new Date(), dismissed_by: by } });
+      if (!r.matchedCount) return json({ error: `This suggestion is already ${sug.status}.` }, 409);
+      return json({ ok: true, status: "dismissed" });
+    }
+    const pick = (arr, allowed, keyOf) => (Array.isArray(allowed) ? (() => { const set = new Set(allowed.slice(0, 200).map((x) => String(x).trim().toLowerCase())); return arr.filter((x) => set.has(String(keyOf(x) ?? "").trim().toLowerCase())); })() : arr);
+    const addAll = Array.isArray(sug.add_keywords) ? sug.add_keywords : [];
+    const dropAll = Array.isArray(sug.drop_prompts) ? sug.drop_prompts : [];
+    const add = pick(addAll, body.keywords, (x) => x.keyword);
+    const drop = pick(dropAll, body.prompt_ids, (x) => x.prompt_id);
+    if (!add.length && !drop.length) return json({ error: "Pick at least one keyword or prompt to accept." }, 400);
+    const r = await col.updateOne({ _id, status: "suggested" }, { $set: {
+      status: "accepted", accepted_at: new Date(), accepted_by: by, add_keywords: add, drop_prompts: drop,
+      // The full lists as suggested, kept so the record shows what was left out.
+      suggested_add_keywords: addAll, suggested_drop_prompts: dropAll,
+    } });
+    if (!r.matchedCount) return json({ error: `This suggestion is already ${sug.status}.` }, 409);
+    return json({ ok: true, status: "accepted", keywords: add.length, prompts: drop.length });
   }
   if (action === "indexing_requested") {
     const found = await getVisibleSite(user, String(body.site_id || ""));

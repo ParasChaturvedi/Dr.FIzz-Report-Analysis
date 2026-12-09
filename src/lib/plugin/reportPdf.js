@@ -67,6 +67,31 @@ export function delta(cur, prev, field, { rate = false, lowerIsBetter = false } 
   return `${d > 0 ? "+" : ""}${d}${rate ? " pts" : ""} (${better ? "better" : "worse"})`;
 }
 
+// Stage 07 deltas as stored by the engine: {metric, current, previous, change, change_pct, period_previous, better, reason_if_null}.
+const M_NAMES = { seo_score: "SEO score", geo_score: "GEO score", gsc_clicks: "Search Console clicks", gsc_impressions: "Search Console impressions",
+  gsc_ctr: "Search Console CTR", gsc_avg_position: "Search Console average position", gsc_position: "Search Console position",
+  rank_avg: "Average rank (rank checker)", rank_top3: "Keywords in the top 3", rank_top10: "Keywords in the top 10", rank: "Rank (rank checker)",
+  citation_rate: "Cited by AI", mention_rate: "Named by AI", share_of_voice: "Share of voice" };
+const mRate = (m) => ["gsc_ctr", "citation_rate", "mention_rate", "share_of_voice"].includes(m) || String(m).startsWith("sov.");
+export const metricLabel = (m) => (String(m).startsWith("sov.") ? `Share of voice, ${m.slice(4)}` : M_NAMES[m] || String(m));
+export const metricValue = (m, v) => (v == null ? "no data" : mRate(m) ? `${Math.round(v * 1000) / 10}%` : typeof v === "number" ? String(Math.round(v * 100) / 100) : String(v));
+const periodLabel = (p) => (!p ? "" : /^\d{4}-\d{2}$/.test(String(p)) ? monthName(p) || String(p) : String(p));
+export function deltaText(x) {
+  if (!x) return "not available";
+  if (x.change == null) return `not available${x.reason_if_null ? `: ${x.reason_if_null}` : ""}`;
+  if (x.change === 0) return "no change";
+  const good = x.better === "lower" ? x.change < 0 : x.change > 0;
+  const ch = mRate(x.metric) ? `${x.change > 0 ? "+" : ""}${Math.round(x.change * 1000) / 10} pts` : `${x.change > 0 ? "+" : ""}${Math.round(x.change * 100) / 100}`;
+  const rel = x.change_pct != null && !mRate(x.metric) ? ` (${x.change_pct > 0 ? "+" : ""}${x.change_pct}%)` : "";
+  return `${x.change > 0 ? "up" : "down"} ${ch}${rel}, ${good ? "better" : "worse"}${x.previous != null ? `; was ${metricValue(x.metric, x.previous)}${x.period_previous ? ` (${periodLabel(x.period_previous)})` : ""}` : ""}`;
+}
+const FIELD_LABEL = { seo_title: "SEO title", seo_description: "Meta description" };
+function verdictText(p) {
+  if (!p) return "not worked out";
+  const ms = (p.metrics || []).map((m) => `${metricLabel(m.metric)} ${m.before == null || m.after == null ? `not available (${m.reason_if_null || "no value on one side"})` : `${metricValue(m.metric, m.before)} to ${metricValue(m.metric, m.after)}${m.direction ? ` (${m.direction === "flat" ? "within noise" : m.direction})` : ""}`}`);
+  return [p.verdict || "not available", p.reason_if_null || "", ...ms].filter(Boolean).join(". ");
+}
+
 const evText = (v) => {
   if (Array.isArray(v)) return v.slice(0, 8).map((x) => (x && typeof x === "object" ? x.keyword || x.prompt || x.url || JSON.stringify(x) : String(x))).join("; ") + (v.length > 8 ? ` and ${v.length - 8} more` : "");
   if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${x && typeof x === "object" ? JSON.stringify(x) : x}`).join(", ");
@@ -227,6 +252,53 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     table(["Week", "SEO", "GEO", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"],
       weeks.slice(0, 12).map((w) => [fmtDate(w.week_start), num(w.seo_score), num(w.geo_score), pct(w.citation_rate), pct(w.mention_rate), pct(w.share_of_voice), num(w.avg_rank), num(w.gsc_clicks), num(w.ai_referral_sessions)]),
       [1.6, 0.8, 0.8, 1, 1, 1.2, 1, 1, 1]);
+  }
+
+  // ---------- Stage 07: deltas, verdicts, timeline (stored on the latest weekly report by the engine) ----------
+  const s7 = d.measure?.stage07 || null;
+  if (s7 && cur) {
+    heading("What changed");
+    if (s7.measure_errors?.length) para(`Some comparisons failed this week and are missing: ${s7.measure_errors.join(", ")}.`, { size: 9, color: MUTED });
+    const dl = s7.deltas;
+    if (!dl) empty(s7.note || "No deltas for this week.");
+    else {
+      const base = new Map((dl.vs_baseline || []).map((x) => [x.metric, x]));
+      const last = dl.vs_last_week || [];
+      const metrics = [...last.map((x) => x.metric), ...(dl.vs_baseline || []).map((x) => x.metric).filter((m) => !last.some((x) => x.metric === m))];
+      const byLast = new Map(last.map((x) => [x.metric, x]));
+      table(["Measure", "Now", "Vs last week (AI: vs last month)", "Vs baseline"], metrics.map((m) => {
+        const a = byLast.get(m), b = base.get(m), c = a || b;
+        return [`${metricLabel(m)}${c?.cadence === "monthly" ? " (monthly)" : ""}`, `${metricValue(m, c?.current)}${c?.period_current ? `, ${periodLabel(c.period_current)}` : ""}`, deltaText(a), deltaText(b)];
+      }), [2.2, 1.4, 2.6, 2.6]);
+      para(`${dl.baseline ? `Baseline: ${periodLabel(dl.baseline.period) || "unknown month"}${dl.baseline.complete ? ", frozen" : ", not complete yet"}. ` : "No baseline frozen yet. "}${dl.method || ""} Paid AI metrics are monthly, so they are compared month with month, never week with week.`, { size: 8.5, color: MUTED });
+    }
+
+    heading("Did the changes work?");
+    const vs = s7.change_verdicts || [];
+    if (!vs.length) empty("No applied changes to judge yet.");
+    else {
+      table(["Change", "Search (4 weeks after)", "AI answers (month after)"], vs.slice(0, 40).map((v) => [
+        `${FIELD_LABEL[v.field] || v.field || "field"} on ${v.url || "unknown page"}, applied ${fmtDate(v.applied_at)}${v.rolled_back_at ? `, rolled back ${fmtDate(v.rolled_back_at)}` : ""}`,
+        verdictText(v.search), verdictText(v.ai),
+      ]), [2.4, 2.6, 2.4]);
+      if (vs.length > 40) para(`${vs.length - 40} more changes are on the My Website page.`, { size: 9, color: MUTED });
+      para(s7.verdict_note || vs[0]?.note || "This is correlation, not proof that the change caused it.", { style: "bold", size: 9.5 });
+      if (vs[0]?.method) para(vs[0].method, { size: 8.5, color: MUTED });
+    }
+
+    heading("Timeline");
+    const tl = s7.timeline || [];
+    if (!tl.length) empty("No timeline yet.");
+    else {
+      const count = (t) => tl.filter((e) => e.type === t).length;
+      para(`Last ${count("weekly_report")} weekly reports: ${count("change_applied")} changes applied, ${count("change_rolled_back")} rolled back, ${count("ai_pass")} AI answer passes, ${count("baseline_frozen")} baselines frozen, ${count("ruleset_changed")} ruleset changes.`, { size: 9.5 });
+      const ev = tl.filter((e) => e.type !== "weekly_report").sort((a, b) => new Date(b.at) - new Date(a.at)).slice(0, 25);
+      const evLine = (e) => e.type === "change_applied" || e.type === "change_rolled_back" ? `${e.type === "change_applied" ? "Applied" : "Rolled back"}: ${FIELD_LABEL[e.field] || e.field || "field"} on ${e.url || "unknown page"}`
+        : e.type === "ai_pass" ? `AI pass ${e.pass} of ${periodLabel(e.period)}: ${e.runs} runs on ${(e.engines || []).join(", ")}`
+        : e.type === "baseline_frozen" ? `Baseline frozen: ${periodLabel(e.period)}, keyword set v${e.keyword_set_version ?? "?"}, prompt set v${e.prompt_set_version ?? "?"}`
+        : e.type === "ruleset_changed" ? `Ruleset changed from ${e.from || "none"} to ${e.to || "none"}` : e.type;
+      if (ev.length) table(["Date", "Event"], ev.map((e) => [fmtDate(e.at), evLine(e)]), [1, 5]);
+    }
   }
 
   // ---------- recommendations by family ----------

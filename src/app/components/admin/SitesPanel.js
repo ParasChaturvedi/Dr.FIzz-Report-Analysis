@@ -1252,6 +1252,327 @@ function GeoTab({ d, siteId, act, reload }) {
   );
 }
 
+/* ---------------- Stage 07 Measure: deltas, CTR buckets, per target, timeline, verdicts, shortlist feedback ---------------- */
+// Every number here was worked out by the engine and stored on the weekly report (measure_targets.py);
+// nothing is computed in the browser except formatting. A missing side shows the engine's reason.
+const METRIC_NAMES = { seo_score: "SEO score", geo_score: "GEO score", gsc_clicks: "Search Console clicks", gsc_impressions: "Search Console impressions",
+  gsc_ctr: "Search Console CTR", gsc_avg_position: "Search Console average position", gsc_position: "Search Console position",
+  rank_avg: "Average rank (rank checker)", rank_top3: "Keywords in the top 3", rank_top10: "Keywords in the top 10", rank: "Rank (rank checker)",
+  citation_rate: "Cited by AI", mention_rate: "Named by AI", share_of_voice: "Share of voice" };
+const RATE_METRICS = new Set(["gsc_ctr", "citation_rate", "mention_rate", "share_of_voice"]);
+const isRate = (m) => RATE_METRICS.has(m) || String(m).startsWith("sov.");
+const metricName = (m) => (String(m).startsWith("sov.") ? `Share of voice, ${ENGINE_NAMES[m.slice(4)] || m.slice(4)}` : METRIC_NAMES[m] || m);
+const round2 = (v) => Math.round(v * 100) / 100;
+const fmtMetric = (m, v) => (v == null ? null : isRate(m) ? `${Math.round(v * 1000) / 10}%` : typeof v === "number" ? String(round2(v)) : String(v));
+const periodText = (p) => (!p ? "" : /^\d{4}-\d{2}$/.test(String(p)) ? monthLabel(p) : String(p));
+
+function DeltaCell({ x, small = false }) {
+  const fs = small ? 12 : 13;
+  if (!x) return <span style={{ color: "#9CA3AF", fontSize: fs }}>not available</span>;
+  if (x.change == null) return <span style={{ color: "#9CA3AF", fontSize: fs }}>not available{x.reason_if_null ? `: ${x.reason_if_null}` : ""}</span>;
+  if (x.change === 0) return <span style={{ color: "#6B7280", fontSize: fs }}>no change</span>;
+  const good = x.better === "lower" ? x.change < 0 : x.change > 0;
+  const ch = isRate(x.metric) ? `${x.change > 0 ? "+" : ""}${Math.round(x.change * 1000) / 10} pts` : `${x.change > 0 ? "+" : ""}${round2(x.change)}`;
+  return (
+    <span style={{ fontSize: fs }}>
+      <span style={{ color: good ? "#166534" : "#B91C1C", fontWeight: 600 }} aria-label={good ? "better" : "worse"}>{x.change > 0 ? "↑" : "↓"} {ch}</span>
+      {x.change_pct != null && !isRate(x.metric) ? <span style={{ color: "#6B7280" }}> ({x.change_pct > 0 ? "+" : ""}{x.change_pct}%)</span> : null}
+      <span style={{ color: "#9CA3AF" }}> {good ? "better" : "worse"}</span>
+      {x.previous != null ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>from {fmtMetric(x.metric, x.previous)}{x.period_previous ? `, ${periodText(x.period_previous)}` : ""}</div> : null}
+    </span>
+  );
+}
+
+function DeltasTable({ deltas }) {
+  if (!deltas) return null;
+  const last = deltas.vs_last_week || [];
+  const base = new Map((deltas.vs_baseline || []).map((x) => [x.metric, x]));
+  const metrics = [...last.map((x) => x.metric), ...(deltas.vs_baseline || []).map((x) => x.metric).filter((m) => !last.some((x) => x.metric === m))];
+  const byLast = new Map(last.map((x) => [x.metric, x]));
+  return (<>
+    <Table head={["Measure", "Now", "Vs last week (AI: vs last month)", "Vs baseline"]} rows={metrics.map((m) => {
+      const a = byLast.get(m), b = base.get(m), cur = a || b;
+      return (
+        <tr key={m} style={{ borderTop: "1px solid #F1F1F4" }}>
+          <td className={td}>{metricName(m)}<div style={{ fontSize: 11, color: "#9CA3AF" }}>{cur?.cadence === "monthly" ? "monthly (paid AI runs)" : "weekly (free data)"}</div></td>
+          <td className={td}>{fmtMetric(m, cur?.current) ?? grey("no data")}{cur?.period_current ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{periodText(cur.period_current)}</div> : null}</td>
+          <td className={td} style={{ maxWidth: 300 }}><DeltaCell x={a} /></td>
+          <td className={td} style={{ maxWidth: 300 }}><DeltaCell x={b} /></td>
+        </tr>
+      );
+    })} />
+    <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 4 }}>
+      {deltas.baseline ? `Baseline: ${periodText(deltas.baseline.period) || "unknown month"}${deltas.baseline.complete ? ", frozen" : ", not complete yet"}, keyword set v${deltas.baseline.keyword_set_version ?? "?"}, prompt set v${deltas.baseline.prompt_set_version ?? "?"}${deltas.baseline.search_week ? `; search numbers from the week of ${date(deltas.baseline.search_week)}` : ""}. ` : "No baseline frozen yet. "}
+      {deltas.method || ""}
+    </div>
+  </>);
+}
+
+function CtrBuckets({ cb }) {
+  const [kind, setKind] = useState("queries");
+  const [side, setSide] = useState("vs_last_week");
+  if (!cb) return null;
+  const s = cb[kind]?.[side];
+  return (<>
+    <div className="flex flex-wrap gap-2 items-center" style={{ marginBottom: 6 }}>
+      <select value={kind} onChange={(e) => setKind(e.target.value)} style={inputStyle} aria-label="Queries or pages"><option value="queries">Queries</option><option value="pages">Pages</option></select>
+      <select value={side} onChange={(e) => setSide(e.target.value)} style={inputStyle} aria-label="Compared with"><option value="vs_last_week">Vs last week</option><option value="vs_baseline">Vs baseline</option></select>
+      {s?.period_current ? <span style={{ fontSize: 12, color: "#6B7280" }}>Search Console pull of {date(s.period_current)} against {date(s.period_previous)}</span> : null}
+    </div>
+    {!s || !s.buckets?.length ? <Empty title="No CTR comparison" why={s?.reason_if_null || "No rows sit in the same position bucket on both sides."} /> : (
+      <Table head={["Position bucket", "Rows", "CTR now", "CTR before", "Change", "Clicks (now, before)", "Impressions (now, before)"]} rows={s.buckets.map((b) => (
+        <tr key={b.bucket} style={{ borderTop: "1px solid #F1F1F4" }}>
+          <td className={td}>{b.bucket}</td><td className={td}>{b.rows}</td>
+          <td className={td}>{fmtMetric("gsc_ctr", b.ctr_current) ?? grey("no data")}</td><td className={td}>{fmtMetric("gsc_ctr", b.ctr_previous) ?? grey("no data")}</td>
+          <td className={td}><DeltaCell x={{ metric: "gsc_ctr", change: b.change, better: "higher", reason_if_null: "no impressions on one side" }} /></td>
+          <td className={td}>{b.clicks_current}, {b.clicks_previous}</td><td className={td}>{b.impressions_current}, {b.impressions_previous}</td>
+        </tr>
+      ))} />
+    )}
+    {s && s.reason_if_null == null && (
+      <div style={{ fontSize: 12, color: "#6B7280", marginTop: 6 }}>
+        {s.moved_count ? `${s.moved_count} ${kind === "queries" ? "queries" : "pages"} changed bucket, so their CTR is not compared: ${(s.moved || []).slice(0, 8).map((m) => `${m.key} (${m.label})`).join("; ")}${s.moved_count > 8 ? ` and ${s.moved_count - 8} more` : ""}. ` : "No row changed bucket. "}
+        {s.new_rows ? `${s.new_rows} new this time. ` : ""}{s.gone_rows ? `${s.gone_rows} no longer in the data.` : ""}
+      </div>
+    )}
+    {cb.method && <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 4 }}>{cb.method}</div>}
+  </>);
+}
+
+function KofN({ c, label }) {
+  if (!c) return grey("no prompt");
+  if (!c.runs) return grey("no answered run");
+  const pe = Object.entries(c.per_engine || {});
+  return (<div>{c[label]}{pe.length ? <div style={{ fontSize: 11, color: "#9CA3AF" }}>{pe.map(([e, v]) => `${ENGINE_NAMES[e] || e} ${v[label] || "0 of 0"}`).join(", ")}</div> : null}</div>);
+}
+
+function TargetMetricsTable({ rows, note }) {
+  const [kind, setKind] = useState("all");
+  if (!rows?.length) return <Empty title="No per target numbers yet" why={note || "They are worked out with the weekly report once targets are set."} />;
+  const shown = rows.filter((x) => kind === "all" || x.kind === kind);
+  const why = (x, k) => grey(x.reasons_if_null?.[k] || "not available");
+  return (<>
+    <div style={{ marginBottom: 6 }}>
+      <select value={kind} onChange={(e) => setKind(e.target.value)} style={inputStyle} aria-label="Which targets">
+        <option value="all">Keywords and prompts ({rows.length})</option><option value="keyword">Keywords only</option><option value="prompt">Prompts only</option>
+      </select>
+    </div>
+    <Table head={["Keyword or prompt", "Target page", "Cited by AI (month)", "Named by AI (month)", "Rank", "Bing rank (monthly)", "Search Console", "AI referral sessions", "CTR vs last week", "Vs baseline"]} rows={shown.map((x) => (
+      <tr key={x.id} style={{ borderTop: "1px solid #F1F1F4" }}>
+        <td className={td} style={{ maxWidth: 280 }}><div style={{ fontSize: 11, color: "#9CA3AF", textTransform: "uppercase", letterSpacing: 0.3 }}>{x.kind === "prompt" ? "Prompt" : "Keyword"}{x.location ? `, ${x.location}` : ""}</div>{x.text || x.key}</td>
+        <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{x.target_url ? <a href={x.target_url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{x.target_url}</a> : <span style={{ color: "#92400E" }}>No page yet</span>}</td>
+        <td className={td}>{x.citations ? <KofN c={x.citations} label="cited_label" /> : why(x, "citations")}</td>
+        <td className={td}>{x.mentions ? <KofN c={x.mentions} label="mentioned_label" /> : why(x, "citations")}</td>
+        <td className={td}>{x.rank ? (x.rank.error ? grey(`No rank: ${x.rank.error}`) : x.rank.rank != null ? <><b>#{x.rank.rank}</b><div style={{ fontSize: 11, color: "#9CA3AF" }}>rank checker, {when(x.rank.checked_at)}</div></> : grey("not in the pages checked")) : why(x, "rank")}</td>
+        <td className={td}>{x.bing_rank ? (x.bing_rank.error ? grey(`No rank: ${x.bing_rank.error}`) : x.bing_rank.rank != null ? <><b>#{x.bing_rank.rank}</b><div style={{ fontSize: 11, color: "#9CA3AF" }}>{periodText(x.bing_rank.month)}</div></> : grey("not found")) : why(x, "bing_rank")}</td>
+        <td className={td} style={{ fontSize: 12.5 }}>{x.gsc ? <>{x.gsc.clicks ?? 0} clicks, {x.gsc.impressions ?? 0} impr.<div>CTR {fmtMetric("gsc_ctr", x.gsc.ctr) ?? "no data"}, position {x.gsc.position != null ? round2(x.gsc.position) : "no data"}{x.gsc.bucket ? ` (bucket ${x.gsc.bucket})` : ""}</div></> : why(x, "gsc")}</td>
+        <td className={td}>{x.ai_referral_sessions != null ? x.ai_referral_sessions : why(x, "ai_referral_sessions")}</td>
+        <td className={td} style={{ maxWidth: 220 }}><DeltaCell x={x.ctr_vs_last_week} small /></td>
+        <td className={td} style={{ minWidth: 240, maxWidth: 340 }}>{(x.deltas_vs_baseline || []).map((dl) => (
+          <div key={dl.metric} style={{ fontSize: 12 }}><span style={{ color: "#6B7280" }}>{metricName(dl.metric)}: </span><DeltaCell x={dl} small /></div>
+        ))}</td>
+      </tr>
+    ))} />
+  </>);
+}
+
+const EVENT_NAMES = { weekly_report: "Weekly report", change_applied: "Change applied", change_rolled_back: "Change rolled back", ai_pass: "AI answer pass", baseline_frozen: "Baseline frozen", ruleset_changed: "Ruleset changed" };
+const EVENT_COLORS = { weekly_report: "#9CA3AF", change_applied: "#16A34A", change_rolled_back: "#B91C1C", ai_pass: "#2563EB", baseline_frozen: RUST, ruleset_changed: "#7C3AED" };
+const FIELD_NAMES = { seo_title: "SEO title", seo_description: "Meta description" };
+function eventText(e) {
+  if (e.type === "weekly_report") return `SEO ${e.seo_score ?? "no data"}, GEO ${e.geo_score ?? "no data"}, clicks ${e.gsc_clicks ?? "no data"}, cited ${fmtMetric("citation_rate", e.citation_rate) ?? "no data"}, named ${fmtMetric("mention_rate", e.mention_rate) ?? "no data"}${e.ai_period ? ` (AI runs of ${periodText(e.ai_period)})` : ""}${e.changes_in_week ? `, ${e.changes_in_week} ${e.changes_in_week === 1 ? "change" : "changes"} that week` : ""}`;
+  if (e.type === "change_applied" || e.type === "change_rolled_back") return `${FIELD_NAMES[e.field] || e.field || "field"} on ${e.url || "unknown page"}`;
+  if (e.type === "ai_pass") return `Pass ${e.pass} of ${periodText(e.period)}: ${e.runs} runs on ${(e.engines || []).map((k) => ENGINE_NAMES[k] || k).join(", ")}`;
+  if (e.type === "baseline_frozen") return `${periodText(e.period) || "Baseline"}, keyword set v${e.keyword_set_version ?? "?"}, prompt set v${e.prompt_set_version ?? "?"}`;
+  if (e.type === "ruleset_changed") return `from ${e.from || "none"} to ${e.to || "none"}`;
+  return "";
+}
+
+// SEO and GEO scores by week, with a marker on every applied (green) or rolled back (red) change. No chart library.
+function TimelineChart({ events }) {
+  const weeks = events.filter((e) => e.type === "weekly_report" && e.at);
+  const marks = events.filter((e) => (e.type === "change_applied" || e.type === "change_rolled_back") && e.at);
+  if (weeks.length < 2) return null;
+  const W = 640, Hh = 150, P = 28;
+  const t0 = new Date(weeks[0].at).getTime(), t1 = Math.max(new Date(weeks[weeks.length - 1].at).getTime(), ...marks.map((m) => new Date(m.at).getTime()));
+  const x = (t) => P + ((new Date(t).getTime() - t0) / Math.max(1, t1 - t0)) * (W - 2 * P);
+  const yv = (v) => Hh - P - (v / 100) * (Hh - 2 * P);
+  const line = (k) => weeks.filter((w) => typeof w[k] === "number").map((w) => `${x(w.at).toFixed(1)},${yv(w[k]).toFixed(1)}`).join(" ");
+  return (
+    <div className="rounded-xl p-3" style={{ background: "#fff", border: "1px solid #ECECEF", overflowX: "auto" }}>
+      <svg viewBox={`0 0 ${W} ${Hh}`} width="100%" style={{ maxWidth: W, minWidth: 420 }} role="img" aria-label="SEO and GEO scores by week with change markers">
+        {[0, 50, 100].map((v) => <g key={v}><line x1={P} x2={W - P} y1={yv(v)} y2={yv(v)} stroke="#F1F1F4" /><text x={4} y={yv(v) + 4} fontSize="10" fill="#9CA3AF">{v}</text></g>)}
+        {marks.map((m, i) => <line key={i} x1={x(m.at)} x2={x(m.at)} y1={P - 8} y2={Hh - P} stroke={EVENT_COLORS[m.type]} strokeDasharray="3 3"><title>{`${EVENT_NAMES[m.type]} ${date(m.at)}: ${eventText(m)}`}</title></line>)}
+        <polyline points={line("seo_score")} fill="none" stroke="#111" strokeWidth="2" />
+        <polyline points={line("geo_score")} fill="none" stroke={RUST} strokeWidth="2" />
+        {weeks.map((w, i) => <g key={i}>{typeof w.seo_score === "number" && <circle cx={x(w.at)} cy={yv(w.seo_score)} r="2.5" fill="#111"><title>{`Week of ${date(w.at)}: SEO ${w.seo_score}`}</title></circle>}
+          {typeof w.geo_score === "number" && <circle cx={x(w.at)} cy={yv(w.geo_score)} r="2.5" fill={RUST}><title>{`Week of ${date(w.at)}: GEO ${w.geo_score}`}</title></circle>}</g>)}
+        <text x={P} y={Hh - 8} fontSize="10" fill="#9CA3AF">{date(weeks[0].at)}</text>
+        <text x={W - P} y={Hh - 8} fontSize="10" fill="#9CA3AF" textAnchor="end">{date(new Date(t1))}</text>
+      </svg>
+      <div style={{ fontSize: 11.5, color: "#6B7280" }}><span style={{ color: "#111", fontWeight: 600 }}>SEO</span> and <span style={{ color: RUST, fontWeight: 600 }}>GEO</span> score by week. Dashed lines: <span style={{ color: "#16A34A" }}>change applied</span>, <span style={{ color: "#B91C1C" }}>change rolled back</span>.</div>
+    </div>
+  );
+}
+
+function TimelineList({ events }) {
+  const [all, setAll] = useState(false);
+  const list = [...events].sort((a, b) => new Date(b.at) - new Date(a.at));
+  const shown = all ? list : list.slice(0, 25);
+  return (
+    <div className="rounded-xl p-3 mt-2" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <ol style={{ listStyle: "none", margin: 0, padding: 0 }}>
+        {shown.map((e, i) => (
+          <li key={i} className="flex gap-3" style={{ padding: "6px 0", borderTop: i ? "1px solid #F6F6F8" : "none", fontSize: 13 }}>
+            <span style={{ width: 9, height: 9, borderRadius: 9, background: EVENT_COLORS[e.type] || "#D1D5DB", marginTop: 5, flex: "0 0 auto" }} />
+            <span style={{ width: 96, flex: "0 0 auto", color: "#6B7280" }}>{date(e.at)}</span>
+            <span><b style={{ fontWeight: 600 }}>{EVENT_NAMES[e.type] || e.type}</b> <span style={{ color: "#4B5563", wordBreak: "break-word" }}>{eventText(e)}</span></span>
+          </li>
+        ))}
+      </ol>
+      {list.length > 25 && <button onClick={() => setAll(!all)} style={{ fontSize: 12.5, fontWeight: 600, color: RUST, marginTop: 6 }}>{all ? "Show fewer" : `Show all ${list.length} events`}</button>}
+    </div>
+  );
+}
+
+const VERDICT_TONE = (v) => (v === "improved" ? "ok" : v === "worse" ? "bad" : v && v.startsWith("too early") ? "warn" : "idle");
+function VerdictPart({ p, title }) {
+  if (!p) return grey("not worked out");
+  return (
+    <div>
+      <div style={{ fontSize: 11, color: "#9CA3AF" }}>{title}</div>
+      {p.verdict ? <Pill tone={VERDICT_TONE(p.verdict)}>{p.verdict}</Pill> : grey("not available")}
+      {p.reason_if_null ? <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 2 }}>{p.reason_if_null}</div> : null}
+      {(p.metrics || []).map((m) => (
+        <div key={m.metric} style={{ fontSize: 12, color: "#4B5563", marginTop: 2 }}>
+          {metricName(m.metric)}: {m.before == null || m.after == null ? grey(m.reason_if_null || "no value on one side")
+            : <>{fmtMetric(m.metric, m.before)} to {fmtMetric(m.metric, m.after)}{m.direction ? <span style={{ color: m.direction === "better" ? "#166534" : m.direction === "worse" ? "#B91C1C" : "#6B7280" }}> ({m.direction === "flat" ? "within noise" : m.direction})</span> : null}{m.reason_if_null ? grey(` (${m.reason_if_null})`) : null}</>}
+        </div>
+      ))}
+      {p.period_before && p.period_after ? <div style={{ fontSize: 11, color: "#9CA3AF", marginTop: 2 }}>{periodText(p.period_before)} against {periodText(p.period_after)}</div> : null}
+      {p.window_before?.length ? <div style={{ fontSize: 11, color: "#9CA3AF", marginTop: 2 }}>{p.window_before.length} weeks before against {p.window_after?.length || 0} after{p.search_console_after ? `; Search Console from the 28 day window of the week of ${date(p.search_console_after)}` : ""}</div> : null}
+    </div>
+  );
+}
+
+function VerdictsTable({ items, note }) {
+  if (!items?.length) return <Empty title="No changes to judge yet" why="A verdict appears for every change applied from WordPress. The search part needs 4 weekly reports after the change; the AI part needs one full month of AI runs after it." />;
+  return (<>
+    <Table head={["Change", "Search (4 weeks after)", "AI answers (month after)"]} rows={items.map((v) => (
+      <tr key={v.change_id} style={{ borderTop: "1px solid #F1F1F4" }}>
+        <td className={td} style={{ maxWidth: 300, wordBreak: "break-all" }}>
+          <div style={{ wordBreak: "normal", fontWeight: 600 }}>{FIELD_NAMES[v.field] || v.field}</div>
+          {v.url ? <a href={v.url} target="_blank" rel="noopener noreferrer" style={{ color: "#111" }}>{v.url}</a> : grey("unknown page")}
+          <div style={{ fontSize: 11.5, color: "#6B7280", wordBreak: "normal" }}>Applied {date(v.applied_at)}{v.rolled_back_at ? `, rolled back ${date(v.rolled_back_at)}` : ""}</div>
+        </td>
+        <td className={td} style={{ minWidth: 220 }}><VerdictPart p={v.search} title="Search Console and rank checker" /></td>
+        <td className={td} style={{ minWidth: 220 }}><VerdictPart p={v.ai} title="Cited and named by AI" /></td>
+      </tr>
+    ))} />
+    <div style={{ fontSize: 12, color: "#92400E", marginTop: 6 }}>{note || items[0]?.note || "This is correlation, not proof that the change caused it."}</div>
+    {items[0]?.method && <div style={{ fontSize: 11.5, color: "#9CA3AF", marginTop: 2 }}>{items[0].method}</div>}
+  </>);
+}
+
+const SUG_STATUS = { suggested: ["warn", "Waiting for your decision"], accepted: ["ok", "Accepted, queued"], applied: ["ok", "Applied"], dismissed: ["idle", "Dismissed"], superseded: ["idle", "Replaced by a newer suggestion"] };
+function SuggestionCard({ s, siteId, act, reload, canEdit, applyAt, autoFeedback }) {
+  const [off, setOff] = useState(() => new Set());
+  const [working, setWorking] = useState(false);
+  const [msg, setMsg] = useState("");
+  const kws = s.add_keywords || [], drops = s.drop_prompts || [];
+  const toggle = (k) => setOff((o) => { const n = new Set(o); if (n.has(k)) n.delete(k); else n.add(k); return n; });
+  const open = s.status === "suggested";
+  const decide = async (decision) => {
+    if (decision === "dismiss" && !window.confirm("Dismiss this suggestion? Nothing in the shortlist changes.")) return;
+    setWorking(true); setMsg("");
+    try {
+      const payload = { action: "shortlist_suggestion", site_id: siteId, id: s.id, decision };
+      if (decision === "accept") { payload.keywords = kws.filter((k) => !off.has(`k:${k.keyword}`)).map((k) => k.keyword); payload.prompt_ids = drops.filter((p) => !off.has(`p:${p.prompt_id}`)).map((p) => p.prompt_id); }
+      const r = await act(payload);
+      setMsg(decision === "accept" ? `Accepted ${r.keywords} ${r.keywords === 1 ? "keyword" : "keywords"} and ${r.prompts} ${r.prompts === 1 ? "prompt" : "prompts"} to drop. Queued: applied at the start of a month, before its first AI run.` : "Dismissed.");
+      reload();
+    } catch (e) { setMsg(e.message); }
+    setWorking(false);
+  };
+  const [tone, label] = SUG_STATUS[s.status] || ["idle", s.status];
+  const nothing = !kws.length && !drops.length;
+  return (
+    <div className="rounded-xl p-4 mt-2" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
+      <div className="flex flex-wrap items-center gap-2">
+        <div style={{ fontWeight: 700, fontSize: 14.5, color: "#111" }}>{periodText(s.period) || monthLabel(s.month_start) || "Suggestion"}</div>
+        <Pill tone={tone}>{label}</Pill>
+        <span style={{ fontSize: 11.5, color: "#9CA3AF" }}>updated {when(s.updated_at)}</span>
+      </div>
+      {s.reason && <div style={{ fontSize: 12.5, color: "#4B5563", marginTop: 4 }}>{s.reason}</div>}
+      {s.notes?.length > 0 && <div style={{ fontSize: 12, color: "#6B7280", marginTop: 2 }}>Note: {s.notes.join("; ")}.</div>}
+      {nothing ? <div style={{ fontSize: 12.5, color: "#9CA3AF", marginTop: 6 }}>Nothing to add or drop.</div> : (
+        <div className="grid gap-3 mt-2" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "#374151" }}>Keywords to add ({kws.length})</div>
+            {!kws.length ? <div style={{ fontSize: 12, color: "#9CA3AF" }}>none</div> : kws.map((k) => (
+              <label key={k.keyword} className="flex gap-2 items-start" style={{ fontSize: 12.5, color: "#374151", marginTop: 3 }}>
+                {open && canEdit ? <input type="checkbox" checked={!off.has(`k:${k.keyword}`)} onChange={() => toggle(`k:${k.keyword}`)} /> : null}
+                <span>{k.keyword} <span style={{ color: "#9CA3AF" }}>{k.impressions ?? 0} impr., {k.clicks ?? 0} clicks{k.position != null ? `, position ${round2(k.position)}` : ""}</span></span>
+              </label>
+            ))}
+          </div>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 600, color: "#374151" }}>Prompts to drop ({drops.length})</div>
+            {!drops.length ? <div style={{ fontSize: 12, color: "#9CA3AF" }}>none</div> : drops.map((p) => (
+              <label key={p.prompt_id} className="flex gap-2 items-start" style={{ fontSize: 12.5, color: "#374151", marginTop: 3 }}>
+                {open && canEdit ? <input type="checkbox" checked={!off.has(`p:${p.prompt_id}`)} onChange={() => toggle(`p:${p.prompt_id}`)} /> : null}
+                <span>{p.code ? <span style={{ color: "#9CA3AF" }}>{p.code} </span> : null}{p.prompt}<div style={{ fontSize: 11.5, color: "#9CA3AF" }}>{p.reason}</div></span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+      {s.status === "accepted" && <div style={{ fontSize: 12.5, color: "#166534", marginTop: 6 }}>Accepted {s.accepted_by ? `by ${String(s.accepted_by).replace(/^app:/, "")} ` : ""}{date(s.accepted_at)}. The engine applies it at the start of a month, before that month's first AI run ({monthLabel(applyAt)} at the earliest), so each month's paid runs use one fixed prompt set.</div>}
+      {s.status === "applied" && <div style={{ fontSize: 12.5, color: "#166534", marginTop: 6 }}>Applied {date(s.applied_at)}: {s.applied?.keywords_added?.length || 0} keywords added, {s.applied?.prompts_dropped?.length || 0} prompts dropped{s.applied?.prompt_set_version ? `, prompt set v${s.applied.prompt_set_version}` : ""}.{s.apply_notes?.length ? ` ${s.apply_notes.join("; ")}.` : ""}</div>}
+      {s.status === "dismissed" && <div style={{ fontSize: 12.5, color: "#6B7280", marginTop: 6 }}>Dismissed {s.dismissed_by ? `by ${String(s.dismissed_by).replace(/^app:/, "")} ` : ""}{date(s.dismissed_at)}.</div>}
+      {canEdit && (open || s.status === "accepted") && (
+        <div className="flex gap-2 mt-3 flex-wrap items-center">
+          {open && !nothing && <button disabled={working} onClick={() => decide("accept")} style={{ ...btn(true), padding: "6px 12px", fontSize: 12.5 }}>{working ? "Saving..." : "Accept selected"}</button>}
+          <button disabled={working} onClick={() => decide("dismiss")} style={{ ...btn(false), padding: "6px 12px", fontSize: 12.5 }}>Dismiss</button>
+          {open && <span style={{ fontSize: 11.5, color: "#9CA3AF" }}>Accepted items are applied at the start of next month, before its first AI run.{autoFeedback ? " Auto feedback is on, so this is applied then even without a decision." : ""}</span>}
+        </div>
+      )}
+      {msg && <div style={{ fontSize: 12.5, color: "#374151", marginTop: 6 }}>{msg}</div>}
+    </div>
+  );
+}
+
+function MeasureTab({ d, siteId, act, reload }) {
+  const m = d.measure?.stage07 || null;
+  if (!m) return <div className="mt-3"><Empty title="No measurements yet" why={d.measure?.note || "No weekly report yet."} /></div>;
+  const canEdit = d.key_state === "active";
+  return (
+    <div>
+      {m.note && <div className="mt-3"><Empty title="Comparisons not recorded yet" why={m.note} /></div>}
+      {m.measure_errors?.length > 0 && <div style={{ fontSize: 12.5, color: "#B91C1C", marginTop: 8 }}>Some comparisons failed this week and are missing: {m.measure_errors.join(", ")}.</div>}
+      <H>What changed{m.week_start ? `, week of ${date(m.week_start)}` : ""}</H>
+      {m.deltas ? <DeltasTable deltas={m.deltas} /> : <Empty title="No deltas yet" why={m.note || "Deltas are worked out with the weekly report."} />}
+
+      <H>CTR by position bucket</H>
+      {m.ctr_buckets ? <CtrBuckets cb={m.ctr_buckets} /> : <Empty title="No CTR comparison yet" why="It needs Search Console data on both sides." />}
+
+      <H>Per target</H>
+      <TargetMetricsTable rows={m.target_metrics} note={m.target_metrics_note} />
+
+      <H>Timeline</H>
+      {m.timeline?.length ? (<><TimelineChart events={m.timeline} /><TimelineList events={m.timeline} /></>) : <Empty title="No timeline yet" why="Weekly reports, AI passes, applied changes and baselines appear here as they happen." />}
+
+      <H>Did the changes work?</H>
+      <VerdictsTable items={m.change_verdicts} note={m.verdict_note} />
+
+      <H>Shortlist suggestions</H>
+      <div style={{ fontSize: 12.5, color: "#6B7280" }}>From a full month of AI runs (prompts no engine answered with a brand or source) and Search Console (queries with real impressions not in the keyword set). Nothing changes until you accept. Auto feedback is {m.auto_feedback ? "on: suggestions are applied at the start of next month even without a decision" : "off"}.</div>
+      {!m.suggestions?.length ? <div className="mt-2"><Empty title="No suggestions yet" why="They are written with the weekly report." /></div>
+        : m.suggestions.map((s) => <SuggestionCard key={s.id} s={s} siteId={siteId} act={act} reload={reload} canEdit={canEdit} applyAt={m.suggestions_apply_at} autoFeedback={m.auto_feedback} />)}
+    </div>
+  );
+}
+
 const MATCH_LABELS = { gsc_page: "Search Console page for this query", ranked_url: "Page Google ranks (DataForSEO)", source_query: "Target of the source keyword", slug_title_match: "Slug, title or H1 match", none: "No matching page" };
 const CANNIBAL_LABELS = { gsc_pages: "Search Console shows Google splitting clicks between these pages", crawl_title_h1: "These pages all target this keyword in their title or H1" };
 const rankKey = (k, loc) => `${String(k || "").trim().toLowerCase()}|${loc || ""}`;
@@ -1785,7 +2106,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const items = (inv.items || []).filter((it) => !q || `${it.url} ${it.title}`.toLowerCase().includes(q.toLowerCase()));
   // Websites added by URL have no plugin: no page sync tab, no apply (capabilities from the server).
   const byUrl = d.site.platform === "other";
-  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["targets", `Targets${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ...(byUrl ? [] : [["pages", "Pages the plugin sent"]]), ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
+  const tabs = [["analysis", "Analysis"], ["business", "Business"], ["geo", "SEO & GEO"], ["measure", `Measure${d.measure?.stage07?.suggestions?.some((x) => x.status === "suggested" && ((x.add_keywords || []).length || (x.drop_prompts || []).length)) ? " (suggestions)" : ""}`], ["targets", `Targets${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ...(byUrl ? [] : [["pages", "Pages the plugin sent"]]), ["stages", "Stages and data sources"], ["recommend", `Recommendations (${d.recommend.items.length})`], ["changes", `Changes (${d.changes.length})`]];
 
   return (
     <div>
@@ -1826,6 +2147,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
 
       {tab === "business" && <BusinessTab d={d} siteId={siteId} act={act} canRun={d.key_state === "active"} />}
       {tab === "geo" && <GeoTab d={d} siteId={siteId} act={act} reload={() => load(true)} />}
+      {tab === "measure" && <MeasureTab d={d} siteId={siteId} act={act} reload={() => load(true)} />}
       {tab === "targets" && <TargetsTab d={d} />}
       {tab === "analysis" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={d.live && d.key_state === "active"} onGo={setTab} siteId={siteId} act={act} reload={() => load(true)} />}
 

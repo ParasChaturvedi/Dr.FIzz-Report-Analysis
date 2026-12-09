@@ -47,7 +47,14 @@ export const VE = {
   clarityDaily: "ve_clarity_daily",
   clarityPulls: "ve_clarity_pulls",
   gtm: "ve_gtm_snapshots",
+  // Stage 07 Measure (engine measure_targets.py / measure_feedback.py).
+  targetMetrics: "ve_target_metrics",
+  shortlistSuggestions: "ve_shortlist_suggestions",
+  siteSettings: "ve_site_settings",
 };
+// Stage 07 fields stored on each weekly report. Sent once, for the latest week (measure.stage07), not per week.
+const STAGE07_FIELDS = ["deltas", "ctr_buckets", "change_verdicts", "timeline", "shortlist_suggestions", "target_metrics", "verdict_note", "measure_errors"];
+const dropStage07 = (w) => { const x = { ...w }; for (const k of STAGE07_FIELDS) delete x[k]; return x; };
 export const veCol = (name) => getCollection(name);
 
 export const ENGINES = ["chatgpt", "gemini", "claude", "perplexity", "copilot", "google_aio", "google_ai_mode"];
@@ -283,6 +290,7 @@ export async function buildDashboard(site, key) {
   // Each change carries live_check {status, seen_value, error, checked_at, attempts, final, next_check_at?} once checked.
   const afterApply = await afterApplyDashboard(siteId, gsc, gconn?.gsc_property || null).catch(() => null);
   const weeks = await list(VE.weekly, { site_id: siteId }, { week_start: -1 }, 26);
+  const stage07 = await stage07Of(siteId, weeks[0] || null);
   // Written page summaries (Claude narrative layer); newest per URL only.
   const narrDocs = await list(VE.pageNarratives, { site_id: siteId }, { created_at: -1 }, 2000);
   const pageNarr = new Map();
@@ -547,7 +555,9 @@ export async function buildDashboard(site, key) {
     },
     measure: {
       // Per prompt rows are only sent for the latest week; older weeks keep their totals.
-      weeks: weeks.map((w, i) => (i === 0 ? strip(w) : strip({ ...w, per_prompt: undefined }))),
+      weeks: weeks.map((w, i) => strip(i === 0 ? dropStage07(w) : { ...dropStage07(w), per_prompt: undefined })),
+      // Stage 07 comparisons of the latest weekly report; shapes documented at stage07Of.
+      stage07,
       sov_by_engine: lastWeek?.sov_by_engine || null,
       sov_week: lastWeek ? iso(lastWeek.week_start) : null,
       // Month whose AI runs the latest weekly report counted (absent on reports made before the monthly rule).
@@ -579,6 +589,37 @@ export async function buildDashboard(site, key) {
     changes: changes.map(strip),
     after_apply: afterApply,
   };
+}
+
+// Stage 07 Measure for the latest weekly report (all worked out by the engine; nothing computed here):
+//   week_start, deltas {vs_last_week[], vs_baseline[], baseline, method} (each {metric, current, previous, change,
+//     change_pct, period_current, period_previous, cadence, better, reason_if_null}),
+//   ctr_buckets {method, queries|pages: {vs_last_week, vs_baseline}}, change_verdicts[], timeline[], verdict_note,
+//   measure_errors[], target_metrics[] (ve_target_metrics of that week), target_metrics_note,
+//   suggestions[] (ve_shortlist_suggestions, newest month first), auto_feedback (ve_site_settings, default off),
+//   suggestions_apply_at (when an accepted suggestion is applied: the 1st of next month, before its first AI run).
+async function stage07Of(siteId, w) {
+  const out = { week_start: iso(w?.week_start), deltas: w?.deltas || null, ctr_buckets: w?.ctr_buckets || null,
+    change_verdicts: Array.isArray(w?.change_verdicts) ? w.change_verdicts : null, timeline: Array.isArray(w?.timeline) ? w.timeline : null,
+    verdict_note: w?.verdict_note || null, measure_errors: w?.measure_errors || [],
+    note: !w ? "No weekly report yet, so there is nothing to compare."
+      : w.deltas === undefined ? "This weekly report was worked out before the comparisons (deltas, verdicts, timeline) were recorded. They appear from the next weekly report." : null,
+    target_metrics: [], target_metrics_note: null, suggestions: [], auto_feedback: false,
+    suggestions_apply_at: `${nextMonthKey(monthKey(new Date()))}T00:00:00.000Z` };
+  try {
+    const tm = w ? await list(VE.targetMetrics, { site_id: siteId, week_start: w.week_start }, { kind: 1, text: 1, location: 1 }, 2000) : [];
+    out.target_metrics = tm.map(({ site_id, created_at, prompt_ids, ...x }) => ({ ...strip(x), prompt_count: Array.isArray(prompt_ids) ? prompt_ids.length : 0 }));
+    out.target_metrics_note = !w ? "No weekly report yet." : tm.length ? null : "No per target numbers for this week yet. They are worked out with the weekly report once targets are set.";
+  } catch { out.target_metrics_note = "Per target numbers could not be read."; }
+  try {
+    const sug = await list(VE.shortlistSuggestions, { site_id: siteId }, { month_start: -1 }, 6);
+    out.suggestions = sug.map((x) => ({ ...strip(x), site_id: undefined, month_start: iso(x.month_start),
+      drop_prompts: (x.drop_prompts || []).map((p) => ({ ...p, prompt_oid: p.prompt_oid ? String(p.prompt_oid) : null })),
+      superseded_by: x.superseded_by ? String(x.superseded_by) : null }));
+    const c = await veCol(VE.siteSettings);
+    out.auto_feedback = !!(c && (await c.findOne({ site_id: siteId }))?.auto_feedback);
+  } catch { /* shown as no suggestions */ }
+  return out;
 }
 
 // The month the AI run views show: passes done of the planned runs, and when

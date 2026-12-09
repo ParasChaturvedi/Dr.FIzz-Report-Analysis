@@ -33,13 +33,21 @@ rate and counts as cited in the per prompt view.
 
 Share of voice per engine: this site's mentions divided by all tracked brand
 mentions (this site plus the competitors in the business profile) over that
-engine's answered runs of the month. A run counts once per brand it names."""
+engine's answered runs of the month. A run counts once per brand it names.
+
+Stage 07 comparisons are added to the same row after it is saved: deltas (vs last
+week and vs baseline), ctr_buckets, change_verdicts and timeline (measure_targets),
+ve_target_metrics per target, and the month's shortlist suggestions
+(measure_feedback). A failed comparison is named in measure_errors and never stops
+the report."""
 from __future__ import annotations
 
+import logging
+import traceback
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from . import ruleset
+from . import measure_feedback, measure_targets, ruleset
 from .db import col
 from . import llm_runs
 from .llm_runs import week_start
@@ -105,6 +113,7 @@ def build(site: dict) -> dict:
         pp_list.append(pp)
     pp_list.sort(key=lambda x: (x["prompt_code"] or "", x["prompt"].lower(), x["engine"]))
     checked = len(runs)
+    month_runs = list(runs)  # every deduped run of the month, unanswered ones included (per target counts skip those)
     runs = [r for r in runs if r.get("has_answer") is not False]
     n = len(runs)
     cit = sum(bool(r.get("cited")) for r in runs) / n if n else None
@@ -182,6 +191,9 @@ def build(site: dict) -> dict:
         "ai_referral_sessions": sum(a.get("sessions") or 0 for a in (ga4 or {}).get("ai_referrals") or []) if ga4 else None,
         "bing_clicks": ((bing or {}).get("totals") or {}).get("clicks"), "bing_impressions": ((bing or {}).get("totals") or {}).get("impressions"),
         "ga4_sessions": ((ga4 or {}).get("totals") or {}).get("sessions") if ga4 else None,
+        # Snapshots this report read, so later weeks compare against exactly the same data (8.1, 8.2).
+        "gsc_snapshot_id": (gsc or {}).get("_id"), "ga4_snapshot_id": (ga4 or {}).get("_id"),
+        **measure_targets.gsc_extras(gsc), "rank_summary": measure_targets.rank_summary(site_id, kw, llm_runs._now()),
         "seo_score": _score(seo_parts, SEO_W), "geo_score": _score(geo_parts, GEO_W),
         "seo_parts": {k: round(v) if v is not None else None for k, v in seo_parts.items()},
         "geo_parts": {k: round(v) if v is not None else None for k, v in geo_parts.items()},
@@ -192,6 +204,24 @@ def build(site: dict) -> dict:
         "ruleset_version": ruleset.version(), "crawl_ruleset_version": (crawl or {}).get("ruleset_version"),
     }
     col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": ws}, {"$set": doc}, upsert=True)
+    # Stage 07 comparisons (measure_targets) and shortlist feedback (measure_feedback), worked out once this week's row exists.
+    extra, errors = {}, []
+    steps = (("deltas", lambda: measure_targets.headline_deltas(site_id, doc)),
+             ("ctr_buckets", lambda: measure_targets.ctr_buckets(site_id, doc, gsc)),
+             ("target_metrics", lambda: measure_targets.target_metrics(site, doc, month_runs, gsc, ga4)),
+             ("change_verdicts", lambda: measure_targets.change_verdicts(site_id, ws)),
+             ("timeline", lambda: measure_targets.timeline(site_id, ws)),
+             ("shortlist_suggestions", lambda: measure_feedback.suggest(site, doc, month_runs, gsc)))
+    for name, fn in steps:
+        try:
+            extra[name] = fn()
+        except Exception as e:  # noqa: BLE001 - a comparison must not stop the weekly report
+            logging.getLogger("dfve").error("measure %s failed: %s", name, traceback.format_exc())
+            extra[name] = None
+            errors.append(f"{name}: {type(e).__name__}")
+    extra["verdict_note"] = measure_targets.CORRELATION_NOTE
+    extra["measure_errors"] = errors
+    col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": ws}, {"$set": extra})
     # Written summary (5.14): words only, every number checked against these stored facts; skipped with a note without Claude.
     from . import narrative
     stored = col("ve_weekly_reports").find_one({"site_id": site_id, "week_start": ws}) or doc

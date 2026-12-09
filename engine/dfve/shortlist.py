@@ -392,6 +392,15 @@ def build_shortlist(site: dict, dfs: dict | None, gsc: dict | None, brand: list[
         locations.insert(0, ranked_loc)
     weights, wver = load_weights(site_id)
     notes = []
+    # 8.6: last month's Measure suggestions (dead prompts, new keywords) are applied here, at the start of
+    # a month, only when the admin turned auto feedback on; otherwise they stay suggestions.
+    try:
+        from . import measure_feedback
+        fb = measure_feedback.apply_due(site)
+        if fb.get("note"):
+            notes.append(fb["note"])
+    except Exception as e:  # noqa: BLE001 - feedback must never stop the shortlist
+        notes.append(f"Shortlist feedback was not applied: {type(e).__name__}.")
 
     items = build_keywords(site, (dfs or {}).get("items") or [], gsc, brand, services, weights)
     items = apply_overrides(site_id, items, gsc)

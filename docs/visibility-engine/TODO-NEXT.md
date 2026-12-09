@@ -67,14 +67,15 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 7.2 After apply: fetch the live page and confirm the new title or description is live
 - [x] 7.3 Non-WordPress sites: add by URL + verify (meta tag / file / DNS), checklist CSV export
 
-## Block 8. Measure
-- [ ] 8.1 Deltas vs baseline and vs last week, stored in the weekly report
-- [ ] 8.2 CTR compared within the same position bucket
-- [ ] 8.3 Per-target output: citations, mentions, rank, CTR, clicks, AI referral sessions
-- [ ] 8.4 Timeline with applied changes marked on it
-- [ ] 8.5 Verdict only after 4 weekly runs; "correlation, not cause" wording
-- [ ] 8.6 Measure feeds back into the shortlist (dead prompts, new keywords)
-- [ ] 8.7 Tests for measure
+## Block 8. Measure (BUILT 2026-12-09)
+- [x] 8.1 Deltas vs baseline and vs last week, stored in the weekly report
+- [x] 8.2 CTR compared within the same position bucket
+- [x] 8.3 Per-target output: citations, mentions, rank, CTR, clicks, AI referral sessions
+- [x] 8.4 Timeline with applied changes marked on it
+- [x] 8.5 Verdict only after 4 weekly runs; "correlation, not cause" wording
+- [x] 8.6 Measure feeds back into the shortlist (dead prompts, new keywords)
+- [x] 8.7 Tests for measure
+- [ ] 8.x follow-ups: GA4 ai_landing_pages report (AI referral sessions per target), auto_feedback admin toggle, WP plugin dashboard shows Stage 07 fields
 
 ## Block 9. Platform and security
 - [ ] 9.1 API returns 202 + jobId; move the GSC/GA4/Bing pulls into queued jobs
