@@ -6,6 +6,10 @@ plan is sized on the money left after it, and writes one ve_llm_mentions doc per
 target with month_start (and week_start, kept for history). Later geo jobs of the
 month reuse the stored docs.
 
+A target counts as done for the month only when its stored doc has status "ok" or
+"empty" (ENG-17). A target whose call errored is asked again by a later geo job of the
+same month, inside the limit; its doc is replaced (one doc per target per month).
+
 Every call goes through dataforseo.post(), so the site's monthly limit is checked
 first and the real charge is written to the ledger. When the money left this
 month does not cover a target, that target is skipped with a note. Nothing is
@@ -24,6 +28,11 @@ log = logging.getLogger("dfve")
 MAX_TARGETS = 8          # brand domain + brand name + up to 6 competitors, about USD 1 a month
 MAX_COMPETITORS = 6
 IMPRESSIONS_NOTE = "DataForSEO LLM Mentions does not return impressions (the field is deprecated)."
+
+
+def _tkey(t: dict | None) -> tuple:
+    t = t or {}
+    return (t.get("type"), str(t.get("value") or "").lower())
 
 
 def _domain(v: str | None) -> str | None:
@@ -94,16 +103,24 @@ def run(site: dict, job_id) -> dict:
     if not dataforseo.configured():
         return {"status": "skipped", "note": "LLM mentions skipped: DataForSEO is not set up on the engine."}
     ws, ms = week_start(), month_start()
-    # Once a month; docs stored before month_start existed count by their created_at.
-    if col("ve_llm_mentions").find_one({"site_id": site_id, "$or": [
-            {"month_start": ms}, {"month_start": {"$exists": False}, "created_at": {"$gte": ms, "$lt": next_month_start(ms)}}]}, {"_id": 1}):
+    # Once a month per target: only an ok or empty answer counts; docs stored before month_start existed count by created_at.
+    month_q = {"site_id": site_id, "$or": [{"month_start": ms},
+                                            {"month_start": {"$exists": False}, "created_at": {"$gte": ms, "$lt": next_month_start(ms)}}]}
+    stored = list(col("ve_llm_mentions").find(month_q, {"target": 1, "status": 1}))
+    done = {_tkey(d.get("target")) for d in stored if d.get("status") in ("ok", "empty")}
+    if stored and all(d.get("status") in ("ok", "empty") for d in stored):
         return {"status": "ok", "written": 0, "cached": True, "note": None}
     prof = profile.latest(site_id)
     loc, lang = main_location(site_id, prof)
     if not loc:
         return {"status": "skipped", "note": "LLM mentions skipped: no main location in the business profile and no search location known yet."}
-    todo = targets(site, prof)
+    retry = bool(stored)
+    # A month already started asks again only the targets whose call errored (not ones left out by the limit).
+    errored = {_tkey(d.get("target")) for d in stored if d.get("status") not in ("ok", "empty")} - done
+    todo = [t for t in targets(site, prof) if (_tkey(t) in errored if retry else _tkey(t) not in done)]
     if not todo:
+        if stored:
+            return {"status": "ok", "written": 0, "cached": True, "note": None}
         return {"status": "skipped", "note": "LLM mentions skipped: no brand domain, brand name or competitor to look up."}
     left = float(budget.get_budget(host)["left"])
     n = min(len(todo), int(left // dataforseo.LLM_MENTIONS_ESTIMATE))
@@ -111,6 +128,8 @@ def run(site: dict, job_id) -> dict:
         return {"status": "skipped", "note": f"LLM mentions skipped: not enough of this month's DataForSEO limit left (USD {max(left, 0):.2f} left, "
                                              f"about USD {dataforseo.LLM_MENTIONS_ESTIMATE:.2f} per brand or competitor)."}
     note = None if n == len(todo) else f"LLM mentions ran for {n} of {len(todo)} brand and competitor targets to stay inside the monthly limit."
+    if retry:
+        note = " ".join(x for x in [f"LLM mentions asked again for {n} target{'s' if n != 1 else ''} whose earlier call this month failed.", note] if x)
     # ChatGPT mention data exists for the United States in English only; elsewhere Google AI Overviews only.
     both = loc.strip().lower() == "united states" and lang == "en"
     platform = None if both else "google"
@@ -134,8 +153,9 @@ def run(site: dict, job_id) -> dict:
             continue
         p = parse(r["aggregated_metrics"])
         docs.append({**base, "status": "ok" if p["mentions"] is not None else "empty", **p, "cost": r["cost_usd"]})
-    if docs:
-        col("ve_llm_mentions").insert_many(docs)
+    for d in docs:  # one doc per target per month: a retried target replaces its error doc
+        col("ve_llm_mentions").delete_many({**month_q, "target": d["target"]})
+        col("ve_llm_mentions").insert_one(d)
     if errors and not note:
         note = "Some LLM mention lookups failed: " + errors[0]
     return {"status": "ok" if any(d["status"] != "error" for d in docs) else "error", "written": len(docs), "note": note,

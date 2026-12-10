@@ -42,17 +42,50 @@ export function readHead(html) {
   return { title: t ? normText(t[1]) : null, description: description == null ? null : normText(description) };
 }
 
+// The crawl rules the engine runs on the served title and description (QA G06): the same
+// thresholds as engine/rules/v1.yaml crawl.thresholds (title_min, title_max, meta_min,
+// meta_max) and families.meta_rules.thresholds.keyword_first_max_offset. The engine test
+// tests/test_live_check_parity.py fails when the two drift apart.
+export const META_RULES = { title_min: 50, title_max: 60, meta_min: 120, meta_max: 160, keyword_first_max_offset: 3 };
+// Same normalising as the engine's meta_rules family (families/_textutil.norm_text).
+const ruleNorm = (v) => String(v ?? "").toLowerCase().replace(/[^0-9a-z]+/g, " ").trim();
+
+// The rules the served text fails: [{ rule, note }]. A title template that adds the site
+// name can make an applied 58 character title 72 characters on the page, so the next
+// crawl would raise the length rule again: this says so right after the apply.
+export function ruleIssues({ field, text, keyword = null }) {
+  if (text == null) return [];
+  const v = normText(text);
+  const title = field === "seo_title";
+  const [lo, hi] = title ? [META_RULES.title_min, META_RULES.title_max] : [META_RULES.meta_min, META_RULES.meta_max];
+  const what = title ? "title" : "meta description";
+  const out = [];
+  if (v.length > hi) out.push({ rule: title ? "title.too_long" : "meta.too_long", note: `The page shows a ${what} of ${v.length} characters, over ${hi}.` });
+  if (v.length < lo) out.push({ rule: title ? "title.too_short" : "meta.too_short", note: `The page shows a ${what} of ${v.length} characters, under ${lo}.` });
+  if (title && keyword && ruleNorm(keyword)) {
+    const pos = ruleNorm(v).indexOf(ruleNorm(keyword));
+    if (pos < 0 || pos > META_RULES.keyword_first_max_offset) {
+      out.push({ rule: "meta_rules.keyword_first", note: pos < 0 ? `The page title does not use "${keyword}".` : `The page title uses "${keyword}" only after ${pos} characters.` });
+    }
+  }
+  return out;
+}
+
 // status: "live" (the applied text is served), "old_still_served" (the text from
 // before the change is still served, usually a page cache), "different" (neither:
 // for example a theme or SEO plugin template rewrites it), "fetch_failed".
-export function classify({ field, expected, previous, head }) {
+// rule_issues: the crawl rules the served text fails (see ruleIssues); passes_rules is
+// false when there is any, null when the page serves no text for the field.
+export function classify({ field, expected, previous, head, keyword = null }) {
   const seen = field === "seo_title" ? head?.title ?? null : head?.description ?? null;
   const exp = normText(expected), prev = normText(previous), got = seen == null ? "" : normText(seen);
+  const issues = ruleIssues({ field, text: seen, keyword });
+  const rules = { rule_issues: issues, passes_rules: seen == null ? null : issues.length === 0 };
   // A title template may add the site name around the SEO title, so containing it counts.
   const has = (x) => (field === "seo_title" ? got === x || (x.length >= 8 && got.includes(x)) : got === x);
-  if (has(exp)) return { status: "live", seen_value: seen };
-  if (prev && has(prev)) return { status: "old_still_served", seen_value: seen };
-  return { status: "different", seen_value: seen };
+  if (has(exp)) return { status: "live", seen_value: seen, ...rules };
+  if (prev && has(prev)) return { status: "old_still_served", seen_value: seen, ...rules };
+  return { status: "different", seen_value: seen, ...rules };
 }
 
 export const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -125,7 +158,7 @@ export async function checkChangeLive(change, host, opts = {}) {
   if (!sameSite(change.url, host)) return { status: "fetch_failed", seen_value: null, error: "The page address is not on this website." };
   const page = await fetchLivePage(change.url, { ...opts, host });
   if (!page.ok) return { status: "fetch_failed", seen_value: null, error: page.error };
-  return { ...classify({ field: change.field, expected: change.after, previous: change.before, head: readHead(page.html) }), error: null, final_url: page.final_url };
+  return { ...classify({ field: change.field, expected: change.after, previous: change.before, head: readHead(page.html), keyword: change.keyword || null }), error: null, final_url: page.final_url };
 }
 
 // Checks: right away, then +10 min, then +1 h after the change was received.

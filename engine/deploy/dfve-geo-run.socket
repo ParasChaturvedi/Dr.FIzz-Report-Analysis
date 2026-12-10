@@ -1,0 +1,17 @@
+# One AI prompt on the VPS browser collector for the Visibility Engine (engine/dfve/vps_runs.py).
+# The engine service runs as dfve with ProtectSystem=strict and cannot enter /opt/drfizz (root's Chrome
+# profiles and .env.local), so each connection starts one root CLI run in its own service instance.
+[Unit]
+Description=DoctorFizz engine: VPS AI answer run socket
+
+[Socket]
+ListenStream=/run/dfve-geo-run.sock
+SocketUser=root
+SocketGroup=dfve
+SocketMode=0660
+Accept=yes
+# The engine asks at most DFVE_VPS_CONCURRENCY engines at once (default 2), plus a capabilities call.
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -45,8 +45,10 @@ export async function POST(req) {
 
   const { site_id, secret } = await issueSiteCredentials({ keyId: key.key_id, siteUrl, meta: body.meta || {} });
   await markKeyUsed(key.key_id);
-  // First full analysis starts on its own (the engine also catches any site it missed).
-  try { await enqueueAnalyze({ site_id, host: bareHost(host) }, { by: "plugin_connect", reason: "first" }); } catch {}
+  // First full analysis starts on its own (the engine also catches any site it missed). It waits for the
+  // plugin's page list (inventory) first, so its recs get a post id and 1-click apply (QA CONN-06): while
+  // none has arrived the engine queues it again 10 minutes later, at most 6 times (engine/dfve/analyze.py).
+  try { await enqueueAnalyze({ site_id, host: bareHost(host) }, { by: "plugin_connect", reason: "first", payload: { wait_for_inventory: true } }); } catch {}
   await logActivity({ userId: null, email: null, type: "plugin", path: "/plugin/connect", ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null,
     detail: `${bareHost(host)} connected the plugin (key ${key.prefix}, client ${key.client_name || "unnamed"}, WordPress ${body.meta?.wp_version || "?"}, plugin ${body.meta?.plugin_version || "?"})`.slice(0, 300) });
   return NextResponse.json(

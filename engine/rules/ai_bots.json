@@ -1,0 +1,29 @@
+{
+  "about": "AI and search crawlers, split by what they do. One file shared by the engine (dfve/crawl.py, dfve/signals.py) and the WordPress plugin (modules/robots-txt/Bots.php). Tokens are the user agent names the vendors document for robots.txt. training: collects pages to train AI models; blocking it does not remove the site from any search or AI answer. search: builds an AI or web search index; blocking it removes the site from those answers. user: fetches a page because a person asked an assistant about it.",
+  "version": 1,
+  "purposes": {
+    "training": "AI training",
+    "search": "AI and web search",
+    "user": "Fetches for a person asking an assistant"
+  },
+  "readiness": {
+    "must_allow_purposes": ["search", "user"],
+    "warn_when_blocked": ["Google-Extended"]
+  },
+  "bots": [
+    {"token": "GPTBot", "company": "OpenAI", "purpose": "training", "help": ""},
+    {"token": "OAI-SearchBot", "company": "OpenAI", "purpose": "search", "help": "Shows the site in ChatGPT search answers."},
+    {"token": "ChatGPT-User", "company": "OpenAI", "purpose": "user", "help": ""},
+    {"token": "ClaudeBot", "company": "Anthropic", "purpose": "training", "help": ""},
+    {"token": "Claude-SearchBot", "company": "Anthropic", "purpose": "search", "help": "Shows the site in Claude search answers."},
+    {"token": "Claude-User", "company": "Anthropic", "purpose": "user", "help": ""},
+    {"token": "PerplexityBot", "company": "Perplexity", "purpose": "search", "help": "Shows the site in Perplexity answers."},
+    {"token": "Perplexity-User", "company": "Perplexity", "purpose": "user", "help": ""},
+    {"token": "Google-Extended", "company": "Google", "purpose": "training", "help": "Controls use in Gemini training and grounding. It does not affect Google Search."},
+    {"token": "Applebot-Extended", "company": "Apple", "purpose": "training", "help": "Controls use in Apple AI training. It does not affect Siri or Spotlight search."},
+    {"token": "Bingbot", "company": "Microsoft", "purpose": "search", "help": "Bing search, which also feeds Copilot and ChatGPT search. Blocking it removes the site from Bing."},
+    {"token": "CCBot", "company": "Common Crawl", "purpose": "training", "help": ""},
+    {"token": "Bytespider", "company": "ByteDance", "purpose": "training", "help": ""},
+    {"token": "Meta-ExternalAgent", "company": "Meta", "purpose": "training", "help": ""}
+  ]
+}

@@ -6,10 +6,16 @@
 //                                          verification token and the meta tag, file and DNS TXT options
 //   { action: "verify", site_id }        → check the meta tag, file and DNS TXT; verified sites get their first analysis
 //   { action: "renew",  site_id }        → ask the admin to renew the key
-//   { action: "decide", site_id, id, decision: "approved"|"rejected" }
-//                                        → approve or reject a proposed recommendation
-//                                          (linked account or admin; site live, key active)
-//   { action: "analyze", site_id, location_name? } → queue a full analysis now
+//   { action: "decide", site_id, id, decision: "approved"|"rejected"|"not_applicable", reason? }
+//                                        → approve, reject or mark not applicable a proposed recommendation
+//                                          (linked account or admin; site live, key active). not_applicable needs a
+//                                          reason; with a reason, rejected and not_applicable leave the scores (ENG-05)
+//   { action: "analyze", site_id, location_name? } → queue a full analysis now (admin). For a client this is a
+//                                        data refresh and follows the refresh allowance below.
+//   { action: "refresh_state", site_id }  → refresh allowance, data date, next allowed refresh (admin: costs + history)
+//   { action: "refresh", site_id }        → refresh the data now: admin always, client at most as often as the
+//                                          allowance; refused whole when a monthly cost limit would be passed
+//   { action: "refresh_allowance", site_id, allowance: "monthly"|"biweekly"|"weekly"|"daily" } → admin only
 //   { action: "shortlist_edit", site_id, remove: [kw], add: [kw] }        → hand edits to the keyword shortlist
 //   { action: "prompts_edit", site_id, remove_ids: [id], add: [{prompt, campaign}] } → new prompt set version
 //   { action: "keyword_edit", site_id, from, to }                          → rename one shortlist keyword in place
@@ -36,7 +42,7 @@
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
-import { keyState } from "@/lib/plugin/apiKeys";
+import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
@@ -49,6 +55,8 @@ import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGo
 import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContainer } from "@/lib/plugin/gtmSite";
 import { markRequested } from "@/lib/plugin/applyFollowup";
 import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
+import { DECIDABLE, DECISIONS, decisionUpdate } from "@/lib/plugin/recDecision";
+import { ALLOWANCES, refreshState, requestRefresh, setRefreshAllowance } from "@/lib/plugin/refreshPolicy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -64,7 +72,7 @@ const LOGGED = { check: "checked a website", link: "linked a website", add_url: 
   google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
   indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
   clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity",
-  shortlist_suggestion: "decided a shortlist suggestion" };
+  shortlist_suggestion: "decided a shortlist suggestion", refresh: "asked for a data refresh", refresh_allowance: "set the data refresh allowance" };
 
 export async function POST(req) {
   const user = await sessionUser(req);
@@ -80,6 +88,7 @@ export async function POST(req) {
       : body.action === "keyword_edit" ? ` ("${String(body.from || "").slice(0, 60)}" to "${String(body.to || "").slice(0, 60)}")`
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
       : body.action === "shortlist_suggestion" ? ` ${body.decision === "accept" ? "accepted" : body.decision === "dismiss" ? "dismissed" : String(body.decision || "").slice(0, 20)}${body.decision === "accept" && (Array.isArray(body.keywords) || Array.isArray(body.prompt_ids)) ? ` (${Array.isArray(body.keywords) ? body.keywords.length : "all"} keywords, ${Array.isArray(body.prompt_ids) ? body.prompt_ids.length : "all"} prompts)` : ""}`
+      : body.action === "refresh_allowance" ? ` (${String(body.allowance || "").slice(0, 20)})`
       : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
       : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
@@ -128,7 +137,7 @@ async function handle(req, user, body) {
   }
   if (action === "decide") {
     const decision = String(body.decision || "");
-    if (!["approved", "rejected"].includes(decision)) return json({ error: "Choose approve or reject." }, 400);
+    if (!DECISIONS.includes(decision)) return json({ error: "Choose approve, reject or not applicable." }, 400);
     const found = await getVisibleSite(user, String(body.site_id || ""));
     if (!found) return json({ error: "Website not found." }, 404);
     if (isOtherSite(found.site)) return json({ error: "This website is not on WordPress, so DoctorFizz cannot apply changes to it. Download the checklist CSV and make the changes on your website by hand." }, 409);
@@ -137,10 +146,11 @@ async function handle(req, user, body) {
     let _id;
     try { _id = new ObjectId(String(body.id)); } catch { return json({ error: "Recommendation not found." }, 404); }
     const col = await veCol(VE.recommendations);
-    const r = await col.updateOne(
-      { _id, site_id: found.site.site_id, status: "proposed" },
-      { $set: { status: decision, decided_at: new Date(), decided_by: `app:${String(user.email || "").toLowerCase()}` } }
-    );
+    const rec = await col.findOne({ _id, site_id: found.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1 } });
+    const d = decisionUpdate({ decision, reason: body.reason, by: `app:${String(user.email || "").toLowerCase()}`, rec });
+    if (d.error) return json({ error: d.error }, 400);
+    if (!rec) return json({ error: "Recommendation not found or already decided." }, 404);
+    const r = await col.updateOne({ _id, site_id: found.site.site_id, status: rec.status }, { $set: d.set });
     if (!r.matchedCount) return json({ error: "Recommendation not found or already decided." }, 404);
     return json({ ok: true });
   }
@@ -151,8 +161,34 @@ async function handle(req, user, body) {
     if (!siteLiveness(found.site).live) return json({ error: isOtherSite(found.site) ? "Verify this website first." : "The plugin on this website is not connected." }, 409);
     const loc = body.location_name ? String(body.location_name) : null;
     if (loc && !ANALYZE_COUNTRIES.includes(loc)) return json({ error: "Choose a country from the list." }, 400);
+    // A client running the analysis is a data refresh: same allowance window and cost limits (server side).
+    if (!isKeyAdmin(user)) {
+      const r = await requestRefresh(found.site, { isAdmin: false, by: `app:${String(user.email || "").toLowerCase()}`, location_name: loc });
+      return r.ok ? json({ ok: true, job_id: r.job_id, already: false, next_allowed_at: r.next_allowed_at })
+        : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: r.skipped || [] }, r.status || 400);
+    }
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
+  }
+  if (action === "refresh_state" || action === "refresh" || action === "refresh_allowance") {
+    // getVisibleSite: a client only reaches the websites linked to their own account (404 otherwise).
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const admin = isKeyAdmin(user);
+    const by = `app:${String(user.email || "").toLowerCase()}`;
+    if (action === "refresh_state") return json({ ok: true, refresh: await refreshState(found.site, admin) });
+    if (action === "refresh_allowance") {
+      if (!admin) return json({ error: "Only the DoctorFizz admin can change the refresh allowance." }, 403);
+      const allowance = String(body.allowance || "");
+      if (!ALLOWANCES.some((a) => a.key === allowance)) return json({ error: "Choose Monthly, Every 2 weeks, Weekly or Daily." }, 400);
+      const r = await setRefreshAllowance(found.site, allowance, by);
+      return r.ok ? json({ ...r, refresh: await refreshState(found.site, true) }) : json({ error: r.error }, 400);
+    }
+    if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
+    if (!siteLiveness(found.site).live) return json({ error: isOtherSite(found.site) ? "Verify this website first." : "The plugin on this website is not connected." }, 409);
+    const r = await requestRefresh(found.site, { isAdmin: admin, by });
+    return r.ok ? json({ ok: true, job_id: r.job_id, next_allowed_at: r.next_allowed_at, estimate: r.estimate })
+      : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: r.skipped || [] }, r.status || 400);
   }
   if (action.startsWith("bing_") || action === "csv_import") {
     const found = await getVisibleSite(user, String(body.site_id || ""));

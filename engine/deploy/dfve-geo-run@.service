@@ -1,0 +1,22 @@
+# One connection on /run/dfve-geo-run.sock = one run of scripts/geo-run-one.mjs (stdin/stdout = the socket).
+# It runs as root like the report GEO worker (pm2 geo-worker), on the same Chrome profiles; the two take
+# the per engine lock in .geo-sessions/locks first. When the CLI exits or passes RuntimeMaxSec, systemd
+# stops this instance's whole cgroup, so no Chrome it started can outlive it.
+[Unit]
+Description=DoctorFizz engine: one VPS AI answer run
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/drfizz
+Environment=DISPLAY=:99
+ExecStart=/usr/bin/node /opt/drfizz/scripts/geo-run-one.mjs
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Lock wait 30s + one prompt 240s + grace (the CLI stops itself first, at its deadline).
+RuntimeMaxSec=330
+KillMode=control-group
+TimeoutStopSec=15
+MemoryMax=2G

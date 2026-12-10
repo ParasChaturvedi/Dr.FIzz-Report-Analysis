@@ -23,7 +23,18 @@ single analysis DataForSEO pull when it has not happened yet (see other_monthly_
 Fewer prompts with 3 runs come first; only when that would leave fewer than
 MIN_PROMPTS prompts does the plan drop to 2 or 1 run, and the note says so.
 Every call still checks the monthly limit first and the real charge is written
-to the ledger."""
+to the ledger.
+
+VPS route, owner decision 2026-12-09: the FULL prompt set runs 3 times a month. Engines the
+VPS browser collector runs (vps_runs: Google AI Overviews, Gemini and Claude by default, and
+ChatGPT and Perplexity once the report worker has a residential proxy for them) are asked
+there on every prompt, with no DataForSEO cost. Only the other engines (ChatGPT, Perplexity
+and Google AI Mode by default) use DataForSEO, and only they are sized to the money left
+(rotating which prompts they cover each month, "N of M"). The month plan keeps a per engine
+plan (engine_plan: via, prompts, runs). Every stored run carries via ("vps" or "dataforseo").
+A VPS run that fails (blocked, captcha, timeout, lock busy, bad output) is stored with
+status "failed", has_answer False and the reason, so it is never read as "not cited", and the
+plan note says how many prompts each engine really measured ("48 of 50")."""
 from __future__ import annotations
 
 import json
@@ -129,6 +140,9 @@ def _host(u: str) -> str:
 
 
 def brand_terms(site: dict) -> list[str]:
+    """Broad brand words, used to keep branded queries out of the keyword shortlist and the prompt set
+    (excluding too much there is harmless). Never used to decide whether an AI answer mentions the site:
+    that is match_terms (ENG-02)."""
     host = budget.bare_host(site.get("host") or "")
     label = host.split(".")[0]
     terms = {host, label}
@@ -139,6 +153,51 @@ def brand_terms(site: dict) -> list[str]:
     from . import profile
     terms.update(profile.names(profile.latest(site.get("site_id") or "")))
     return sorted((t for t in terms if len(t) >= 3), key=len, reverse=True)
+
+
+# Domain labels that are ordinary words: as a bare word they match answers that never mean the site
+# ("best", "digital", "care"), so they only count as a brand when a person typed them as a profile name.
+COMMON_LABELS = frozenset("""
+the best top home shop store online digital agency media group global world web site sites news blog tech design marketing
+service services solutions studio care health clinic travel food money finance legal law app apps cloud data smart star first
+prime royal green blue red gold golden one pro plus hub zone point center centre city house life live love club team work works
+labs lab info help support direct express social seo consulting consultants partners school academy education learn doctor
+dental hotel homes realty energy power water auto cars bank pay market mart land network systems software creative print photo
+video music art style fashion beauty fitness sport sports kids baby pet pets garden build builders construction india usa
+""".split())
+MIN_LABEL = 4
+
+
+def match_terms(site: dict) -> list[str]:
+    """Words that mean this site in an AI answer (ENG-02): the bare host, the business profile's names
+    (brand, legal and old names a person typed), and the domain label only when it has at least MIN_LABEL
+    characters and is not an ordinary word (a label equal to a profile name always counts). The site_name
+    the plugin reports is not used: it is often a tagline or a generic word nobody typed as the brand."""
+    from . import profile
+    host = budget.bare_host(site.get("host") or "")
+    names = {n.strip() for n in profile.names(profile.latest(site.get("site_id") or "")) if n and len(n.strip()) >= 3}
+    terms = set(names)
+    if host:
+        terms.add(host)
+        label = host.split(".")[0]
+        if label.lower() in {n.lower() for n in names} or (len(label) >= MIN_LABEL and label.lower() not in COMMON_LABELS):
+            terms.add(label)
+    return sorted(terms, key=len, reverse=True)
+
+
+def brand_regex(terms: list[str]) -> re.Pattern | None:
+    """Whole words only: "acme" matches "Acme Ltd" and "acme.com", never "acmetools" or "macme"."""
+    terms = [t for t in terms if t]
+    if not terms:
+        return None
+    return re.compile(r"(?<![\w])(?:" + "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)) + r")(?![\w])", re.I)
+
+
+def cited_domain(domains, host: str) -> bool:
+    """Cited means the answer links to this site's own domain (or a subdomain). A source title that
+    happens to contain the brand word is not a citation of the site (ENG-02)."""
+    h = budget.bare_host(host)
+    return bool(h) and any(d == h or d.endswith("." + h) for d in domains or [])
 
 
 def other_monthly_usd(host: str, now: datetime | None = None) -> tuple[float, str]:
@@ -168,7 +227,8 @@ def passes_possible(now: datetime) -> int:
     return max(1, min(RUNS_PER_MONTH, math.ceil(days / 7)))
 
 
-def plan_month(site: dict, total: int, *, per_prompt: float | None = None, now: datetime | None = None) -> dict:
+def plan_month(site: dict, total: int, *, per_prompt: float | None = None, now: datetime | None = None,
+               engines_label: str = "every engine") -> dict:
     """{prompts, runs, note, budget}: how many prompts run this month and how many passes, sized so
     every pass fits in the money left for AI runs. Money left for AI runs = money left this month
     (LLM Mentions already paid, they run first) minus a reserve for the month's analysis DataForSEO
@@ -199,12 +259,12 @@ def plan_month(site: dict, total: int, *, per_prompt: float | None = None, now: 
             bits.append(f"Only {runs} run{'s' if runs > 1 else ''} per prompt per engine this month instead of {target}, on {n} of {total} prompts, "
                         f"to stay inside the monthly limit (USD {b['cap']:g}, {reserve_txt}). Rates from fewer runs are noisier.")
         if n < total and runs == target:
-            bits.append(f"{n} of {total} prompts run this month, {runs} time{'s' if runs > 1 else ''} each on every engine, "
+            bits.append(f"{n} of {total} prompts run this month, {runs} time{'s' if runs > 1 else ''} each on {engines_label}, "
                         f"to stay inside the monthly limit (USD {b['cap']:g}, {reserve_txt}).")
         return {"prompts": n, "runs": runs, "note": " ".join(bits) or None, "budget": money}
     return {"prompts": 0, "runs": 0, "budget": money,
             "note": (f"Not enough of this month's DataForSEO limit left for AI answer checks (USD {left:.2f} left, {reserve_txt}, about USD "
-                     f"{per_prompt:.2f} per prompt per run on every engine, {RUNS_PER_MONTH} runs a month).")}
+                     f"{per_prompt:.2f} per prompt per run on {engines_label}, {RUNS_PER_MONTH} runs a month).")}
 
 
 def target_location(site: dict) -> dict:
@@ -370,8 +430,9 @@ def _batches(answers: list[str]) -> list[list[int]]:
 
 def extract_brands_status(answers: list[str]) -> tuple[list[list[str]], list[str]]:
     """(brands per answer, status per answer). Reads the whole answer text. Status is
-    "ok", "failed" (the Claude call or its JSON failed) or "not_run" (no Claude key),
-    so an empty list is never mistaken for "no brands named"."""
+    "ok", "failed" (the Claude call or its JSON failed), "capped" (the monthly Claude limit
+    was reached, nothing paid) or "not_run" (no Claude key), so an empty list is never
+    mistaken for "no brands named"."""
     out = [[] for _ in answers]
     status = ["not_run" for _ in answers]
     if not config.ANTHROPIC_API_KEY or not answers:
@@ -384,9 +445,9 @@ def extract_brands_status(answers: list[str]) -> tuple[list[list[str]], list[str
                   "in the order they appear, reading the whole answer. Exclude publishers that are only cited as sources, and generic words. "
                   'Answer with JSON only: [{"i":0,"brands":["..."]}]\n\n' + json.dumps(payload, ensure_ascii=False))
         try:
-            msg = client.messages.create(model=config.EXTRACT_MODEL, max_tokens=8000, messages=[{"role": "user", "content": prompt}])
             from . import paid_cache
-            paid_cache.record_claude(msg, config.EXTRACT_MODEL, "brand_extraction")
+            msg = paid_cache.claude_create(client, "brand_extraction", model=config.EXTRACT_MODEL, max_tokens=8000,
+                                           messages=[{"role": "user", "content": prompt}])
             text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
             got = set()
             for d in json.loads(re.search(r"\[.*\]", text, re.S).group(0)):
@@ -395,6 +456,10 @@ def extract_brands_status(answers: list[str]) -> tuple[list[list[str]], list[str
                     got.add(d["i"])
             for i in idx:
                 status[i] = "ok" if i in got else "failed"
+        except budget.CapReached as e:  # the monthly Claude limit: nothing was paid, a later job fills these
+            log.warning("brand extraction batch at %s not run: %s", idx[0], e)
+            for i in idx:
+                status[i] = "capped"
         except Exception as e:  # noqa: BLE001 - that batch is marked failed; cited/mentioned do not depend on it
             log.warning("brand extraction batch at %s failed: %s", idx[0], type(e).__name__)
             for i in idx:
@@ -467,25 +532,138 @@ def fit_pass(site: dict, todo: list, k: int, now: datetime | None = None) -> tup
                   + (f" (real AI charges this month ran {ratio:.2f} times the estimates)." if ratio > 1.001 else "."))
 
 
+def rotate_prompts(prompts: list[dict], n: int, ms: datetime) -> list[dict]:
+    """The n prompts measured in the month starting at ms (ENG-12). Prompts are interleaved by campaign
+    (one from each campaign in turn, code order inside a campaign), so any window is spread across
+    campaigns; the window moves on by n every month, so no prompt is left out month after month."""
+    if n >= len(prompts):
+        return list(prompts)
+    if n <= 0:
+        return []
+    groups: dict = {}
+    for p in prompts:
+        groups.setdefault(p.get("campaign") or "", []).append(p)
+    order, lists = [], list(groups.values())
+    for i in range(max(len(g) for g in lists)):
+        order += [g[i] for g in lists if i < len(g)]
+    off = ((ms.year * 12 + ms.month - 1) * n) % len(order)
+    return (order[off:] + order[:off])[:n]
+
+
+def engine_name(e: str) -> str:
+    from .vps_runs import NAMES
+    return NAMES.get(e, e)
+
+
+def _names(es) -> str:
+    n = [engine_name(e) for e in es]
+    return n[0] if len(n) == 1 else ", ".join(n[:-1]) + " and " + n[-1]
+
+
+def engine_routes(engines: list[str]) -> dict:
+    """{engine: "vps" | "dataforseo"}: VPS for every engine the VPS collector runs (vps_runs), DataForSEO
+    for the rest. Google AI Mode has no local collector and always uses DataForSEO."""
+    from . import vps_runs
+    on_vps = set(vps_runs.vps_engines()) if vps_runs.configured() else set()
+    return {e: ("vps" if e in on_vps else "dataforseo") for e in engines}
+
+
 def month_plan(site: dict, prompt_set_version: int, prompts: list[dict], engines: list[str], now: datetime | None = None) -> dict:
     """This month's stored plan for the prompt set (ve_llm_month_plans), made at run 1 and then kept,
     so runs 2 and 3 ask the same prompts. A plan with no prompts and no pass yet is worked out again
-    (the limit may have been raised)."""
+    (the limit may have been raised).
+
+    engine_plan holds each engine's route and prompts: VPS engines take every prompt and every pass
+    the month still fits; DataForSEO engines are sized to the money left, priced on DataForSEO
+    engines only, and rotate which prompts they cover each month. prompt_ids is every prompt any
+    engine asks, runs_planned the most passes any engine runs."""
     now = now or _now()
     ms = month_start(now)
     q = {"site_id": site["site_id"], "month_start": ms, "prompt_set_version": prompt_set_version}
     plan = col(MONTH_PLANS).find_one(q)
     if plan and (plan.get("prompt_ids") or plan.get("passes")):
         return plan
-    # Priced at the estimates times how far real charges ran above them over the last 5 weeks.
-    ratio = ai_cost_ratio(site.get("host") or "", now, since=now - timedelta(days=35))
-    pm = plan_month(site, len(prompts), per_prompt=sum(ALL_ENGINES[e][2] for e in engines) * ratio, now=now)
-    chosen = prompts[:pm["prompts"]]
-    doc = {"month": month_label(ms), "prompt_ids": [p["_id"] for p in chosen], "prompt_codes": [p.get("code") for p in chosen],
-           "prompts_total": len(prompts), "runs_planned": pm["runs"], "engines": engines, "note": pm["note"], "budget": pm["budget"],
-           "passes": [], "created_at": now}
+    routes = engine_routes(engines)
+    vps_e = [e for e in engines if routes[e] == "vps"]
+    dfs_e = [e for e in engines if routes[e] == "dataforseo"]
+    target_runs = passes_possible(now)
+    engine_plan, bits = {}, []
+    from . import vps_runs
+    if not vps_e and vps_runs.configured():
+        src = vps_runs.capabilities().get("source") or ""
+        if src.startswith("capabilities failed"):  # said, so a month on DataForSEO only is never a silent downgrade
+            bits.append(f"The VPS AI answer route did not answer when this month's plan was made ({src}), so every engine uses DataForSEO this month.")
+    if vps_e:
+        for e in vps_e:
+            engine_plan[e] = {"via": "vps", "prompt_ids": [p["_id"] for p in prompts], "prompts_measured": len(prompts), "runs_planned": target_runs}
+        bits.append(f"{_names(vps_e)} run on the VPS browser at no DataForSEO cost: all {len(prompts)} prompts, "
+                    f"{target_runs} run{'s' if target_runs != 1 else ''} each this month.")
+        if target_runs < RUNS_PER_MONTH:
+            bits.append(f"Only {target_runs} run{'s' if target_runs != 1 else ''} per prompt on the VPS engines this month instead of "
+                        f"{RUNS_PER_MONTH}: the month ends before {RUNS_PER_MONTH} weekly passes fit.")
+    pm = {"prompts": 0, "runs": 0, "note": None, "budget": None}
+    if dfs_e:
+        if vps_e and not dataforseo.configured():  # (with no VPS engine, run() already stops when DataForSEO is not set up)
+            pm["note"] = f"{_names(dfs_e)} were not asked: DataForSEO is not set up on the engine."
+        else:
+            # Priced at the estimates times how far real charges ran above them over the last 5 weeks.
+            ratio = ai_cost_ratio(site.get("host") or "", now, since=now - timedelta(days=35))
+            label = "every engine" if not vps_e else f"{_names(dfs_e)} (DataForSEO)"
+            pm = plan_month(site, len(prompts), per_prompt=sum(ALL_ENGINES[e][2] for e in dfs_e) * ratio, now=now, engines_label=label)
+        chosen = rotate_prompts(prompts, pm["prompts"], ms)
+        for e in dfs_e:
+            engine_plan[e] = {"via": "dataforseo", "prompt_ids": [p["_id"] for p in chosen], "prompts_measured": len(chosen), "runs_planned": pm["runs"]}
+        if pm["note"]:
+            bits.append(pm["note"])
+        if 0 < len(chosen) < len(prompts):
+            who = f"{_names(dfs_e)}: " if vps_e else ""
+            bits.append(f"{who}{len(chosen)} of {len(prompts)} prompts measured this month: a different set, spread across "
+                        f"the campaigns, rotates in each month so every prompt is measured over time.")
+    measured = [p for p in prompts if any(p["_id"] in set(ep["prompt_ids"]) for ep in engine_plan.values() if ep["runs_planned"])]
+    runs_planned = max((ep["runs_planned"] for ep in engine_plan.values() if ep["prompts_measured"]), default=0)
+    note = " ".join(bits) or None
+    doc = {"month": month_label(ms), "prompt_ids": [p["_id"] for p in measured], "prompt_codes": [p.get("code") for p in measured],
+           "prompts_total": len(prompts), "prompts_measured": len(measured), "rotation": "campaign_interleaved_monthly",
+           "runs_planned": runs_planned, "engines": engines, "routes": routes, "engine_plan": engine_plan,
+           "plan_note": note, "note": note, "budget": pm["budget"], "passes": [], "created_at": now}
     col(MONTH_PLANS).update_one(q, {"$set": doc}, upsert=True)
     return col(MONTH_PLANS).find_one(q)
+
+
+def plan_engines(plan: dict, engines: list[str]) -> dict:
+    """{engine: {via, prompt_ids, runs_planned}} for the engines this month's plan covers. Plans made
+    before engine_plan existed ran every engine on DataForSEO over the plan's prompt list."""
+    ep = plan.get("engine_plan")
+    if ep:
+        return {e: ep[e] for e in engines if e in ep}
+    return {e: {"via": "dataforseo", "prompt_ids": list(plan.get("prompt_ids") or []), "runs_planned": int(plan.get("runs_planned") or 0)}
+            for e in engines if e in (plan.get("engines") or engines)}
+
+
+def coverage(site_id: str, ms: datetime, plan: dict, eplan: dict) -> dict:
+    """{engine: {via, planned, measured, failed, label}} for the month: measured = planned prompts with at
+    least one stored answer (failed runs are not answers), failed = runs stored as failed, by reason."""
+    out = {}
+    texts_by_id = {}
+    pids = {i for ep in eplan.values() for i in ep["prompt_ids"]}
+    for p in col("ve_prompts").find({"_id": {"$in": list(pids)}}, {"prompt": 1}):
+        texts_by_id[p["_id"]] = p["prompt"].lower()
+    rows = list(col("ve_platform_runs").find({"site_id": site_id, "engine": {"$in": list(eplan)}, **month_query(ms)},
+                                             {"prompt": 1, "engine": 1, "status": 1, "error_code": 1}))
+    for e, ep in eplan.items():
+        planned = {texts_by_id[i] for i in ep["prompt_ids"] if i in texts_by_id}
+        got = {(r.get("prompt") or "").lower() for r in rows if r["engine"] == e and r.get("status") != "failed"} & planned
+        failed: dict = {}
+        for r in rows:
+            if r["engine"] == e and r.get("status") == "failed":
+                failed[r.get("error_code") or "failed"] = failed.get(r.get("error_code") or "failed", 0) + 1
+        via = "VPS browser" if ep["via"] == "vps" else "DataForSEO"
+        label = f"{len(got)} of {len(planned)} prompts measured on {engine_name(e)} ({via})" if planned else \
+            f"{engine_name(e)}: no prompts planned this month ({via})"
+        if failed:
+            label += "; failed runs: " + ", ".join(f"{n} {c.replace('_', ' ')}" for c, n in sorted(failed.items()))
+        out[e] = {"via": ep["via"], "planned": len(planned), "measured": len(got), "failed": failed, "label": label}
+    return out
 
 
 def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
@@ -493,8 +671,9 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": prompt_set_version}).sort("code", 1))
     if not prompts:
         return {"status": "skipped", "note": "No prompt set yet."}
-    if not dataforseo.configured():
-        return {"status": "skipped", "note": "DataForSEO is not set up on the engine."}
+    from . import vps_runs
+    if not dataforseo.configured() and not (vps_runs.configured() and vps_runs.vps_engines()):
+        return {"status": "skipped", "note": "DataForSEO is not set up on the engine and no AI engine runs on the VPS."}
     now = _now()
     ws, ms = week_start(now), month_start(now)
     tloc = target_location(site)
@@ -504,25 +683,33 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     # Runs 2 and 3 ask only the engines run 1 was sized for (a search location found mid month
     # would otherwise add Google AI engines the month's money was not planned for).
     engines = [e for e in engines if e in (plan.get("engines") or engines)]
-    note = plan.get("note")
+    eplan = plan_engines(plan, engines)
+    engines = [e for e in engines if e in eplan]
+    note = plan.get("plan_note") if "plan_note" in plan else plan.get("note")
     if not serp_loc:
         note = " ".join(x for x in [note, "Google AI Overviews and AI Mode were skipped: no search location is known for this site yet."] if x)
     by_id = {p["_id"]: p for p in prompts}
     planned = [by_id[i] for i in plan.get("prompt_ids") or [] if i in by_id]
+    eprompts = {e: {i for i in ep["prompt_ids"] if i in by_id} for e, ep in eplan.items()}
+    eruns = {e: int(ep.get("runs_planned") or 0) for e, ep in eplan.items()}
     n, runs_planned = len(planned), int(plan.get("runs_planned") or 0)
     texts = {p["prompt"].lower() for p in planned}
     # This month's stored runs, matched by prompt text, so a prompt kept through a hand edit is not
-    # asked twice in one month. Runs stored before run numbers existed count as run 1.
+    # asked twice in one month. Runs stored before run numbers existed count as run 1. A run stored
+    # as failed is not done (a retry in the same pass asks it again), but it does count as a pass started.
     done: dict = {}
+    started: dict = {}
     last_seen = None
     for r in col("ve_platform_runs").find({"site_id": site_id, "engine": {"$in": list(ALL_ENGINES)}, **month_query(ms)},
-                                          {"prompt": 1, "engine": 1, "run_number": 1, "captured_at": 1}):
+                                          {"prompt": 1, "engine": 1, "run_number": 1, "captured_at": 1, "status": 1}):
         t = (r.get("prompt") or "").lower()
-        done.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
+        started.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
+        if r.get("status") != "failed":
+            done.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
         if t in texts and r.get("captured_at"):
             c = r["captured_at"] if r["captured_at"].tzinfo else r["captured_at"].replace(tzinfo=timezone.utc)
             last_seen = max(last_seen or c, c)
-    passes_done = max((k for (t, e), ks in done.items() if t in texts and e in engines for k in ks), default=0)
+    passes_done = max((k for (t, e), ks in started.items() if t in texts and e in engines for k in ks), default=0)
     # One new pass a week: run 1 in the month's first geo job, run 2 at least PASS_GAP later, then run 3.
     # Inside the gap, a retried or re-run job only fills the current pass.
     passes = plan.get("passes") or []
@@ -532,40 +719,47 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     same_week = last_start is not None and now - last_start < PASS_GAP
     k = (passes[-1]["run_number"] if passes else passes_done) if same_week else passes_done + 1
     period = {"month_start": ms, "period": month_label(ms), "passes_done": passes_done, "runs_planned": runs_planned}
+    routes = {e: ep["via"] for e, ep in eplan.items()}
+    period["routes"] = routes
     if not n or not runs_planned:
         return {"status": "ok", "runs": 0, "prompts": 0, "runs_per_prompt": runs_planned, "cached": False, **period,
                 "note": note or "No prompts fit this month's AI run budget."}
-    todo = [(p, e, k) for p in planned for e in engines if k not in done.get((p["prompt"].lower(), e), set())] if 1 <= k <= runs_planned else []
+    todo = [(p, e, k) for p in planned for e in engines
+            if p["_id"] in eprompts[e] and k <= eruns[e] and k not in done.get((p["prompt"].lower(), e), set())] if k >= 1 else []
     if k > runs_planned or (not todo and k == runs_planned):
         log.info("site %s: month's %s runs done, using cached data", site_id, runs_planned)
-        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": True, **period,
+        return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": True, **period,
                 "note": f"This month's {runs_planned} run{'s' if runs_planned != 1 else ''} per prompt are done, so no AI engine was asked again; "
                         f"the reports use this month's runs cached in the database until {next_month_start(now).date().isoformat()}."}
     if not todo:
         nxt = (last_start + PASS_GAP).date().isoformat() if last_start else None
-        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": True, **period,
+        return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": True, **period,
                 "note": f"Run {k} of {runs_planned} for this month is already done, so no AI engine was asked again; run {k + 1} starts "
                         f"with the weekly geo job" + (f" from {nxt}." if nxt else ".")}
-    todo, fit_note = fit_pass(site, todo, k, now)
+    vps_todo = [t for t in todo if routes.get(t[1]) == "vps"]
+    dfs_todo = [t for t in todo if routes.get(t[1]) != "vps"]
+    # Only DataForSEO calls cost money from the monthly limit; VPS runs are never trimmed by it.
+    dfs_todo, fit_note = fit_pass(site, dfs_todo, k, now)
     if fit_note:
         note = " ".join(x for x in [note, fit_note] if x)
-    if not todo:
-        return {"status": "ok", "runs": 0, "prompts": n, "runs_per_prompt": runs_planned, "cached": False, **period, "note": note}
+    if not dfs_todo and not vps_todo:
+        return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": False, **period, "note": note}
     if not same_week:
         col(MONTH_PLANS).update_one({"_id": plan["_id"]}, {"$push": {"passes": {"run_number": k, "started_at": now}}})
-    terms = brand_terms(site)
-    brand_re = re.compile("|".join(re.escape(t) for t in terms), re.I) if terms else None
+    brand_re = brand_regex(match_terms(site))
     comp_res = competitor_patterns(site)
-
-    results, errors = [], []
+    errors, full_answers, saved, failed = [], {}, [], []
+    ctx = {"site_id": site_id, "host": host, "prompt_set_version": prompt_set_version, "runs_planned": runs_planned,
+           "week_start": ws, "month_start": ms, "tloc": tloc}
 
     def one(pe):
         p, e, k = pe
         for attempt in (1, 2):
             try:
                 if e in SERP_ENGINES:
-                    return p, k, ask_serp(e, p["prompt"], host=host, site_id=site_id, job_id=job_id, location_name=serp_loc, language_code=serp_lang)
-                return p, k, ask(e, p["prompt"], host=host, site_id=site_id, job_id=job_id, location=tloc)
+                    r = ask_serp(e, p["prompt"], host=host, site_id=site_id, job_id=job_id, location_name=serp_loc, language_code=serp_lang)
+                else:
+                    r = ask(e, p["prompt"], host=host, site_id=site_id, job_id=job_id, location=tloc)
             except budget.CapReached as ex:
                 errors.append(str(ex))
                 break
@@ -573,51 +767,156 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
                 if attempt == 2 or "40101" not in str(ex):  # 40101 = DataForSEO's search engine hiccup, worth one retry
                     errors.append(f"{e}: {ex}")
                     break
-        return p, k, None
+                continue
+            # Paid for: stored at once (ENG-06), so a crash later in the pass never pays for this answer again.
+            doc = save_run(ctx, p, k, {**r, "via": "dataforseo"}, brand_re, comp_res)
+            full_answers[doc["_id"]] = r["answer"]
+            saved.append(doc)
+            return
+        return
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        for i, (p, k, r) in enumerate(pool.map(one, todo)):
-            if r:
-                results.append((p, k, r))
-            if progress and i % 8 == 0:
-                progress("ai_answers", f"{i + 1} of {len(todo)} AI answers")
+    if dfs_todo:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for i, _ in enumerate(pool.map(one, dfs_todo)):
+                if progress and i % 8 == 0:
+                    progress("ai_answers", f"{i + 1} of {len(dfs_todo)} AI answers")
 
-    answered = [i for i, (_, _, r) in enumerate(results) if r["answer"]]
-    got, got_status = extract_brands_status([results[i][2]["answer"] for i in answered])
-    brands = [[] for _ in results]
-    bstatus = ["no_answer" for _ in results]
-    for i, b, st in zip(answered, got, got_status):
-        brands[i], bstatus[i] = b, st
-    now = _now()
-    docs = []
-    for (p, k, r), named, bst in zip(results, brands, bstatus):
-        domains = sorted({_host(u) for u in r["cited_urls"] if _host(u)})
-        mentioned = bool(brand_re and brand_re.search(r["answer"]))
-        cited = any(d == host or d.endswith("." + host) for d in domains) or bool(
-            brand_re and any(brand_re.search(x) for x in r.get("cited_names") or []))
-        pos = None
-        if mentioned:
-            pos = next((i + 1 for i, b in enumerate(named) if brand_re.search(b)), None)
-        docs.append({
-            "site_id": site_id, "prompt_set_version": prompt_set_version, "prompt_id": p["_id"], "prompt_code": p.get("code"),
-            "prompt": p["prompt"], "campaign": p.get("campaign"), "engine": r["engine"], "mode": r["mode"], "model": r["model"],
-            "run_number": k, "runs_planned": runs_planned, "session_mode": r.get("session_mode"),
-            "location": r.get("location"), "location_code": r.get("location_code"), "location_param": r.get("location_param"),
-            "location_note": r.get("location_note"), "location_source": tloc["source"] if r.get("location") else None,
-            "language_code": r.get("language_code"),
-            "web_search": r.get("web_search"), "web_search_evidence": r.get("web_search_evidence"),
-            "web_search_requested": r.get("web_search_requested"), "search_results_count": r.get("search_results_count"),
-            "captured_at": now, "week_start": ws, "month_start": ms, "cited_urls": r["cited_urls"], "cited_domains": domains,
-            "cited": cited, "cited_names": r.get("cited_names") or [], "has_answer": r["has_answer"], "mentioned": mentioned, "our_position": pos,
-            "brands_named": named, "brands_status": bst,
-            "competitors_mentioned": [name for name, rx in comp_res if rx.search(r["answer"])],
-            "answer": r["answer"][:STORE_ANSWER_CHARS], "answer_chars": len(r["answer"]), "answer_truncated": len(r["answer"]) > STORE_ANSWER_CHARS,
-            "fan_out_queries": r["fan_out_queries"], "cost_usd": r["cost_usd"],
-            "source": "dataforseo_serp" if r["engine"] in SERP_ENGINES else "dataforseo_llm_responses",
-        })
-    if docs:
-        col("ve_platform_runs").insert_many(docs)
-    period["passes_done"] = max(passes_done, k if docs else 0)
-    return {"status": "ok" if docs else "error", "runs": len(docs), "prompts": n, "runs_per_prompt": runs_planned, "note": note,
-            "run_number": k, "cached": False, **period,
-            "errors": sorted(set(errors))[:5], "cited": sum(d["cited"] for d in docs), "mentioned": sum(d["mentioned"] for d in docs)}
+    vps_stats = {}
+    if vps_todo:
+        def on_result(it, r):
+            doc = save_run(ctx, it[0], it[2], r, brand_re, comp_res)
+            full_answers[doc["_id"]] = r["answer"]
+            saved.append(doc)
+
+        def on_failure(it, code, reason):
+            failed.append(save_failed(ctx, it[0], it[2], it[1], code, reason))
+
+        vps_stats = vps_runs.run_queue(vps_todo, tloc, on_result, on_failure, progress=progress)
+
+    # Brands are read afterwards, for this pass and for any answer a crashed or capped job left pending.
+    fill = fill_brands(site_id, ms, brand_re, full_answers)
+    docs = list(col("ve_platform_runs").find({"_id": {"$in": [d["_id"] for d in saved]}}, {"cited": 1, "mentioned": 1}))
+    period["passes_done"] = max(passes_done, k if (docs or failed) else 0)
+    cov = coverage(site_id, ms, plan, eplan)
+    # Said whenever it is not the plain case (every planned prompt measured on DataForSEO, nothing failed).
+    partial = any(c["measured"] < c["planned"] or c["failed"] or c["via"] == "vps" for c in cov.values())
+    cov_note = ("Coverage this month: " + "; ".join(c["label"] for c in cov.values()) + ".") if cov and partial else None
+    base = plan["plan_note"] if "plan_note" in plan else plan.get("note")
+    col(MONTH_PLANS).update_one({"_id": plan["_id"]}, {"$set": {"coverage": cov, "coverage_note": cov_note, "coverage_at": _now(),
+                                                               "plan_note": base, "note": " ".join(x for x in [base, cov_note] if x) or None}})
+    note = " ".join(x for x in [note, cov_note] if x) or None
+    for e, st in vps_stats.items():
+        for c, cnt in st["codes"].items():
+            errors.append(f"{e} (VPS): {cnt} {c.replace('_', ' ')}")
+    return {"status": "ok" if docs else "error", "runs": len(docs), "failed_runs": len(failed), "prompts": n, "prompts_total": len(prompts),
+            "runs_per_prompt": runs_planned, "note": note, "run_number": k, "cached": False, **period, "brands": fill,
+            "coverage": cov, "vps": vps_stats, "errors": sorted(set(errors))[:8], "cited": sum(bool(d.get("cited")) for d in docs),
+            "mentioned": sum(bool(d.get("mentioned")) for d in docs)}
+
+
+def run_key(site_id: str, prompt_set_version, month_start_: datetime, prompt_id, engine: str, run_number: int) -> dict:
+    """The unique identity of one stored AI run (ENG-06, unique index in db.ensure_indexes)."""
+    return {"site_id": site_id, "prompt_set_version": prompt_set_version, "month_start": month_start_, "prompt_id": prompt_id,
+            "engine": engine, "run_number": run_number}
+
+
+def save_run(ctx: dict, p: dict, k: int, r: dict, brand_re, comp_res) -> dict:
+    """Upsert one AI run as soon as its answer is back. Brands are filled in afterwards (brands_status
+    "pending" until fill_brands reads them; "no_answer" when there is no text to read)."""
+    host, tloc = ctx["host"], ctx["tloc"]
+    domains = sorted({_host(u) for u in r["cited_urls"] if _host(u)})
+    mentioned = bool(brand_re and brand_re.search(r["answer"]))
+    key = run_key(ctx["site_id"], ctx["prompt_set_version"], ctx["month_start"], p["_id"], r["engine"], k)
+    doc = {
+        **key, "prompt_code": p.get("code"), "prompt": p["prompt"], "campaign": p.get("campaign"), "mode": r["mode"], "model": r["model"],
+        "runs_planned": ctx["runs_planned"], "session_mode": r.get("session_mode"),
+        "location": r.get("location"), "location_code": r.get("location_code"), "location_param": r.get("location_param"),
+        "location_note": r.get("location_note"), "location_source": tloc["source"] if r.get("location") else None,
+        "language_code": r.get("language_code"),
+        "web_search": r.get("web_search"), "web_search_evidence": r.get("web_search_evidence"),
+        "web_search_requested": r.get("web_search_requested"), "search_results_count": r.get("search_results_count"),
+        "captured_at": _now(), "week_start": ctx["week_start"], "cited_urls": r["cited_urls"], "cited_domains": domains,
+        "cited": cited_domain(domains, host), "cited_names": r.get("cited_names") or [], "has_answer": r["has_answer"],
+        "mentioned": mentioned, "our_position": None, "brands_named": [], "brands_status": "pending" if r["answer"] else "no_answer",
+        "competitors_mentioned": [name for name, rx in comp_res if rx.search(r["answer"])],
+        "answer": r["answer"][:STORE_ANSWER_CHARS], "answer_chars": len(r["answer"]), "answer_truncated": len(r["answer"]) > STORE_ANSWER_CHARS,
+        "fan_out_queries": r["fan_out_queries"], "cost_usd": r["cost_usd"],
+        "source": r.get("source") or ("dataforseo_serp" if r["engine"] in SERP_ENGINES else "dataforseo_llm_responses"),
+        "via": r.get("via") or "dataforseo", "status": "ok", "error": None, "error_code": None,
+        "proxy": r.get("proxy"), "parse_confidence": r.get("parse_confidence"),
+    }
+    got = col("ve_platform_runs").find_one_and_update(key, {"$set": doc}, upsert=True, return_document=True, projection={"_id": 1})
+    doc["_id"] = got["_id"]
+    return doc
+
+
+def save_failed(ctx: dict, p: dict, k: int, engine: str, code: str, reason: str, via: str = "vps") -> dict:
+    """Store a run that produced no real answer (blocked, captcha, timeout, lock busy, bad output) with
+    its reason. has_answer False keeps it out of every rate, cited and mentioned stay None (unknown,
+    never "not cited"), and status "failed" lets a retry of the same pass ask it again. A stored answer
+    for the same run is never replaced by a failure."""
+    key = run_key(ctx["site_id"], ctx["prompt_set_version"], ctx["month_start"], p["_id"], engine, k)
+    have = col("ve_platform_runs").find_one({**key, "status": {"$ne": "failed"}}, {"_id": 1})
+    if have:
+        return {"_id": have["_id"], **key, "status": "ok"}
+    doc = {
+        **key, "prompt_code": p.get("code"), "prompt": p["prompt"], "campaign": p.get("campaign"), "mode": None, "model": None,
+        "runs_planned": ctx["runs_planned"], "session_mode": None, "location": None, "location_code": None, "location_param": None,
+        "location_note": None, "location_source": None, "language_code": None, "web_search": None, "web_search_evidence": None,
+        "web_search_requested": None, "search_results_count": None, "captured_at": _now(), "week_start": ctx["week_start"],
+        "cited_urls": [], "cited_domains": [], "cited": None, "cited_names": [], "has_answer": False, "mentioned": None,
+        "our_position": None, "brands_named": [], "brands_status": "no_answer", "competitors_mentioned": [],
+        "answer": "", "answer_chars": 0, "answer_truncated": False, "fan_out_queries": [], "cost_usd": None,
+        "source": "vps_anthropic_api" if (via == "vps" and engine == "claude") else ("vps_browser" if via == "vps" else "dataforseo"),
+        "via": via, "status": "failed", "error": str(reason)[:500], "error_code": code,
+    }
+    got = col("ve_platform_runs").find_one_and_update(key, {"$set": doc}, upsert=True, return_document=True, projection={"_id": 1})
+    doc["_id"] = got["_id"]
+    return doc
+
+
+FILL_STATUSES = ["pending", "capped"]  # "failed" is not retried: that answer was already paid for once
+
+
+def fill_brands(site_id: str, ms: datetime, brand_re, full_answers: dict | None = None) -> dict:
+    """Read the brands named in this month's stored answers still waiting for it, and the site's
+    position among them. Uses the full answer when this job still holds it, else the stored text."""
+    full_answers = full_answers or {}
+    rows = list(col("ve_platform_runs").find({"site_id": site_id, "month_start": ms, "brands_status": {"$in": FILL_STATUSES}},
+                                             {"answer": 1, "mentioned": 1}))
+    if not rows:
+        return {"read": 0, "status": {}}
+    texts = [full_answers.get(r["_id"]) or r.get("answer") or "" for r in rows]
+    got, st = extract_brands_status(texts)
+    counts: dict = {}
+    for r, named, bst in zip(rows, got, st):
+        pos = next((i + 1 for i, b in enumerate(named) if brand_re and brand_re.search(b)), None) if r.get("mentioned") else None
+        col("ve_platform_runs").update_one({"_id": r["_id"]}, {"$set": {"brands_named": named, "brands_status": bst, "our_position": pos}})
+        counts[bst] = counts.get(bst, 0) + 1
+    return {"read": len(rows), "status": counts}
+
+
+def rescore_runs(site: dict, months: list[datetime] | None = None) -> dict:
+    """Score stored runs again with the whole word brand match and domain only citations (ENG-02).
+    Runs on the database the engine is set to: try it on drfizz_paritytest first, then backfill.
+    A truncated stored answer only ever gains a mention (the cut text may have held one)."""
+    site_id, host = site["site_id"], budget.bare_host(site.get("host") or "")
+    brand_re = brand_regex(match_terms(site))
+    q = {"site_id": site_id, "status": {"$ne": "failed"}}  # a failed run has no answer to score
+    if months:
+        q["month_start"] = {"$in": [month_start(m) for m in months]}
+    changed = seen = 0
+    for r in col("ve_platform_runs").find(q, {"answer": 1, "answer_truncated": 1, "cited_domains": 1, "cited_urls": 1, "mentioned": 1,
+                                             "cited": 1, "brands_named": 1, "our_position": 1}):
+        seen += 1
+        domains = r.get("cited_domains") or sorted({_host(u) for u in r.get("cited_urls") or [] if _host(u)})
+        mentioned = bool(brand_re and brand_re.search(r.get("answer") or ""))
+        if r.get("answer_truncated") and r.get("mentioned"):
+            mentioned = mentioned or bool(r.get("mentioned"))
+        cited = cited_domain(domains, host)
+        pos = next((i + 1 for i, b in enumerate(r.get("brands_named") or []) if brand_re and brand_re.search(b)), None) if mentioned else None
+        upd = {"mentioned": mentioned, "cited": cited, "our_position": pos}
+        if any(r.get(k) != v for k, v in upd.items()):
+            col("ve_platform_runs").update_one({"_id": r["_id"]}, {"$set": {**upd, "rescored_at": _now(), "rescore": "ENG-02"}})
+            changed += 1
+    return {"runs": seen, "changed": changed}

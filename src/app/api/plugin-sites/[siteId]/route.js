@@ -8,6 +8,7 @@ import { NextResponse } from "next/server";
 import { getVisibleSite, renewalsCol, sessionUser, siteLiveness } from "@/lib/plugin/access";
 import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { buildDashboard } from "@/lib/plugin/dashboard";
+import { refreshState } from "@/lib/plugin/refreshPolicy";
 import { PENDING, isOtherSite, verificationInfo } from "@/lib/plugin/siteVerify";
 
 export const runtime = "nodejs";
@@ -45,7 +46,12 @@ export async function GET(req, { params }) {
       last_seen_at: found.site.last_seen_at || null,
     }, { headers: noStore });
   }
-  const { limits, ...rest } = await buildDashboard(found.site, found.key);
-  const data = isKeyAdmin(user) ? { ...rest, limits } : rest; // cost figures are for the DoctorFizz admin only
+  const admin = isKeyAdmin(user);
+  const [{ limits, ...rest }, refresh] = await Promise.all([
+    buildDashboard(found.site, found.key),
+    // Refresh allowance and window for this person; costs and history only for the admin.
+    refreshState(found.site, admin).catch(() => null),
+  ]);
+  const data = admin ? { ...rest, limits, refresh } : { ...rest, refresh }; // cost figures are for the DoctorFizz admin only
   return NextResponse.json({ data: { ...data, status: found.site.status, ...lv, key_state: state } }, { headers: noStore });
 }

@@ -61,9 +61,18 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
                 "items": [{"keyword": "handmade widgets", "volume": 900, "difficulty": 20, "intent": "commercial", "position": 7,
                            "url": fake_site + "/b/", "serp_type": "organic", "cpc": None, "serp_features": None}]}
 
+    def text(it):
+        # Text that passes the deterministic checks (G05), so a written group is not asked again.
+        if it.get("field") == "seo_title":
+            return ((it.get("keyword") or "Handmade widgets") + " | Acme workshop tools for every home studio")[:60]
+        if it.get("field") == "seo_description":
+            return ("Handmade widgets for workshops and studios, built to last for decades and repaired for free "
+                    "whenever they break, so you buy once.")
+        return "A clear new opening for this page."
+
     def write(items):
         claude_calls.append([it["key"] for it in items])
-        return {it["key"]: "A clear new title for this page, 40 chars" for it in items}, None
+        return {it["key"]: text(it) for it in items}, None
     monkeypatch.setattr(dataforseo, "ranked_keywords", ranked)
     monkeypatch.setattr(copywriter, "write", write)
     from dfve import jobs
@@ -79,7 +88,10 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
     recs = list(col("ve_recommendations").find({"site_id": SID}))
     with_copy = [x for x in recs if x.get("copy")]
     assert with_copy and all(x["copy_written_at"] and x["copy_month"].month == 3 for x in with_copy)
-    assert r1["copy"]["written_now"] == len(with_copy) and r1["copy"]["month"] == "2027-03"
+    # G05: one text per URL and field for titles and descriptions, shared by every rec there.
+    items = len({(x["url"], x["copy_kind"]) for x in with_copy if x["copy_kind"] in copywriter.LIMITS}) + \
+        sum(1 for x in with_copy if x["copy_kind"] not in copywriter.LIMITS)
+    assert r1["copy"]["written_now"] == items and r1["copy"]["month"] == "2027-03"
 
     # A rec found later in the month whose text was never written waits for the monthly update (no call).
     late = with_copy[0]

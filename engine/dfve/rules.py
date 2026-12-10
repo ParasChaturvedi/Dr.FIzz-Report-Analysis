@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import defaultdict
 
 from . import ruleset
@@ -72,6 +73,8 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
     pages = crawl.get("pages") or []
     disc = crawl.get("discovery") or {}
     base = crawl.get("base")
+    # Utility and legal pages (signals.thresholds.utility_url_pattern) are not search targets.
+    utility = re.compile((ruleset.section("signals").get("thresholds") or {})["utility_url_pattern"], re.I)
     link_status = crawl.get("link_status") or {}
     out = []
 
@@ -111,7 +114,7 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
             out.append(F("title.missing", u, {"title_length": 0}, "title", "seo_title"))
         elif len(ti) > t["title_max"]:
             out.append(F("title.too_long", u, {"title": ti, "title_length": len(ti)}, "title", "seo_title", title_length=len(ti)))
-        elif len(ti) < t["title_min"]:
+        elif len(ti) < t["title_min"] and not utility.search(u):  # cart, login, legal pages: a short title is fine (ENG-05)
             out.append(F("title.too_short", u, {"title": ti, "title_length": len(ti)}, "title", "seo_title", title_length=len(ti)))
         if not m:
             out.append(F("meta.missing", u, {"meta_length": 0}, "meta[name=description]", "seo_description"))
@@ -124,7 +127,7 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
             out.append(F("h1.missing", u, {"h1_count": 0}, "h1"))
         elif len(h1) > 1:
             out.append(F("h1.multiple", u, {"h1_count": len(h1), "h1": h1[:t["h1_in_evidence"]]}, "h1", h1_count=len(h1)))
-        if p.get("word_count", 0) < t["thin_words"] and p["url"] != (home or {}).get("url"):
+        if p.get("word_count", 0) < t["thin_words"] and p["url"] != (home or {}).get("url") and not utility.search(u):
             out.append(F("content.thin", u, {"word_count": p.get("word_count")}, word_count=p.get("word_count")))
         can = p.get("canonical")
         if can and can.rstrip("/") != (p.get("final_url") or u).rstrip("/"):
@@ -132,7 +135,10 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
         if not p.get("schema_types"):
             out.append(F("schema.missing", u, {"schema_types": []}, "script[type=application/ld+json]"))
         if p.get("images_no_alt"):
-            out.append(F("img.alt_missing", u, {"images": p.get("images"), "images_no_alt": p["images_no_alt"]}, "img:not([alt])",
+            ev = {"images": p.get("images"), "images_no_alt": p["images_no_alt"]}
+            if p.get("images_no_alt_src"):
+                ev["src"] = p["images_no_alt_src"]  # the images to fix (G03)
+            out.append(F("img.alt_missing", u, ev, "img:not([alt])",
                          images=p.get("images"), images_no_alt=p["images_no_alt"]))
         broken = sorted({l for l in p.get("internal_links", []) if (link_status.get(l) or 0) >= 400})
         if broken:

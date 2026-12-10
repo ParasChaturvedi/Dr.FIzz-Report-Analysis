@@ -156,7 +156,8 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
 
 def test_signals_from_google_wp_and_geo():
     from dfve import signals
-    crawl = {"base": "https://ex.com/", "discovery": {"ai_bots": {"GPTBot": False, "ClaudeBot": True}, "llms_txt": "missing"},
+    # G10: GPTBot is a training crawler (informational); OAI-SearchBot is a search agent and fails readiness.
+    crawl = {"base": "https://ex.com/", "discovery": {"ai_bots": {"GPTBot": False, "OAI-SearchBot": False, "ClaudeBot": True}, "llms_txt": "missing"},
              "pages": [{"url": "https://ex.com/", "status": 200, "word_count": 500, "in_sitemap": True, "schema_types": [],
                         "h2": ["How much does it cost?", "What is included?"], "h3": []},
                        {"url": "https://ex.com/a/", "status": 200, "word_count": 400, "in_sitemap": True, "schema_types": []}]}

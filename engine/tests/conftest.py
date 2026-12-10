@@ -5,8 +5,11 @@ from pathlib import Path
 
 import pytest
 
-# Tests only ever touch the test database.
-os.environ["MONGODB_DB"] = "drfizz_paritytest"
+# Tests only ever touch a test database of their own (ENG-23): drfizz_paritytest_<pid>, dropped when the session
+# ends, so two test sessions at once (and fixed site ids such as engine-test-*) never see each other's data.
+TEST_DB_PREFIX = "drfizz_paritytest_"
+TEST_DB = f"{TEST_DB_PREFIX}{os.getpid()}"
+os.environ["MONGODB_DB"] = TEST_DB
 os.environ["ANTHROPIC_API_KEY"] = ""
 os.environ["DATAFORSEO_LOGIN"] = ""
 os.environ["DFVE_ENV_FILE"] = "/nonexistent"
@@ -53,6 +56,21 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         if not head:
             self.wfile.write(data)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _session_db():
+    """The session's own database is dropped at the end. Only a database named drfizz_paritytest_<pid> is ever
+    dropped (never the production db "drfizz", never the shared drfizz_paritytest). Indexes are not made here:
+    some tests store repeated legacy rows on purpose, which a unique index would refuse."""
+    from dfve import config, db
+    assert config.MONGODB_DB == TEST_DB and TEST_DB.startswith(TEST_DB_PREFIX), config.MONGODB_DB
+    yield TEST_DB
+    try:
+        if config.MONGODB_DB == TEST_DB and TEST_DB.startswith(TEST_DB_PREFIX):
+            db.client().drop_database(TEST_DB)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @pytest.fixture(scope="session")

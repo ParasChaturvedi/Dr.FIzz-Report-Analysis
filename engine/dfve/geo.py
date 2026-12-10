@@ -3,14 +3,57 @@ every week): B9 keyword shortlist, B10 prompt set (made once, then kept fixed
 so weeks compare like with like), 6.5 LLM Mentions (once a month), C3 AI answer
 runs on ChatGPT, Claude, Gemini, Perplexity and Google AI (3 runs per prompt per
 engine per month, one pass per weekly job), and F the weekly report with the SEO
-and GEO scores (AI parts from the current month's runs)."""
+and GEO scores (AI parts from the current month's runs).
+
+The keyword shortlist is rebuilt only by the month's first geo job, or when a person
+edited the shortlist or its weights since the last build (ENG-09): a new keyword set
+version every week would reset the baseline. Every step is guarded so the weekly
+report (measure.build) always runs, even when a paid step fails (ENG-14)."""
 from __future__ import annotations
 
 import logging
 import traceback
 
+from datetime import datetime, timezone
+
 from . import bing_ranks, budget, llm_mentions, llm_runs, measure, shortlist, target
 from .db import col
+
+BUILDS = "ve_shortlist_builds"  # {site_id, built_at, month_start, reason}: when the engine last rebuilt the shortlist
+log = logging.getLogger("dfve")
+
+
+def _aware(d):
+    return d.replace(tzinfo=timezone.utc) if isinstance(d, datetime) and d.tzinfo is None else d
+
+
+def shortlist_due(site_id: str, now: datetime | None = None) -> tuple[bool, str]:
+    """(rebuild now, why). Rebuilt when there is no keyword set yet, by the month's first geo job, or
+    after a hand edit of the shortlist (ve_shortlist_overrides) or of its weights (ve_shortlist_weights)."""
+    now = now or llm_runs._now()
+    if not col("ve_keyword_sets").find_one({"site_id": site_id}, {"_id": 1}):
+        return True, "no keyword set yet"
+    mark = col(BUILDS).find_one({"site_id": site_id})
+    built = _aware((mark or {}).get("built_at"))
+    if not built or built < llm_runs.month_start(now):
+        return True, "first geo job of the month"
+    ov = col("ve_shortlist_overrides").find_one({"site_id": site_id}, {"updated_at": 1}) or {}
+    if _aware(ov.get("updated_at")) and _aware(ov["updated_at"]) > built:
+        return True, "the shortlist was edited by hand"
+    w = col("ve_shortlist_weights").find_one({"site_id": site_id}, {"created_at": 1}, sort=[("version", -1)]) or {}
+    if _aware(w.get("created_at")) and _aware(w["created_at"]) > built:
+        return True, "the scoring weights were changed"
+    return False, f"kept from {built.date().isoformat()}"
+
+
+def active_prompt_set(site_id: str) -> tuple[dict | None, str | None]:
+    """The newest active prompt set that really has prompts (ENG-18). An active set with no prompts
+    (a crash between writing the set and its prompts) is marked invalid and treated as missing."""
+    ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
+    if ps and not col("ve_prompts").find_one({"site_id": site_id, "prompt_set_version": ps["version"]}, {"_id": 1}):
+        col("ve_prompt_sets").update_one({"_id": ps["_id"]}, {"$set": {"status": "invalid", "invalid_reason": "no prompts were stored for this set"}})
+        return None, f"Prompt set version {ps['version']} had no prompts stored (an earlier job stopped part way), so it was set aside and a new one is written."
+    return ps, None
 
 
 def run(job: dict, lease) -> dict:
@@ -23,27 +66,44 @@ def run(job: dict, lease) -> dict:
 
     # B9: shortlist from real data (DataForSEO ranked keywords, keyword ideas and
     # overview per profile location, Search Console), scored with the site's weights.
-    lease.progress("shortlist", "scoring keywords")
     dfs = col("ve_dfs_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
     gsc = col("ve_gsc_snapshots").find_one({"site_id": site_id, "status": "ok"}, sort=[("created_at", -1)])
-    sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
-    notes += sl["notes"]
-    kw = shortlist.save_keyword_set(site_id, sl["items"], sl["locations"], sl["weights"], sl["weights_version"],
-                                    sl["shortlist_note"], sl["notes"]) if sl["items"] else None
-    if sl["shortlist_note"]:
-        notes.append(sl["shortlist_note"])
-    if not kw:
-        notes.append("No keyword shortlist: there is no ranking data yet (DataForSEO found no keywords and Search Console is not connected or empty).")
-
-    # B10: prompt set, made once and then kept fixed.
-    ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
-    if not ps and kw:
-        lease.progress("prompts", "writing the prompt set")
-        prompts, why = shortlist.build_prompts_monthly(site, kw, gsc, brand, job["_id"])
-        if len(prompts) >= shortlist.MIN_PROMPTS and shortlist.save_prompt_set(site_id, prompts, kw["version"]):
-            ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
+    kw, ps = None, None
+    try:
+        due, why_due = shortlist_due(site_id)
+        if due:
+            lease.progress("shortlist", "scoring keywords")
+            sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
+            notes += sl["notes"]
+            kw = shortlist.save_keyword_set(site_id, sl["items"], sl["locations"], sl["weights"], sl["weights_version"],
+                                            sl["shortlist_note"], sl["notes"]) if sl["items"] else None
+            if sl["shortlist_note"]:
+                notes.append(sl["shortlist_note"])
+            if kw:
+                col(BUILDS).update_one({"site_id": site_id}, {"$set": {"built_at": llm_runs._now(), "month_start": llm_runs.month_start(),
+                                                                       "reason": why_due, "keyword_set_version": kw["version"]}}, upsert=True)
         else:
-            notes.append(why or "The prompt set could not be written.")
+            kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+            notes.append(f"Keyword shortlist {why_due} (version {kw['version']}): it is rebuilt with the month's first geo job or after a hand edit.")
+        if not kw:
+            notes.append("No keyword shortlist: there is no ranking data yet (DataForSEO found no keywords and Search Console is not connected or empty).")
+
+        # B10: prompt set, made once and then kept fixed.
+        ps, bad = active_prompt_set(site_id)
+        if bad:
+            notes.append(bad)
+        if not ps and kw:
+            lease.progress("prompts", "writing the prompt set")
+            prompts, why = shortlist.build_prompts_monthly(site, kw, gsc, brand, job["_id"])
+            if len(prompts) >= shortlist.MIN_PROMPTS and shortlist.save_prompt_set(site_id, prompts, kw["version"]):
+                ps, _ = active_prompt_set(site_id)
+            else:
+                notes.append(why or "The prompt set could not be written.")
+    except Exception as e:  # noqa: BLE001 - the weekly report still runs on the last stored sets
+        log.error("shortlist or prompt set failed: %s", traceback.format_exc())
+        notes.append(f"The keyword shortlist or prompt set step failed ({type(e).__name__}); the last stored versions are used.")
+        kw = kw or col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
+        ps = ps or active_prompt_set(site_id)[0]
 
     # Stage 3 Target: one page per keyword and prompt (optimise or create), cannibalisation.
     targets = None
@@ -86,9 +146,14 @@ def run(job: dict, lease) -> dict:
     runs = None
     if ps:
         lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini, Perplexity and Google AI")
-        runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
-        if runs.get("note"):
-            notes.append(runs["note"])
+        try:
+            runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
+            if runs.get("note"):
+                notes.append(runs["note"])
+        except Exception as e:  # noqa: BLE001 - answers already paid for are stored one by one; the report still runs
+            log.error("ai runs failed: %s", traceback.format_exc())
+            runs = {"status": "error", "error": f"{type(e).__name__}: {str(e)[:200]}"}
+            notes.append(f"The AI answer runs stopped part way ({type(e).__name__}); answers already returned are stored and are not paid for again.")
 
     # F: weekly report and scores.
     lease.progress("measure", "weekly report")
@@ -101,4 +166,5 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
     return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
-            "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or "")}
+            "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or ""),
+            "claude_budget": budget.get_budget(site.get("host") or "", "anthropic")}

@@ -13,7 +13,8 @@ export const ANALYZE_COUNTRIES = [
 ];
 
 // Queue an analysis unless one is already queued or running for the site.
-export async function enqueueAnalyze(site, { by = "app", reason = "manual", location_name = null } = {}) {
+// payload: extra job payload fields, e.g. a data refresh ({ refresh: true, reuse_prompt_set: true, ... }, refreshCore.js).
+export async function enqueueAnalyze(site, { by = "app", reason = "manual", location_name = null, payload = null } = {}) {
   const c = await jobsCol();
   if (!c || !site?.site_id) return { error: "DB unavailable" };
   const open = await c.findOne({ type: "analyze", site_id: site.site_id, status: { $in: OPEN } });
@@ -21,7 +22,7 @@ export async function enqueueAnalyze(site, { by = "app", reason = "manual", loca
   const now = new Date();
   const doc = {
     type: "analyze", site_id: site.site_id, host: site.host || null,
-    payload: location_name ? { location_name } : {},
+    payload: { ...(payload && typeof payload === "object" ? payload : {}), ...(location_name ? { location_name } : {}) },
     status: "queued", attempts: 0, lease_until: null, worker_id: null, heartbeat_at: null,
     progress: null, result: null, error: null, created_at: now, started_at: null, finished_at: null,
     requested_by: by, reason,
@@ -41,6 +42,7 @@ export async function latestAnalyze(siteId) {
     id: String(j._id), status: j.status, reason: j.reason || null, attempts: j.attempts || 0,
     progress: j.progress ? { step: j.progress.step, detail: j.progress.detail || "", at: iso(j.progress.at) } : null,
     error: j.error || null, result: j.result || null, location_name: j.payload?.location_name || null,
+    refresh: j.payload?.refresh === true, refresh_role: j.payload?.refresh_role || null,
     created_at: iso(j.created_at), started_at: iso(j.started_at), finished_at: iso(j.finished_at),
   };
 }

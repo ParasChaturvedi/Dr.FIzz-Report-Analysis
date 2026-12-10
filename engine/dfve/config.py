@@ -32,6 +32,11 @@ DATA_DIR = Path(os.environ.get("DFVE_DATA_DIR", "/var/lib/dfve"))
 
 # Must match src/lib/plugin/budget.js (DEFAULT_CAP_USD).
 DEFAULT_CAP_USD = 10.0
+# Monthly Claude (Anthropic) limit per website, and across all websites together (ENG-07). A ve_cost_caps doc
+# {host, provider: "anthropic", cost_cap_usd} overrides the site limit; host "*" overrides the global one.
+# The site default equals DEFAULT_CAP_USD so the app's getBudget(host, "anthropic") shows the same cap.
+DEFAULT_CLAUDE_CAP_USD = float(os.environ.get("DFVE_CLAUDE_CAP_USD", "10"))
+CLAUDE_GLOBAL_CAP_USD = float(os.environ.get("DFVE_CLAUDE_GLOBAL_CAP_USD", "300"))
 
 LEASE_SECONDS = 300
 HEARTBEAT_SECONDS = 60
@@ -74,3 +79,35 @@ UI_SPOT_PROMPTS = max(1, int(os.environ.get("DFVE_UI_SPOT_PROMPTS", "5")))
 # Copilot passes per prompt per month (spec decision 2: 1 or 3); 0 prompts cap = whole set.
 UI_COPILOT_RUNS = min(3, max(1, int(os.environ.get("DFVE_UI_COPILOT_RUNS", "1"))))
 UI_COPILOT_MAX_PROMPTS = max(0, int(os.environ.get("DFVE_UI_COPILOT_MAX_PROMPTS", "0")))
+
+# AI answer runs on the VPS browser (owner decision 2026-12-09): engines the report GEO
+# worker's local collector can run (Google AI Overviews, Gemini, Claude; ChatGPT and
+# Perplexity once a residential proxy is set there) run on every prompt through
+# scripts/geo-run-one.mjs; only the rest use DataForSEO. Off when no command is set and
+# the default script path does not exist (local development, tests).
+# On the VPS the engine service runs as user dfve with ProtectSystem=strict and cannot enter /opt/drfizz
+# (root's Chrome profiles, .env.local), so the CLI runs as root behind a socket-activated systemd unit
+# (engine/deploy/dfve-geo-run.socket + dfve-geo-run@.service): DFVE_VPS_RUN_SOCKET, default the socket
+# path when it exists. DFVE_VPS_RUN_CMD (a command run directly) is for local development.
+# os.path.* never raise: Path.is_file() raises PermissionError on Python 3.12 for a path dfve cannot enter.
+_VPS_DEFAULT_SOCKET = "/run/dfve-geo-run.sock"
+VPS_RUN_SOCKET = os.environ.get("DFVE_VPS_RUN_SOCKET", _VPS_DEFAULT_SOCKET if os.path.exists(_VPS_DEFAULT_SOCKET) else "").strip()
+VPS_RUN_CMD = os.environ.get("DFVE_VPS_RUN_CMD", "").strip()
+VPS_RUN_CWD = os.environ.get("DFVE_VPS_RUN_CWD", "").strip()
+# Claude through the collector is the Anthropic API with web search, billed to the report's Anthropic key
+# outside the engine's ledger and caps, so it is NOT free: it runs on the VPS only when switched on here
+# (or listed in DFVE_VPS_ENGINES); otherwise Claude stays on DataForSEO inside the monthly limit.
+VPS_CLAUDE = os.environ.get("DFVE_VPS_CLAUDE", "").strip().lower() in ("1", "true", "yes", "on")
+# Explicit VPS engine list; empty = ask the CLI (it follows the report worker's GEO_WORKER_ENGINES).
+VPS_ENGINES = [e.strip().lower() for e in os.environ.get("DFVE_VPS_ENGINES", "").split(",") if e.strip()]
+# One prompt after the engine lock is taken: launch 60s + answer 120s + close 24s + start. The CLI stops itself
+# (closing its Chrome) at lock wait + this; the caller gives it a further VPS_KILL_GRACE_SECONDS before killing it.
+VPS_TIMEOUT_SECONDS = float(os.environ.get("DFVE_VPS_TIMEOUT_SECONDS", "240"))
+VPS_KILL_GRACE_SECONDS = float(os.environ.get("DFVE_VPS_KILL_GRACE_SECONDS", "20"))
+VPS_CONCURRENCY = max(1, int(os.environ.get("DFVE_VPS_CONCURRENCY", "2")))  # engines at once; one engine is always one prompt at a time
+VPS_PACE_SECONDS = float(os.environ.get("DFVE_VPS_PACE_SECONDS", "8"))  # gap between two prompts on the same engine
+VPS_LOCK_WAIT_SECONDS = float(os.environ.get("DFVE_VPS_LOCK_WAIT_SECONDS", "30"))  # inside the CLI, per try
+VPS_LOCK_RETRIES = max(0, int(os.environ.get("DFVE_VPS_LOCK_RETRIES", "3")))
+VPS_LOCK_BACKOFF_SECONDS = float(os.environ.get("DFVE_VPS_LOCK_BACKOFF_SECONDS", "120"))
+VPS_BLOCK_STOP = max(1, int(os.environ.get("DFVE_VPS_BLOCK_STOP", "2")))  # blocked answers in a row that stop an engine for the pass
+VPS_BLOCK_BACKOFF_SECONDS = float(os.environ.get("DFVE_VPS_BLOCK_BACKOFF_SECONDS", "60"))  # pause after one block before the next prompt

@@ -24,7 +24,7 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from . import config
+from . import config, ruleset
 
 SITEMAP_PATHS = ["/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"]
 FEED_PATHS = ["/feed/", "/rss.xml"]
@@ -317,6 +317,41 @@ def clarity_summary(pages: list[dict]) -> dict:
     return {"found": bool(with_tag), "project_ids": ids[:5], "pages_with_tag": len(with_tag), "pages_checked": len(checked)}
 
 
+# ── images that need alt text (G03) ──
+ALT_SRC_IN_EVIDENCE = 10
+_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
+
+
+def _px(v) -> int | None:
+    m = re.match(r"\s*(\d+)(?:px)?\s*$", str(v or ""))
+    return int(m.group(1)) if m else None
+
+
+def _skip_image(img) -> bool:
+    """True for images that are not content: tracking pixels in <noscript> (Meta Pixel, LinkedIn insight),
+    1x1 or 0x0 images, role=presentation or none, aria-hidden and hidden images."""
+    if img.find_parent("noscript") is not None:
+        return True
+    w, h = _px(img.get("width")), _px(img.get("height"))
+    if (w is not None and w <= 1) or (h is not None and h <= 1):
+        return True
+    if (img.get("role") or "").strip().lower() in ("presentation", "none"):
+        return True
+    if (img.get("aria-hidden") or "").strip().lower() == "true" or img.has_attr("hidden"):
+        return True
+    return bool(_HIDDEN_STYLE.search(img.get("style") or ""))
+
+
+def image_alt_audit(soup: BeautifulSoup) -> dict:
+    """images: content images; images_no_alt: content images with no alt attribute at all (alt="" marks a
+    decorative image and is correct); images_no_alt_src: the src of the first of them, for the evidence."""
+    imgs = [i for i in soup.find_all("img") if not _skip_image(i)]
+    missing = [i for i in imgs if not i.has_attr("alt")]
+    srcs = [(i.get("src") or i.get("data-src") or "").strip()[:300] for i in missing]
+    return {"images": len(imgs), "images_no_alt": len(missing),
+            "images_no_alt_src": [s for s in srcs if s][:ALT_SRC_IN_EVIDENCE]}
+
+
 def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
     tag_ids = extract_tag_ids(html)
     soup = BeautifulSoup(html, "html.parser")
@@ -357,8 +392,7 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
             internal.append(norm_url(absu))
         else:
             external += 1
-    imgs = soup.find_all("img")
-    no_alt = sum(1 for i in imgs if not (i.get("alt") or "").strip())
+    img_audit = image_alt_audit(soup)  # before _text_words removes <noscript>
     html_el = soup.find("html")
     scripts = len(soup.find_all("script"))
     entity = extract_entity_text(soup)  # JSON-LD names, tables and footer text for the brand and facts families
@@ -371,7 +405,7 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
         "h1": heads["h1"], "h2": heads["h2"][:20], "h3": heads["h3"][:20],
         "word_count": words, "schema_types": sorted(set(str(t) for t in schema_types))[:20],
         "internal_links": list(dict.fromkeys(internal))[:300], "internal_link_count": len(internal), "external_link_count": external,
-        "images": len(imgs), "images_no_alt": no_alt,
+        **img_audit,
         "lang": html_el.get("lang") if html_el else None,
         "viewport": bool(soup.find("meta", attrs={"name": re.compile("^viewport$", re.I)})),
         "og_title": meta(prop="og:title"),
@@ -660,8 +694,27 @@ def build_blog_inventory(disc: dict, pagination_posts: list[dict], pages: list[d
 
 
 # ── whole site ───────────────────────────────────────────────────────────────
-# Crawlers the AI answer engines use (search/retrieval and training).
-AI_BOTS = ["GPTBot", "OAI-SearchBot", "ChatGPT-User", "ClaudeBot", "Claude-SearchBot", "PerplexityBot", "Google-Extended", "Bingbot", "Applebot-Extended"]
+# Crawlers the AI answer engines use, from the catalogue shared with the plugin (rules/ai_bots.json):
+# search, user fetch and training agents. signals.py fails readiness only for search and user agents (G10).
+def ai_bot_tokens() -> list[str]:
+    return [b["token"] for b in ruleset.ai_bots()["bots"]]
+
+
+AI_BOTS = ai_bot_tokens()
+
+
+def sample_pages(queue: list[str], base: str, max_pages: int, when: datetime | None = None) -> tuple[list[str], int, bool, int]:
+    """Pages to fetch: all of them up to max_pages. Above the cap the home page plus a slice that moves on by
+    max_pages every ISO week, so every page is checked in turn (ENG-20). Returns (queue, discovered, sampled, offset)."""
+    n = len(queue)
+    if n <= max_pages:
+        return queue, n, False, 0
+    rest = [u for u in queue if u != base]
+    take = max_pages - 1 if base in queue else max_pages
+    week = (when or datetime.now(timezone.utc)).isocalendar()
+    offset = ((week[0] * 53 + week[1]) * take) % len(rest) if rest else 0
+    picked = (rest[offset:] + rest[:offset])[:take]
+    return ([base] if base in queue else []) + picked, n, True, offset
 
 
 def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) -> dict:
@@ -679,7 +732,10 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
         disc = discover(c, base, host)
         rp = disc.pop("_robots")
         # GEO: can the AI engines' crawlers read the site, and is there an llms.txt?
-        disc["ai_bots"] = {b: bool(rp.can_fetch(b, base)) for b in AI_BOTS}
+        disc["ai_bots"] = {b: bool(rp.can_fetch(b, base)) for b in ai_bot_tokens()}
+        # Informational (G10): blocked training crawlers do not fail readiness; shown, never scored.
+        purpose = ruleset.bot_purposes()
+        disc["ai_bots_training_blocked"] = [b for b, ok in disc["ai_bots"].items() if not ok and purpose.get(b) == "training"]
         lt = _get(c, urljoin(base, "/llms.txt"))
         disc["llms_txt"] = "found" if (lt is not None and lt.status_code == 200 and "html" not in (lt.headers.get("content-type") or "")) else "missing"
         llms_text = lt.text[:DATA_TEXT_CHARS] if disc["llms_txt"] == "found" else None  # read by the brand family, not stored
@@ -712,7 +768,8 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
                 seen.add(u)
                 queue.append(u)
         blocked_by_robots = [u for u in queue if not rp.can_fetch(config.USER_AGENT, u)]
-        queue = [u for u in queue if u not in set(blocked_by_robots)][:max_pages]
+        queue = [u for u in queue if u not in set(blocked_by_robots)]
+        queue, disc["discovered_urls"], disc["sampled"], disc["sample_offset"] = sample_pages(queue, base, max_pages)
         if progress:
             progress("crawl", f"{len(queue)} pages to fetch")
 

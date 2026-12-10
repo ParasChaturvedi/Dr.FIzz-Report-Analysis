@@ -135,19 +135,32 @@ export async function scheduleLiveCheck(site, doc, { now = new Date() } = {}) {
   // A newer change on the same page and field makes older pending checks moot.
   await c.updateMany({ site_id: site.site_id, url: doc.url, field: doc.field, status: "pending" }, { $set: { status: "superseded", superseded_by: String(doc._id), updated_at: now } });
   const row = { site_id: site.site_id, host: site.host || null, change_id: String(doc._id), url: doc.url, field: doc.field,
-    expected: doc.after ?? "", previous: doc.before ?? "", attempts: 0, max_attempts: LIVE_CHECK_OFFSETS_MS.length,
+    expected: doc.after ?? "", previous: doc.before ?? "", keyword: await recKeyword(doc.recommendation_id), attempts: 0, max_attempts: LIVE_CHECK_OFFSETS_MS.length,
     status: "pending", next_due_at: now, claimed_until: null, created_at: now, updated_at: now };
   const ins = await c.insertOne(row);
   return { ...row, _id: ins.insertedId };
+}
+
+// The page's target keyword when the applied recommendation is the keyword first rule, so the live
+// check runs that rule on the served title. Null for every other rec (a striking distance keyword
+// only has to appear, not lead, so it is not checked here).
+async function recKeyword(recId) {
+  if (!recId) return null;
+  try {
+    const r = await (await col("ve_recommendations"))?.findOne({ _id: new ObjectId(String(recId)) }, { projection: { rule_id: 1, query: 1, "evidence.metrics.keyword": 1 } });
+    const k = r?.rule_id === "meta_rules.keyword_first" ? r?.evidence?.metrics?.keyword || r?.query || null : null;
+    return k ? String(k).slice(0, 200) : null;
+  } catch { return null; }
 }
 
 // Runs one check on a claimed row, writes live_check on the change, and either
 // finishes the row or sets the next due time (+10 min, +1 h from creation).
 async function runCheck(row, { fetchImpl, now = new Date() } = {}) {
   const c = await col(AF.live);
-  const r = await checkChangeLive({ url: row.url, field: row.field, after: row.expected, before: row.previous }, row.host, { fetchImpl, assertHost: assertPublicHost });
+  const r = await checkChangeLive({ url: row.url, field: row.field, after: row.expected, before: row.previous, keyword: row.keyword || null }, row.host, { fetchImpl, assertHost: assertPublicHost });
   const attempts = (row.attempts || 0) + 1;
-  const live_check = { status: r.status, seen_value: r.seen_value == null ? null : String(r.seen_value).slice(0, 2000), error: r.error || null, checked_at: now, attempts, final: false };
+  const live_check = { status: r.status, seen_value: r.seen_value == null ? null : String(r.seen_value).slice(0, 2000), error: r.error || null, checked_at: now, attempts, final: false,
+    rule_issues: r.rule_issues || [], passes_rules: r.passes_rules ?? null };
   const next = LIVE_CHECK_OFFSETS_MS[attempts];
   const done = r.status === "live" || next == null;
   live_check.final = done;

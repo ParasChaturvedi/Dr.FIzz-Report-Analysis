@@ -230,7 +230,7 @@ def _site_bits(site: dict) -> dict:
     gl = ranks.country_code(country) or "in"
     terms = llm_runs.brand_terms(site)
     return {"country": country, "proxy_country": "gb" if gl == "uk" else gl, "terms": terms,
-            "brand_re": re.compile("|".join(re.escape(t) for t in terms), re.I) if terms else None,
+            "brand_re": llm_runs.brand_regex(llm_runs.match_terms(site)),  # whole words, same terms as the API runs (ENG-02)
             "brand": (profile.names(prof) or terms or [site.get("host") or ""])[0],
             "host": budget.bare_host(site.get("host") or "")}
 

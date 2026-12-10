@@ -42,8 +42,11 @@ def limits(kind: str) -> tuple[int, int]:
     return LIMITS[kind]
 BATCH = 25
 LONG_BATCH = 8
-MAX_META = 60          # title and description drafts per analyze run (as before)
-MAX_LONG = 20          # answer-first, FAQ and anchor drafts per analyze run
+# Per copy run ceilings (they keep one run inside the job lease). How many items a run really takes is sized by
+# the Claude budget left this month (plan(), ENG-15); items over the ceiling or the budget wait for the next run.
+MAX_META = 400         # title and description drafts per copy run
+MAX_LONG = 120         # answer-first, FAQ and anchor drafts per copy run
+BUDGET_SHARE = 0.6     # at most this share of the Claude budget left this month goes on one copy run
 EVAL_MIN_SCORE = 70
 ANSWER_WORDS = (25, 100)
 FAQ_ITEMS = (2, 6)
@@ -155,6 +158,70 @@ def _keyword_ok(text: str, keyword: str | None, *, within: float | None = None, 
     return within is None or pos <= max(1, int(len(t) * within))
 
 
+def meta_thresholds() -> dict:
+    """The meta_rules family thresholds (rules/v1.yaml families.meta_rules.thresholds): the same values the crawl checks."""
+    try:
+        from . import ruleset
+        return ((ruleset.load().get("families") or {}).get("meta_rules") or {}).get("thresholds") or {}
+    except Exception:  # noqa: BLE001 - a bad ruleset never stops copy
+        return {}
+
+
+def _now_year() -> int:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).year
+
+
+def _norm_words(s: str | None) -> str:
+    """Same normalising as the meta_rules family (families/_textutil.norm_text)."""
+    return re.sub(r"[^0-9a-z]+", " ", (s or "").lower()).strip()
+
+
+def meta_issues(item: dict, v: str) -> str | None:
+    """The crawl rules a title or description draft would fire (G05): the same predicates as rules/v1.yaml
+    meta_rules (keyword first within keyword_first_max_offset characters, pipe not dash, no past year,
+    no unsourced claim, description opens with the answer) plus the striking distance keywords
+    (kw.striking_distance_title: the keyword appears in the title). None when it passes."""
+    kind = item_kind(item)
+    t = meta_thresholds()
+    now_year = item.get("now_year") or _now_year()
+    if kind == "seo_title":
+        kw = item.get("keyword")
+        if kw:
+            nk = _norm_words(kw)
+            pos = _norm_words(v).find(nk) if nk else 0
+            if pos < 0 or pos > int(t.get("keyword_first_max_offset", 3)):
+                return "keyword not first in the title"
+        for extra in item.get("include") or []:
+            if extra and extra.lower() not in v.lower():
+                return f'title does not use "{extra}"'
+        if t.get("separator_pattern") and re.search(t["separator_pattern"], v):
+            return "title uses a dash as separator"
+    if t.get("year_pattern"):
+        from .families._textutil import find_years
+        years = [y for y in find_years(v, t["year_pattern"], t.get("year_ignore_before"))
+                 if int(t.get("min_year", 2000)) <= y["year"] < now_year]
+        if years:
+            return "past year " + years[0]["raw"]
+    if t.get("claim_pattern"):
+        current = (item.get("title") if kind == "seo_title" else item.get("meta")) or ""
+        kws = " ".join([item.get("keyword") or ""] + list(item.get("include") or [])).lower()
+        for m in re.finditer(t["claim_pattern"], v, re.I):
+            word = m.group(0).strip()
+            if word.lower() == "best" and (re.search(t.get("listicle_before") or r"$^", v[:m.start()]) or "best" in kws.split()):
+                continue
+            if item.get("no_claims") or word.lower() not in current.lower():
+                return f'claim "{word}" the page does not source'
+    if kind == "seo_description":
+        if t.get("filler_pattern") and re.match(t["filler_pattern"], v, re.I):
+            return "description opens with filler"
+        low = v.lower()
+        for b in item.get("brands") or []:
+            if low.startswith(b.lower()) and (len(low) == len(b) or not low[len(b)].isalnum()):
+                return "description opens with the brand name"
+    return None
+
+
 def check(item: dict, draft):
     """Deterministic gate. Returns (clean_value, None) or (None, reason)."""
     kind = item_kind(item)
@@ -168,8 +235,9 @@ def check(item: dict, draft):
         lo, hi = limits(kind)
         if not (lo <= len(v) <= hi):
             return None, f"length {len(v)} outside {lo} to {hi}"
-        if kind == "seo_title" and not _keyword_ok(v, item.get("keyword"), within=0.4):
-            return None, "keyword not first in the title"
+        why = meta_issues(item, v)
+        if why:
+            return None, why
         bad = invented_numbers(v, src)
         if bad:
             return None, "number not in the page data: " + ", ".join(sorted(bad))
@@ -337,9 +405,7 @@ def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | N
     page = page or {}
     metrics = (finding.get("evidence") or {}).get("metrics") or {}
     if kind in LIMITS:  # same shape as before 5.11
-        return {"key": key, "field": kind, "url": finding["url"], "title": page.get("title"),
-                "meta": page.get("meta_description"), "h1": (page.get("h1") or [None])[0],
-                "excerpt": " ".join((page.get("h2") or [])[:6]), "keyword": metrics.get("keyword")}
+        return build_meta_item(key, [finding], page)
     item = {"key": key, "kind": kind, "url": finding.get("url"), "title": page.get("title"), "meta": page.get("meta_description"),
             "h1": (page.get("h1") or [None])[0], "headings": (page.get("h2") or [])[:12] + (page.get("h3") or [])[:8],
             "opening_text": (page.get("main_lead") or "")[:1200] or None,
@@ -361,8 +427,38 @@ def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | N
     return item
 
 
+def build_meta_item(key: str, findings: list[dict], page: dict | None, *, target_keyword: str | None = None,
+                    brands: list[str] | None = None) -> dict:
+    """One title or description copy request for every finding on one URL and field (G05): one text that passes all
+    of them, so every rec on that page and field carries the same text and an apply never re-fires another rule.
+    target_keyword: the page's target keyword (ve_targets), which the crawl wants at the start of the title."""
+    page = page or {}
+    kind = copy_kind(findings[0])
+    kws = [((f.get("evidence") or {}).get("metrics") or {}).get("keyword") for f in findings]
+    first = next((((f.get("evidence") or {}).get("metrics") or {}).get("keyword") for f in findings
+                  if f.get("rule_id") == "meta_rules.keyword_first"), None)
+    keyword = target_keyword or first or next((k for k in kws if k), None)
+    include = []
+    for k in kws:
+        if k and _norm_words(k) != _norm_words(keyword) and k not in include:
+            include.append(k)
+    item = {"key": key, "field": kind, "url": findings[0]["url"], "title": page.get("title"),
+            "meta": page.get("meta_description"), "h1": (page.get("h1") or [None])[0],
+            "excerpt": " ".join((page.get("h2") or [])[:6]), "keyword": keyword}
+    if kind == "seo_title" and include:
+        item["include"] = include[:3]
+    rids = sorted({f.get("rule_id") for f in findings if f.get("rule_id")})
+    if len(rids) > 1 or len(findings) > 1:
+        item["rules"] = rids
+    if "meta_rules.unsourced_claim" in rids:
+        item["no_claims"] = True
+    if kind == "seo_description" and brands:
+        item["brands"] = list(brands)
+    return item
+
+
 def select(items: list[dict]) -> list[dict]:
-    """Apply the per-run caps: titles and descriptions as before, long copy separately."""
+    """Apply the per-run ceilings: titles and descriptions, long copy separately."""
     out, meta, long_ = [], 0, 0
     for it in items:
         if item_kind(it) in LIMITS:
@@ -379,6 +475,42 @@ def item_kind(it: dict) -> str:
     return it.get("kind") or it.get("field")
 
 
+def chunk_cost(kind: str, chunk: list[dict]) -> float:
+    """Most one write call plus its review call can cost for this chunk (paid_cache.claude_estimate)."""
+    from . import paid_cache
+    prompt = WRITE_INSTRUCTIONS + "\n".join(json.dumps(_request(it), ensure_ascii=False, default=str) for it in chunk)
+    w = paid_cache.claude_estimate(config.COPY_MODEL, {"messages": [{"role": "user", "content": prompt}],
+                                                      "system": system_prompt(KIND_SKILLS.get(kind, ())),
+                                                      "max_tokens": 4000 if kind in LIMITS else 6000})
+    r = paid_cache.claude_estimate(config.COPY_MODEL, {"messages": [{"role": "user", "content": EVAL_INSTRUCTIONS + prompt}],
+                                                      "system": skill("seo-geo-content-evaluator"), "max_tokens": 3000})
+    return w + r
+
+
+def plan(items: list[dict], allowance_usd: float) -> tuple[list[dict], list[dict]]:
+    """(this run, backlog) for items already sorted by score impact (ENG-15). Items are taken in that order while the
+    estimated cost of the chunks they open fits allowance_usd and the per-run ceilings; the rest wait for a later run.
+    A cheaper kind further down the list may still fit after a dearer one did not."""
+    take, later = [], []
+    counts: dict = {}
+    spent = 0.0
+    for it in items:
+        kind = item_kind(it)
+        n = counts.get(kind, 0)
+        if n >= (MAX_META if kind in LIMITS else MAX_LONG):
+            later.append(it)
+            continue
+        size = BATCH if kind in LIMITS else LONG_BATCH
+        cost = chunk_cost(kind, [it] * size) if n % size == 0 else 0.0
+        if spent + cost > allowance_usd:
+            later.append(it)
+            continue
+        spent += cost
+        counts[kind] = n + 1
+        take.append(it)
+    return take, later
+
+
 def source_text(it: dict) -> str:
     """All the input text a draft may draw facts from."""
     parts = [it.get(k) for k in ("url", "title", "meta", "h1", "excerpt", "opening_text", "keyword", "evidence", "competitor_source")]
@@ -393,10 +525,26 @@ def _request(it: dict) -> dict:
     kind = item_kind(it)
     if kind in LIMITS:
         lo, hi = limits(kind)
-        return {"key": it["key"], "write": "SEO title" if kind == "seo_title" else "meta description",
-                "length": f"{lo} to {hi} characters", "url": it["url"], "current_title": it.get("title"),
-                "current_meta": it.get("meta"), "h1": it.get("h1"), "page_text_excerpt": (it.get("excerpt") or "")[:500],
-                "include_keyword": it.get("keyword")}
+        req = {"key": it["key"], "write": "SEO title" if kind == "seo_title" else "meta description",
+               "length": f"{lo} to {hi} characters", "url": it["url"], "current_title": it.get("title"),
+               "current_meta": it.get("meta"), "h1": it.get("h1"), "page_text_excerpt": (it.get("excerpt") or "")[:500],
+               "include_keyword": it.get("keyword")}
+        # The checks the draft must pass (G05: the same ones the crawl runs), only when there is something extra to say.
+        must = []
+        if kind == "seo_title":
+            if it.get("keyword"):
+                must.append(f'start with "{it["keyword"]}"')
+            must += [f'also use "{k}"' for k in it.get("include") or []]
+            must.append("separate parts with a pipe, never a dash")
+        else:
+            must.append("open with the answer or offer, not with filler or the brand name")
+        must.append(f"no year before {it.get('now_year') or _now_year()}")
+        must.append("no claim such as best, leading or award winning" if it.get("no_claims")
+                    else "no new claim such as best, leading or award winning")
+        req["must"] = must
+        if it.get("rules"):
+            req["fixes_rules"] = it["rules"]
+        return req
     base = {"key": it["key"], "url": it["url"], "page_title": it.get("title"), "meta": it.get("meta"), "h1": it.get("h1"),
             "headings": it.get("headings"), "opening_text": it.get("opening_text"), "query": it.get("keyword"), "problem": it.get("problem"), "evidence": it.get("evidence")}
     if kind == "answer_first":
@@ -456,9 +604,8 @@ def _call(client, system: str, prompt: str, max_tokens: int) -> dict:
     kw = {"model": config.COPY_MODEL, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
     if system:  # the skill bundles are the same on every call: let the API cache them
         kw["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
-    msg = client.messages.create(**kw)
     from . import paid_cache
-    paid_cache.record_claude(msg, config.COPY_MODEL, "copy")
+    msg = paid_cache.claude_create(client, "copy", **kw)  # inside the monthly Claude limits (ENG-07)
     return _json("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
 
 

@@ -507,9 +507,9 @@ def build_prompts_monthly(site: dict, kw_set: dict, gsc: dict | None, brand: lis
 
 def _claude(messages: list[dict]) -> str:
     import anthropic
-    msg = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY).messages.create(model=config.COPY_MODEL, max_tokens=12000, messages=messages)
     from . import paid_cache
-    paid_cache.record_claude(msg, config.COPY_MODEL, "prompt_set")
+    msg = paid_cache.claude_create(anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY), "prompt_set",
+                                   model=config.COPY_MODEL, max_tokens=12000, messages=messages)
     _CLAUDE_CALLS[0] += 1
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
@@ -601,15 +601,19 @@ def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) 
 
 
 def save_prompt_set(site_id: str, prompts: list, kw_version: int) -> dict | None:
-    """Saved only with 30 or more prompts; otherwise the previous set stays."""
+    """Saved only with 30 or more prompts; otherwise the previous set stays. The set is written as
+    "pending", then its prompts, then flipped to "active" (ENG-18): a crash part way never leaves an
+    active set with no prompts (readers only use active sets)."""
     if len(prompts) < MIN_PROMPTS:
         return None
     ps = col("ve_prompt_sets")
     last = ps.find_one({"site_id": site_id}, sort=[("version", -1)])
     v = (last["version"] + 1) if last else 1
     t = _now()
-    ps.insert_one({"site_id": site_id, "version": v, "created_at": t, "keyword_set_version": kw_version, "count": len(prompts),
-                   "status": "active", "source": "engine"})
+    sid = ps.insert_one({"site_id": site_id, "version": v, "created_at": t, "keyword_set_version": kw_version, "count": len(prompts),
+                         "status": "pending", "source": "engine"}).inserted_id
+    col("ve_prompts").delete_many({"site_id": site_id, "prompt_set_version": v})  # leftovers of a crashed attempt at this version
     col("ve_prompts").insert_many([{**p, "site_id": site_id, "prompt_set_version": v, "code": f"P{i + 1:02d}", "created_at": t}
                                    for i, p in enumerate(prompts)])
+    ps.update_one({"_id": sid}, {"$set": {"status": "active", "activated_at": _now()}})
     return {"version": v, "count": len(prompts)}

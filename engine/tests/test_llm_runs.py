@@ -126,6 +126,7 @@ def test_geo_job_runs_llm_mentions_before_the_ai_run_plan(db, monkeypatch):
     order = []
     col("plugin_sites").insert_one(SITE)
     col("ve_prompt_sets").insert_one({"site_id": SID, "version": 1, "status": "active"})
+    col("ve_prompts").insert_one({"site_id": SID, "prompt_set_version": 1, "code": "P01", "prompt": "best widgets"})
     monkeypatch.setattr(shortlist, "build_shortlist", lambda *a, **k: {"items": [], "notes": [], "shortlist_note": None, "locations": [],
                                                                          "weights": {}, "weights_version": 1})
     monkeypatch.setattr(target, "run", lambda *a, **k: {})
@@ -602,7 +603,7 @@ def test_fifty_prompt_site_three_runs_never_exceeds_the_monthly_cap(db, monkeypa
                 assert out["runs_per_prompt"] == 3 and 0 < out["prompts"] < 50 and "of 50 prompts" in out["note"]
             if wk < 3:
                 runs = list(col("ve_platform_runs").find({"site_id": SID, "run_number": wk + 1}))
-                assert len(runs) == out["prompts"] * len(llm_runs.ALL_ENGINES) and out["run_number"] == wk + 1
+                assert len(runs) == out["prompts"] * len(llm_runs.ALL_ENGINES) and out["run_number"] == wk + 1, out
                 prompts_by_pass[wk + 1] = {r["prompt"] for r in runs}
             else:
                 assert calls[0] == before and out["runs"] == 0 and out["cached"] is True

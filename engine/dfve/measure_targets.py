@@ -163,11 +163,57 @@ def baseline_report(site_id: str, b: dict | None) -> dict | None:
                                              sort=[("week_start", 1)])
 
 
+def _carried_pids(b: dict | None) -> set | None:
+    """The baseline prompts still in the current prompt set when the baseline was carried to newer
+    versions (target.freeze_baseline, ENG-09); None when it was not carried."""
+    c = (b or {}).get("carried") or {}
+    return set(c["prompt_ids"]) if c.get("prompt_ids") is not None else None
+
+
 def _baseline_ai(b: dict) -> dict:
+    pids = _carried_pids(b)
+    if pids is not None:  # carried: rates on the prompts both sets share
+        rows = [p for p in b.get("per_prompt") or [] if p.get("prompt_id") in pids]
+        ans = sum(p.get("answered") or 0 for p in rows)
+        return {"citation_rate": round(sum(p.get("cited_runs") or 0 for p in rows) / ans, 4) if ans else None,
+                "mention_rate": round(sum(p.get("mentioned_runs") or 0 for p in rows) / ans, 4) if ans else None}
     pe = b.get("per_engine") or {}
     ans = sum(e.get("answered") or 0 for e in pe.values())
     return {"citation_rate": round(sum(e.get("cited") or 0 for e in pe.values()) / ans, 4) if ans else None,
             "mention_rate": round(sum(e.get("mentioned") or 0 for e in pe.values()) / ans, 4) if ans else None}
+
+
+def _version_flag(b: dict, doc: dict) -> dict:
+    """{version_changed, carried, version_note}: whether the report's prompt set differs from the
+    baseline's (ENG-09), and on what share the comparison is made."""
+    c = b.get("carried") or {}
+    cur_ps = doc.get("prompt_set_version")
+    changed = bool(c) or (cur_ps is not None and b.get("prompt_set_version") is not None and cur_ps != b.get("prompt_set_version"))
+    note = None
+    if c:
+        note = (f"The keyword or prompt set changed since the baseline (now keyword set {c.get('keyword_set_version')}, prompt set "
+                f"{c.get('prompt_set_version')}). AI rates of the baseline use the {c.get('prompts_common')} of {c.get('prompts_baseline')} "
+                f"baseline prompts still tracked; {c.get('keywords_common')} of {c.get('keywords_baseline')} baseline keywords are still tracked.")
+    elif changed:
+        note = "The prompt set changed since the baseline, so the comparison mixes different prompts."
+    return {"version_changed": changed, "carried": {k: v for k, v in c.items() if k not in ("prompt_ids", "keywords")} or None,
+            "version_note": note}
+
+
+SCORES = ("seo_score", "geo_score")
+
+
+def score_method(doc: dict | None) -> str:
+    """The score method of a weekly report. Reports made before opt-2 carry none: their scores mixed in rankings
+    and AI citations ("outcome-1")."""
+    return (doc or {}).get("score_method") or "outcome-1"
+
+
+def _method_reason(m: str, doc: dict, other: dict | None) -> str | None:
+    if m in SCORES and other is not None and score_method(doc) != score_method(other):
+        return (f"the score method changed ({score_method(other)} to {score_method(doc)}): the scores no longer include "
+                "rankings and AI citations, so they are not compared")
+    return None
 
 
 def headline_deltas(site_id: str, doc: dict) -> dict:
@@ -179,7 +225,8 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
         if not prev:
             last.append(delta(m, get_metric(doc, m), None, _wk(ws), None, better=better, reason="no weekly report before this one"))
         else:
-            last.append(delta(m, get_metric(doc, m), get_metric(prev, m), _wk(ws), _wk(prev["week_start"]), better=better))
+            last.append(delta(m, get_metric(doc, m), get_metric(prev, m), _wk(ws), _wk(prev["week_start"]), better=better,
+                              reason=_method_reason(m, doc, prev)))
     # monthly metrics: this AI month vs the month before
     am = _ai_month(doc)
     cur_label = (doc.get("ai_period") or {}).get("period")
@@ -203,7 +250,7 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
             base.append(delta(m, get_metric(doc, m), None, _wk(ws), None, better=better, reason="no weekly report in the baseline month"))
         else:
             label = f"baseline, {_wk(brep['week_start'])}" + ("" if b.get("complete") else " (baseline month not complete)")
-            base.append(delta(m, get_metric(doc, m), get_metric(brep, m), _wk(ws), label, better=better))
+            base.append(delta(m, get_metric(doc, m), get_metric(brep, m), _wk(ws), label, better=better, reason=_method_reason(m, doc, brep)))
     bm = _aware((b or {}).get("month_start"))
     brep_ai = _newest_report_of_month(site_id, bm) if bm else None
     bai = _baseline_ai(b) if b and b.get("complete") else {}
@@ -233,7 +280,7 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
     return {"vs_last_week": last, "vs_baseline": base,
             "baseline": {"baseline_id": str(b["_id"]), "complete": bool(b.get("complete")), "period": b.get("period"),
                          "keyword_set_version": b.get("keyword_set_version"), "prompt_set_version": b.get("prompt_set_version"),
-                         "search_week": brep["week_start"] if brep else None} if b else None,
+                         "search_week": brep["week_start"] if brep else None, **_version_flag(b, doc)} if b else None,
             "method": ("change = current minus previous; rates are 0 to 1 (0.05 = 5 points). AI metrics are monthly, so their "
                        "\"vs last week\" compares this AI month with the month before.")}
 
@@ -534,13 +581,18 @@ def timeline(site_id: str, ws, weeks: int = TIMELINE_WEEKS) -> list[dict]:
         per_week[llm_runs.week_start(_aware(c["at"]))] = per_week.get(llm_runs.week_start(_aware(c["at"])), 0) + 1
         ev.append({"type": "change_" + c["action"], "at": _aware(c["at"]), "url": c.get("url"), "field": c.get("field"),
                    "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"])})
-    last_rs = None
+    last_rs = last_sm = None
     for r in col("ve_weekly_reports").find({"site_id": site_id, "week_start": {"$gte": since, "$lte": ws}}).sort("week_start", 1):
         w = _aware(r["week_start"])
         if last_rs is not None and r.get("ruleset_version") and r.get("ruleset_version") != last_rs:
             ev.append({"type": "ruleset_changed", "at": w, "from": last_rs, "to": r.get("ruleset_version")})
         last_rs = r.get("ruleset_version") or last_rs
+        if last_sm is not None and score_method(r) != last_sm:
+            ev.append({"type": "score_method_changed", "at": w, "from": last_sm, "to": score_method(r)})
+        last_sm = score_method(r)
         ev.append({"type": "weekly_report", "at": w, "week_start": w, "seo_score": r.get("seo_score"), "geo_score": r.get("geo_score"),
+                   "score_method": score_method(r), "seo_score_status": r.get("seo_score_status"), "geo_score_status": r.get("geo_score_status"),
+                   "rank_top10_share": ((r.get("results") or {}).get("rankings") or {}).get("top10_share"),
                    "gsc_clicks": r.get("gsc_clicks"), "gsc_impressions": r.get("gsc_impressions"), "citation_rate": r.get("citation_rate"),
                    "mention_rate": r.get("mention_rate"), "share_of_voice": r.get("share_of_voice"),
                    "ai_period": (r.get("ai_period") or {}).get("period"), "changes_in_week": per_week.get(w, 0)})

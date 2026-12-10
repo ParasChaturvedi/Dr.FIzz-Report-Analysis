@@ -318,7 +318,7 @@ function stageLines(d) {
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${kwCount(d.shortlist.keyword_set)} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
     ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.${d.target.ai_period ? ` Runs ${d.target.ai_period.label ? `for ${d.target.ai_period.label}` : "this month"}: ${d.target.ai_period.passes_done} of ${d.target.ai_period.runs_planned} done.` : ""}` : "AI answer checks start after the shortlist."],
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
-    ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${d.measure.weeks[0].seo_score ?? "no data"}/100, GEO ${d.measure.weeks[0].geo_score ?? "no data"}/100 this week.` : "Starts after the first analysis."],
+    ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${scoreText(d.measure.weeks[0], "seo")}, GEO ${scoreText(d.measure.weeks[0], "geo")} this week.` : "Starts after the first analysis."],
   ];
 }
 
@@ -1085,18 +1085,32 @@ function EngineCards({ cards }) {
   </>);
 }
 
-const PART_NAMES = { technical: "Technical", on_page: "On page", rankings: "Rankings (top 10)", citations: "Cited by AI", mentions: "Named by AI", readiness: "AI readiness" };
+const PART_NAMES = { technical: "Technical and indexing", on_page: "On page", readiness: "AI readiness", content: "Content for AI answers",
+  rankings: "Rankings (top 10)", citations: "Cited by AI", mentions: "Named by AI" };
 
-function ScoreCard({ title, score, parts, what }) {
+// Score method opt-2 (QA ENG-01): optimisation scores reachable to 100. Reports without score_method used the
+// old outcome method (rankings and AI citations inside the scores) and are not compared with opt-2 weeks.
+const scoreMethod = (w) => w?.score_method || "outcome-1";
+const isPartial = (w, k) => w?.[`${k}_score`] == null && w?.[`${k}_score_status`] === "partial";
+const scoreText = (w, k) => (w?.[`${k}_score`] != null ? `${w[`${k}_score`]}/100` : isPartial(w, k) ? (w[`${k}_score_partial_label`] || "partial") : "no data");
+const pctText = (v) => (v == null ? null : `${Math.round(v * 100)}%`);
+
+function ScoreCard({ title, score, parts, what, w, k }) {
   const tone = score == null ? "var(--dfs-text-muted)" : score >= 80 ? "var(--dfs-ok-fg)" : score >= 50 ? "var(--dfs-warn-fg)" : "var(--dfs-bad-fg)";
+  const partial = isPartial(w, k);
+  // Path to 100 per part (QA G17): the top 2 blockers of each part, by points.
+  const allBlockers = w?.[`${k}_blockers`] || [];
+  const byPart = Object.keys(parts || {}).map((p) => [p, allBlockers.filter((b) => b.part === p).slice(0, 2)]).filter(([, bs]) => bs.length);
+  const blockers = byPart.flatMap(([, bs]) => bs);
+  const cov = w?.[`${k}_coverage`];
   return (
     <Card variant="cream">
       <div className="flex items-center gap-2">
         <IconChip icon={title.startsWith("SEO") ? Gauge : Sparkles} />
         <div style={{ fontSize: 14, color: "var(--dfs-text-2)", fontWeight: 600 }}>{title}</div>
       </div>
-      <div className="dfs-num" style={{ fontSize: 32, fontWeight: 700, color: tone, lineHeight: 1.1, marginTop: 10 }}>{score == null ? <span style={{ fontSize: 16, fontWeight: 600 }}>No data</span> : <>{score}<span style={{ fontSize: 15, fontWeight: 500, color: "var(--dfs-text-muted)" }}> / 100</span></>}</div>
-      <div className="dfs-caption" style={{ margin: "4px 0 10px" }}>{what}</div>
+      <div className="dfs-num" style={{ fontSize: 32, fontWeight: 700, color: tone, lineHeight: 1.1, marginTop: 10 }}>{score == null ? <span style={{ fontSize: 16, fontWeight: 600 }}>{partial ? `${w[`${k}_score_partial_label`] || "partial"} (${w[`${k}_score_value`]} so far)` : "No data"}</span> : <>{score}<span style={{ fontSize: 15, fontWeight: 500, color: "var(--dfs-text-muted)" }}> / 100</span></>}</div>
+      <div className="dfs-caption" style={{ margin: "4px 0 10px" }}>{what}{cov != null ? ` Covers ${pctText(cov)} of the checks.` : ""}{partial && w[`${k}_score_reason`] ? ` ${w[`${k}_score_reason`]}` : ""}</div>
       {Object.entries(parts || {}).map(([k, v]) => (
         <div key={k} className="flex items-center gap-2" style={{ fontSize: 13, color: "var(--dfs-text-2)", marginTop: 6 }}>
           <span style={{ width: 128, flex: "0 0 auto" }}>{PART_NAMES[k] || k}</span>
@@ -1104,7 +1118,48 @@ function ScoreCard({ title, score, parts, what }) {
           <span className="dfs-num" style={{ width: 52, textAlign: "right", color: v == null ? "var(--dfs-text-muted)" : "var(--dfs-text)", fontWeight: 600 }}>{v == null ? "no data" : `${v}`}</span>
         </div>
       ))}
+      {blockers.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--dfs-text-muted)" }}>Path to 100</div>
+          {byPart.map(([p, bs]) => (
+            <div key={p} style={{ marginTop: 4 }}>
+              <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>{PART_NAMES[p] || p}</div>
+              {bs.map((b) => (
+                <div key={b.rule_id} className="flex gap-2" style={{ fontSize: 13, color: "var(--dfs-text-2)", marginTop: 2 }}>
+                  <span className="flex-1 min-w-0">{b.name}{b.scope === "site" ? "" : ` (${b.failing} of ${b.denominator})`}</span>
+                  <span className="dfs-num" style={{ fontWeight: 600 }}>+{b.points}</span>
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
     </Card>
+  );
+}
+
+// Results beside the scores (QA ENG-01): rankings, AI citations, mentions and share of voice, week by week.
+// They are outcomes of the work and never part of a score.
+function ResultTrends({ weeks }) {
+  const chrono = [...weeks].reverse();
+  const w = weeks[0] || null;
+  if (!w) return null;
+  const rk = w.results?.rankings || null;
+  const rows = [
+    ["Keywords in the Google top 10", rk?.top10_share ?? null, chrono.map((x) => x.results?.rankings?.top10_share ?? null),
+      rk ? (rk.measured ? `${rk.top10} of ${rk.measured} measured keywords. Rank checker ${rk.sources?.rank_checker ?? 0}, Search Console ${rk.sources?.gsc ?? 0}, not measured ${rk.not_measured}.` : rk.note || "Not measured this week.") : "Not recorded in this report."],
+    ["Cited by AI", w.citation_rate ?? null, chrono.map((x) => x.citation_rate ?? null), w.ai_period?.period ? `AI runs of ${monthLabel(w.ai_period.period)}.` : null],
+    ["Named by AI", w.mention_rate ?? null, chrono.map((x) => x.mention_rate ?? null), null],
+    ["Share of voice", w.share_of_voice ?? null, chrono.map((x) => x.share_of_voice ?? null),
+      w.share_of_voice_all_brands != null ? `Against tracked competitors. Against every brand AI answers name: ${pctText(w.share_of_voice_all_brands)}.` : "Against tracked competitors."],
+  ];
+  return (
+    <div className="dfs-kpis" style={{ marginTop: 12 }}>
+      {rows.map(([label, v, pts, cap]) => (
+        <KpiTile key={label} icon={label.startsWith("Keywords") ? Search : Bot} label={label} value={pctText(v)} caption={cap || undefined}
+          spark={pts.filter((x) => x != null).length > 1 ? <Sparkline points={pts.map((x) => (x == null ? null : x * 100))} /> : undefined} />
+      ))}
+    </div>
   );
 }
 
@@ -1168,11 +1223,18 @@ function ScoreBreakdown({ d }) {
   return (
     <div>
       <div className="dfs-grid2">
-        <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} what="How close the site is to fully optimised for Google." />
-        <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} what="How close the site is to being cited and named by AI answers." />
+        <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} w={w} k="seo"
+          what={scoreMethod(w) === "outcome-1" ? "Old method: rankings were part of this score." : "How much of what can be checked and fixed for search passes."} />
+        <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} w={w} k="geo"
+          what={scoreMethod(w) === "outcome-1" ? "Old method: AI citations and mentions were part of this score." : "How ready the site is to be read and quoted by AI answers."} />
       </div>
-      {w ? <div className="dfs-muted" style={{ marginTop: 8 }}>Week of {date(w.week_start)}{w.created_at ? `, updated ${when(w.created_at)}` : ""}.{w.missing?.length ? ` Not in the score yet: ${w.missing.join(", ")}.` : ""} Every recommendation is aimed at taking both scores to 100.{w.ruleset_version ? ` Ruleset ${w.ruleset_version}.` : ""}</div>
-        : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis and AI answer check. They update every week on their own." /></div>}
+      {w ? <div className="dfs-muted" style={{ marginTop: 8 }}>Week of {date(w.week_start)}{w.created_at ? `, updated ${when(w.created_at)}` : ""}.
+        {scoreMethod(w) === "outcome-1" ? " This report uses the old score method. From the next weekly report both scores count only what DoctorFizz and the plugin can check and fix." : " Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings and AI citations are results, shown below, not part of the scores."}
+        {w.pages_scored != null ? ` Scored on ${w.pages_scored}${w.pages_discovered ? ` of ${w.pages_discovered}` : ""} pages${w.pages_sampled ? " (a different slice is checked each week)" : ""}.` : ""}
+        {w.accepted_exceptions?.length ? ` ${w.accepted_exceptions.length} ${w.accepted_exceptions.length === 1 ? "finding is" : "findings are"} marked not applicable and left out.` : ""}
+        {w.missing?.length ? ` Not in this report: ${w.missing.join(", ")}.` : ""}{w.ruleset_version ? ` Ruleset ${w.ruleset_version}.` : ""}</div>
+        : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis. They update every week on their own." /></div>}
+      {w ? <><H>Results</H><ResultTrends weeks={d.measure.weeks} /></> : null}
     </div>
   );
 }
@@ -1247,11 +1309,15 @@ function AnswerLog({ d }) {
 function WeeklyTable({ weeks, note }) {
   if (!weeks.length) return <Empty title="No weekly reports yet" why={note} />;
   return (
-    <Table caption="Week by week" head={["Week", "SEO", "GEO", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"]} rows={weeks.map((x, i) => (
-      <tr key={i}><td className={td}>{date(x.week_start)}</td><td className={td}>{x.seo_score ?? ""}</td><td className={td}>{x.geo_score ?? ""}</td>
+    <><Table caption="Week by week" head={["Week", "SEO", "GEO", "Top 10", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"]} rows={weeks.map((x, i) => (
+      <tr key={i}><td className={td}>{date(x.week_start)}{scoreMethod(x) === "outcome-1" ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>old score method</div> : null}</td>
+        <td className={td}>{x.seo_score ?? (isPartial(x, "seo") ? "partial" : "")}</td><td className={td}>{x.geo_score ?? (isPartial(x, "geo") ? "partial" : "")}</td>
+        <td className={td}>{pct(x.results?.rankings?.top10_share)}</td>
         <td className={td}>{pct(x.citation_rate)}</td><td className={td}>{pct(x.mention_rate)}</td><td className={td}>{pct(x.share_of_voice)}</td>
         <td className={td}>{x.avg_rank ?? ""}</td><td className={td}>{x.gsc_clicks ?? ""}</td><td className={td}>{x.ai_referral_sessions ?? ""}</td></tr>
     ))} />
+    {weeks.some((x) => scoreMethod(x) === "outcome-1") && weeks.some((x) => scoreMethod(x) !== "outcome-1")
+      ? <div className="dfs-caption" style={{ marginTop: 4 }}>Weeks marked old score method counted rankings and AI citations inside the scores, so their scores are not comparable with later weeks.</div> : null}</>
   );
 }
 
@@ -1504,8 +1570,8 @@ function TargetMetricsTable({ rows, note }) {
   </>);
 }
 
-const EVENT_NAMES = { weekly_report: "Weekly report", change_applied: "Change applied", change_rolled_back: "Change rolled back", ai_pass: "AI answer pass", baseline_frozen: "Baseline frozen", ruleset_changed: "Ruleset changed" };
-const EVENT_COLORS = { weekly_report: "#9CA3AF", change_applied: "#16A34A", change_rolled_back: "#B91C1C", ai_pass: "#2563EB", baseline_frozen: RUST, ruleset_changed: "#7C3AED" };
+const EVENT_NAMES = { weekly_report: "Weekly report", change_applied: "Change applied", change_rolled_back: "Change rolled back", ai_pass: "AI answer pass", baseline_frozen: "Baseline frozen", ruleset_changed: "Ruleset changed", score_method_changed: "Score method changed" };
+const EVENT_COLORS = { weekly_report: "#9CA3AF", change_applied: "#16A34A", change_rolled_back: "#B91C1C", ai_pass: "#2563EB", baseline_frozen: RUST, ruleset_changed: "#7C3AED", score_method_changed: "#7C3AED" };
 const FIELD_NAMES = { seo_title: "SEO title", seo_description: "Meta description" };
 function eventText(e) {
   if (e.type === "weekly_report") return `SEO ${e.seo_score ?? "no data"}, GEO ${e.geo_score ?? "no data"}, clicks ${e.gsc_clicks ?? "no data"}, cited ${fmtMetric("citation_rate", e.citation_rate) ?? "no data"}, named ${fmtMetric("mention_rate", e.mention_rate) ?? "no data"}${e.ai_period ? ` (AI runs of ${periodText(e.ai_period)})` : ""}${e.changes_in_week ? `, ${e.changes_in_week} ${e.changes_in_week === 1 ? "change" : "changes"} that week` : ""}`;
@@ -1513,6 +1579,7 @@ function eventText(e) {
   if (e.type === "ai_pass") return `Pass ${e.pass} of ${periodText(e.period)}: ${e.runs} runs on ${(e.engines || []).map((k) => ENGINE_NAMES[k] || k).join(", ")}`;
   if (e.type === "baseline_frozen") return `${periodText(e.period) || "Baseline"}, keyword set v${e.keyword_set_version ?? "?"}, prompt set v${e.prompt_set_version ?? "?"}`;
   if (e.type === "ruleset_changed") return `from ${e.from || "none"} to ${e.to || "none"}`;
+  if (e.type === "score_method_changed") return `from ${e.from || "none"} to ${e.to || "none"}: scores before and after are not comparable`;
   return "";
 }
 
@@ -1525,14 +1592,16 @@ function TimelineChart({ events }) {
   const t0 = new Date(weeks[0].at).getTime(), t1 = Math.max(new Date(weeks[weeks.length - 1].at).getTime(), ...marks.map((m) => new Date(m.at).getTime()));
   const x = (t) => P + ((new Date(t).getTime() - t0) / Math.max(1, t1 - t0)) * (W - 2 * P);
   const yv = (v) => Hh - P - (v / 100) * (Hh - 2 * P);
-  const line = (k) => weeks.filter((w) => typeof w[k] === "number").map((w) => `${x(w.at).toFixed(1)},${yv(w[k]).toFixed(1)}`).join(" ");
+  // One line per run of weeks with the same score method: old-method and opt-2 scores are never joined (QA ENG-01).
+  const segs = weeks.reduce((a, w) => { const m = scoreMethod(w); if (!a.length || a[a.length - 1].m !== m) a.push({ m, ws: [] }); a[a.length - 1].ws.push(w); return a; }, []);
+  const lines = (k) => segs.map((sg) => sg.ws.filter((w) => typeof w[k] === "number").map((w) => `${x(w.at).toFixed(1)},${yv(w[k]).toFixed(1)}`).join(" "));
   return (
     <div className="rounded-xl p-3" style={{ background: "var(--dfs-bg-surface)", border: "1px solid var(--dfs-border)", boxShadow: "var(--dfs-shadow)", overflowX: "auto" }}>
       <svg viewBox={`0 0 ${W} ${Hh}`} width="100%" style={{ maxWidth: 1040, minWidth: 420, display: "block" }} role="img" aria-label="SEO and GEO scores by week with change markers">
         {[0, 50, 100].map((v) => <g key={v}><line x1={P} x2={W - P} y1={yv(v)} y2={yv(v)} stroke="#E5E7EB" /><text x={4} y={yv(v) + 4} fontSize="10" fill="#636A75">{v}</text></g>)}
         {marks.map((m, i) => <line key={i} x1={x(m.at)} x2={x(m.at)} y1={P - 8} y2={Hh - P} stroke={EVENT_COLORS[m.type]} strokeDasharray="3 3"><title>{`${EVENT_NAMES[m.type]} ${date(m.at)}: ${eventText(m)}`}</title></line>)}
-        <polyline points={line("seo_score")} fill="none" stroke="#1F2121" strokeWidth="2" />
-        <polyline points={line("geo_score")} fill="none" stroke={RUST} strokeWidth="2" />
+        {lines("seo_score").map((pts, i) => <polyline key={`s${i}`} points={pts} fill="none" stroke="#1F2121" strokeWidth="2" />)}
+        {lines("geo_score").map((pts, i) => <polyline key={`g${i}`} points={pts} fill="none" stroke={RUST} strokeWidth="2" />)}
         {weeks.map((w, i) => <g key={i}>{typeof w.seo_score === "number" && <circle cx={x(w.at)} cy={yv(w.seo_score)} r="2.5" fill="#1F2121"><title>{`Week of ${date(w.at)}: SEO ${w.seo_score}`}</title></circle>}
           {typeof w.geo_score === "number" && <circle cx={x(w.at)} cy={yv(w.geo_score)} r="2.5" fill={RUST}><title>{`Week of ${date(w.at)}: GEO ${w.geo_score}`}</title></circle>}</g>)}
         <text x={P} y={Hh - 8} fontSize="10" fill="#636A75">{date(weeks[0].at)}</text>
@@ -1855,6 +1924,8 @@ function RunAnalysisCard({ d, busy, onRun, canRun }) {
   const [country, setCountry] = useState("");
   const job = d.engine?.job;
   const running = job && ["queued", "running"].includes(job.status);
+  // For a client a new analysis is a data refresh: held by the refresh allowance the admin set (checked on the server too).
+  const held = d.refresh && !d.refresh.cost && !d.refresh.can_refresh && !running;
   return (
     <Card>
       <div className="flex flex-wrap items-start gap-4 justify-between">
@@ -1873,9 +1944,10 @@ function RunAnalysisCard({ d, busy, onRun, canRun }) {
                 {(d.engine?.countries || []).map((c) => <option key={c} value={c}>{c}</option>)}
               </select>
             </label>
-            <button onClick={() => onRun(country)} disabled={busy || running} style={btn(true)}>{running ? "Analysis running" : busy ? "Starting..." : "Run analysis now"}</button>
+            <button onClick={() => onRun(country)} disabled={busy || running || held} style={btn(true)}>{running ? "Analysis running" : busy ? "Starting..." : "Run analysis now"}</button>
           </div>
         )}
+        {canRun && held && d.refresh.blocked_reason && <div className="dfs-caption" style={{ flexBasis: "100%", textAlign: "right" }}>{d.refresh.blocked_reason}</div>}
       </div>
       <div className="mt-4" style={{ borderTop: "1px solid var(--dfs-border)", paddingTop: 12 }}><JobLine job={job} /></div>
     </Card>
@@ -2323,6 +2395,8 @@ function OverviewSection({ d, goTo }) {
   const weeks = d.measure.weeks || [];
   const w = weeks[0] || null;
   const chrono = [...weeks].reverse();
+  // Score sparklines only join weeks of the same score method (old outcome scores are not comparable).
+  const sameMethod = chrono.filter((x) => scoreMethod(x) === scoreMethod(w));
   const t = d.target;
   const proposed = d.recommend.items.filter((r) => r.status === "proposed").length;
   let runs = 0, cited = 0;
@@ -2335,12 +2409,12 @@ function OverviewSection({ d, goTo }) {
   return (
     <div className="dfs-stack">
       <div className="dfs-kpis">
-        <KpiTile icon={Gauge} label="SEO score" value={w?.seo_score ?? null} unit=" / 100"
-          caption={w ? `Week of ${date(w.week_start)}` : d.measure.note || "Worked out after the first analysis."}
-          spark={<Sparkline points={chrono.map((x) => x.seo_score)} color="#1F2121" />} />
-        <KpiTile icon={Sparkles} label="GEO score" value={w?.geo_score ?? null} unit=" / 100"
-          caption={w ? `Week of ${date(w.week_start)}` : d.measure.note || "Worked out after the first AI answer check."}
-          spark={<Sparkline points={chrono.map((x) => x.geo_score)} />} />
+        <KpiTile icon={Gauge} label="SEO score" value={w?.seo_score ?? (isPartial(w, "seo") ? "Partial" : null)} unit={w?.seo_score != null ? " / 100" : undefined}
+          caption={w ? (isPartial(w, "seo") ? `${w.seo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`) : d.measure.note || "Worked out after the first analysis."}
+          spark={<Sparkline points={sameMethod.map((x) => x.seo_score)} color="#1F2121" />} />
+        <KpiTile icon={Sparkles} label="GEO score" value={w?.geo_score ?? (isPartial(w, "geo") ? "Partial" : null)} unit={w?.geo_score != null ? " / 100" : undefined}
+          caption={w ? (isPartial(w, "geo") ? `${w.geo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`) : d.measure.note || "Worked out after the first analysis."}
+          spark={<Sparkline points={sameMethod.map((x) => x.geo_score)} />} />
         <KpiTile icon={Clock3} label="Waiting for approval" value={d.recommend.items.length ? proposed : null}
           caption={d.recommend.items.length ? `${d.recommend.items.length} recommendations in total` : d.recommend.note || "No recommendations yet."}
           onClick={() => goTo("recommend", "rec-list")} ariaLabel={`Waiting for approval: ${d.recommend.items.length ? proposed : "no data"}. Open recommendations.`} />
@@ -2396,11 +2470,23 @@ function EngineBaseline({ d }) {
   </>);
 }
 
-const REC_STATUS = { proposed: ["warn", "Waiting"], approved: ["ok", "Approved"], applied: ["ok", "Applied"], rejected: ["idle", "Rejected"] };
+const REC_STATUS = { proposed: ["warn", "Waiting"], approved: ["ok", "Approved"], applied: ["ok", "Applied"], verified: ["ok", "Applied and verified"],
+  applied_not_fixed: ["warn", "Applied, still failing"], rejected: ["idle", "Rejected"], not_applicable: ["idle", "Not applicable"] };
+// Score points one fix of this rec gains (QA G17), from the latest weekly report's blockers.
+function recPoints(r, w) {
+  if (!w || !r?.rule_id) return null;
+  for (const k of ["seo", "geo"]) {
+    const b = (w[`${k}_blockers`] || []).find((x) => x.rule_id === r.rule_id);
+    if (b) return { score: k.toUpperCase(), points: b.points_per_fix };
+  }
+  return null;
+}
 function RecRow({ r, d, busy, decide }) {
   const x = recRefs(r);
   const [tone, word] = REC_STATUS[r.status] || ["idle", r.status];
-  const canDecide = r.status === "proposed" && d.live && d.key_state === "active" && d.capabilities?.apply !== false;
+  const pts = recPoints(r, d.measure?.weeks?.[0]);
+  const applyMode = d.capabilities?.apply === false ? "Fixed by hand" : r.apply ? "The plugin applies it after approval" : "Fixed by hand";
+  const canDecide = (r.status === "proposed" || r.status === "applied_not_fixed") && d.live && d.key_state === "active" && d.capabilities?.apply !== false;
   const metrics = r.evidence?.metrics ? Object.entries(r.evidence.metrics).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${evVal(v)}`).join(", ") : "";
   const lbl = { fontSize: 12, fontWeight: 600, color: "var(--dfs-text-muted)", marginBottom: 2 };
   return (
@@ -2419,10 +2505,13 @@ function RecRow({ r, d, busy, decide }) {
           {canDecide && <>
             <button disabled={busy} onClick={() => decide(r.id, "approved")} style={btn(true, "sm")}>Approve</button>
             <button disabled={busy} onClick={() => decide(r.id, "rejected")} style={btn(false, "sm")}>Reject</button>
+            <button disabled={busy} onClick={() => decide(r.id, "not_applicable")} style={btn(false, "sm")}>Not applicable</button>
           </>}
         </div>
       </div>
-      {r.decided_by && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>Decided by {String(r.decided_by).replace(/^(app|wordpress):/, "")}</div>}
+      <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>{pts ? `+${pts.points} ${pts.score} points when fixed. ` : ""}{applyMode}.</div>
+      {r.decided_by && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>Decided by {String(r.decided_by).replace(/^(app|wordpress):/, "")}{r.exception?.reason ? `. Reason: ${r.exception.reason} (left out of the score while the evidence stays the same)` : ""}</div>}
+      {r.reraised_note && (r.status === "proposed" || r.status === "applied_not_fixed") && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{r.reraised_note}</div>}
       <div style={{ marginTop: 8, paddingLeft: 40 }}>
         <Disclosure summary="Evidence and fix" defaultOpen={r.priority === 1}>
           <div className="dfs-ev">
@@ -2450,7 +2539,8 @@ function RecRow({ r, d, busy, decide }) {
             <div style={{ gridColumn: "1 / -1" }}>
               <div style={lbl}>Suggested text</div>
               {r.copy ? <><div className="dfs-box">{r.copy}</div>{r.copy_written_at ? <div className="dfs-caption" style={{ marginTop: 4 }}>Written {date(r.copy_written_at)} (monthly)</div> : null}</>
-                : r.status === "proposed" && r.copy_pending && d.recommend.copy_next_at ? <div className="dfs-caption">Written with the monthly update on {date(d.recommend.copy_next_at)}</div> : <div className="dfs-caption">No suggested text for this one.</div>}
+                : (r.status === "proposed" || r.status === "applied_not_fixed") && r.copy_pending && /next copy run/.test(r.copy_note || "") ? <div className="dfs-caption">{r.copy_note}</div>
+                : (r.status === "proposed" || r.status === "applied_not_fixed") && r.copy_pending && d.recommend.copy_next_at ? <div className="dfs-caption">Written with the monthly update on {date(d.recommend.copy_next_at)}</div> : <div className="dfs-caption">No suggested text for this one.</div>}
             </div>
           </div>
         </Disclosure>
@@ -2477,6 +2567,155 @@ function ChangeRow({ c }) {
         <div className="dfs-caption" style={{ alignSelf: "flex-end" }}>{c.by ? `Applied by ${String(c.by).replace(/^wordpress:/, "")}` : ""}{c.approved_by ? `${c.by ? ", " : ""}approved by ${String(c.approved_by).replace(/^wordpress:/, "")}` : ""}</div>
       </div>
     </div>
+  );
+}
+
+/* ---------------- data refresh (owner decision 2026-12-09) ---------------- */
+// Data is pulled fresh once a month and cached. Per website the admin lets the client refresh it from this
+// dashboard at most monthly (default, automatic only), every 2 weeks, weekly or daily; the admin can always
+// refresh. The server enforces the window and the monthly cost limits; the UI only mirrors what it says.
+const money = (n) => (n == null ? "unknown" : `$${(Math.round(n * 100) / 100).toFixed(2)}`);
+function untilText(ms) {
+  if (ms <= 0) return "now";
+  const m = Math.ceil(ms / 60000);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h} h ${m % 60} min`;
+  return `${Math.floor(h / 24)} days ${h % 24} h`;
+}
+// Ticks once a minute so the countdown stays honest without reloading the page.
+function useNow(active) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return undefined;
+    const t = setInterval(() => setNow(Date.now()), 30000);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
+}
+const REFRESH_EVENT = { allowance_changed: "Allowance changed", refresh_queued: "Refresh started", refresh_refused: "Refresh refused" };
+const allowanceLabel = (rf, k) => rf?.allowances?.find((a) => a.key === k)?.label || k;
+
+// "Refresh data" for the client and the admin, with the disabled state and countdown from the server.
+function RefreshDataButton({ rf, siteId, act, reload, canRun, onError }) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState(null);
+  const next = rf?.next_allowed_at ? new Date(rf.next_allowed_at).getTime() : null;
+  const now = useNow(!!next);
+  if (!rf || !canRun) return null;
+  const waiting = next && next > now;
+  // Only a timed allowance opens again by itself; on Monthly the client waits for the automatic refresh.
+  const timed = !!rf.allowances?.find((a) => a.key === rf.allowance)?.days;
+  const disabled = busy || rf.running || !rf.can_refresh && (!timed || !next || waiting);
+  const descId = `${String(siteId).replace(/[^a-zA-Z0-9_-]/g, "")}-refresh-desc`;
+  const hint = rf.running ? "A refresh or analysis is running. This page updates when it finishes."
+    : rf.can_refresh || (timed && next && !waiting) ? (rf.engine_repull ? "Pulls the paid data again and reruns the measurement. The prompt set is kept." : "Reruns the crawl, checks and measurement. Paid data stays this month's cached pull until the engine update for refreshes is live.")
+    : waiting ? `Next refresh possible in ${untilText(next - now)}.`
+    : rf.blocked_reason || "";
+  const run = async () => {
+    setBusy(true); setMsg(null);
+    try {
+      await act({ action: "refresh", site_id: siteId });
+      setMsg({ tone: "ok", text: "Refresh started. This page updates when it finishes." });
+      reload();
+    } catch (e) { setMsg({ tone: "bad", text: e.message }); onError?.(); }
+    setBusy(false);
+  };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, maxWidth: 360 }}>
+      <button onClick={run} disabled={disabled} style={btn(true)} aria-describedby={descId}>
+        <RefreshCw size={16} aria-hidden="true" className={busy || rf.running ? "dfs-spin" : ""} />{busy ? "Starting..." : rf.running ? "Refreshing data" : "Refresh data"}
+      </button>
+      <span id={descId} className="dfs-caption" style={{ textAlign: "right" }}>{hint}</span>
+      {msg && <span role={msg.tone === "bad" ? "alert" : "status"} style={{ fontSize: 13, textAlign: "right", color: msg.tone === "bad" ? "var(--dfs-bad-fg)" : "var(--dfs-ok-fg)" }}>{msg.text}</span>}
+    </div>
+  );
+}
+
+// Admin control: the allowance, what each option costs, the limits, last and next refresh, and the history.
+function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
+  const [saving, setSaving] = useState(null);
+  const [err, setErr] = useState("");
+  if (!rf?.cost) return null;
+  const c = rf.cost;
+  const b = c.budgets || {};
+  const set = async (key) => {
+    if (key === rf.allowance || saving) return;
+    setSaving(key); setErr("");
+    try { await act({ action: "refresh_allowance", site_id: siteId, allowance: key }); reload(); } catch (e) { setErr(e.message); }
+    setSaving(null);
+  };
+  const row = (o) => c.by_allowance.find((x) => x.key === o.key);
+  const over = (x) => x && (x.over_cap.dataforseo || x.over_cap.anthropic);
+  return (
+    <Card>
+      <div className="flex items-start gap-3">
+        <IconChip icon={Clock3} />
+        <div className="min-w-0" style={{ flex: 1 }}>
+          <h4 className="dfs-title" style={{ margin: 0 }}>Client data refresh</h4>
+          <div className="dfs-muted dfs-prose" style={{ marginTop: 4 }}>Data is pulled fresh once a month and cached; every reader (this page, the PDF, the WordPress dashboard) reads the cache. Choose how often the client may refresh it from their dashboard. You can always refresh. A refresh keeps the prompt set, pulls the data again and reruns the measurement. The monthly limits below still apply: a refresh that would pass one is refused whole.</div>
+        </div>
+      </div>
+      <div className="dfs-seg" role="group" aria-label="Client refresh allowance" style={{ marginTop: 14 }}>
+        {rf.allowances.map((o) => {
+          const x = row(o);
+          return (
+            <button key={o.key} type="button" aria-pressed={rf.allowance === o.key} onClick={() => set(o.key)} disabled={!!saving}
+              aria-label={`${o.label}: about ${money(x?.month_usd)} a month${over(x) ? ", over a monthly limit" : ""}`} style={{ minHeight: 44, display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", lineHeight: "16px" }}>
+              <span>{saving === o.key ? "Saving..." : o.label}</span>
+              <span className="dfs-num" style={{ fontSize: 12, fontWeight: 500, color: over(x) ? "var(--dfs-warn-fg)" : "var(--dfs-text-muted)" }}>{money(x?.month_usd)} a month{c.refresh.incomplete || c.cycle.incomplete ? " or more" : ""}</span>
+            </button>
+          );
+        })}
+      </div>
+      {err && <Notice tone="bad" icon={AlertTriangle} style={{ marginTop: 10 }}>{err}</Notice>}
+      <div style={{ marginTop: 14 }}>
+        <Table caption="Estimated cost per refresh allowance" minWidth={560} head={["Allowance", "Client refreshes a month (most)", "Per refresh", "Per month (most)", "Monthly limits"]} rows={c.by_allowance.map((x) => (
+          <tr key={x.key} style={x.key === rf.allowance ? { background: "var(--dfs-bg-sunken)" } : undefined}>
+            <td className={td} style={{ fontWeight: 600 }}>{x.label}{x.key === rf.allowance ? <span className="dfs-caption"> (current)</span> : null}</td>
+            <td className={td}><span className="dfs-num">{x.max_client_refreshes}</span></td>
+            <td className={td}><span className="dfs-num">{x.per_refresh_usd == null ? "automatic only" : money(x.per_refresh_usd)}</span></td>
+            <td className={td}><span className="dfs-num">{money(x.month_usd)}</span><div className="dfs-caption">DataForSEO {money(x.month_dataforseo_usd)}, Claude {money(x.month_anthropic_usd)}</div></td>
+            <td className={td}>{over(x) ? <Pill tone="warn" dot>Over {[x.over_cap.dataforseo && "DataForSEO", x.over_cap.anthropic && "Claude"].filter(Boolean).join(" and ")} limit: later refreshes are refused</Pill> : <Pill tone="ok" dot>Fits</Pill>}</td>
+          </tr>
+        ))} />
+      </div>
+      <div className="dfs-muted dfs-prose" style={{ marginTop: 8 }}>
+        Estimates from the engine's real per call prices and this website's own counts. The automatic monthly cycle runs every prompt {c.prices.runs_per_month} times; a refresh runs each prompt once. Most a month counts the automatic cycle plus the most client refreshes the window allows.
+        {(c.refresh.incomplete || c.cycle.incomplete) ? " Parts marked unknown are not in the totals yet, so the real cost can be higher." : ""}
+      </div>
+      <Disclosure summary={`One refresh, part by part: about ${money(c.refresh.total)}`} className="mt-3">
+        <Table caption="Cost of one refresh by part" minWidth={480} head={["Part", "Provider", "Estimate", "Based on"]} rows={c.refresh.parts.map((p) => (
+          <tr key={p.key}>
+            <td className={td} style={{ fontWeight: 600 }}>{p.label}</td>
+            <td className={td}>{p.provider === "anthropic" ? "Claude" : "DataForSEO"}</td>
+            <td className={td}><span className="dfs-num">{money(p.usd)}</span></td>
+            <td className={td} style={{ color: "var(--dfs-text-muted)" }}>{p.detail}{p.key === "claude" && c.inputs?.claude_month ? ` (${c.inputs.claude_month})` : ""}</td>
+          </tr>
+        ))} />
+      </Disclosure>
+      <dl className="flex flex-wrap gap-x-8 gap-y-3" style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--dfs-border)" }}>
+        <div><dt className="dfs-caption">DataForSEO this month</dt><dd className="dfs-num" style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{b.dataforseo ? `${money(b.dataforseo.spent)} of ${money(b.dataforseo.cap)}` : "No data"}</dd></div>
+        <div><dt className="dfs-caption">Claude this month</dt><dd className="dfs-num" style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{b.anthropic ? `${money(b.anthropic.spent)} of ${money(b.anthropic.cap)}` : "No data"}</dd></div>
+        <div><dt className="dfs-caption">Data from</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{rf.data_from ? date(rf.data_from) : "not pulled yet"}</dd></div>
+        <div><dt className="dfs-caption">Last refresh</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{rf.last_refresh_at ? `${when(rf.last_refresh_at)}${rf.last_refresh_role ? `, by the ${rf.last_refresh_role}` : ""}` : "none yet"}</dd></div>
+        <div><dt className="dfs-caption">Next automatic refresh</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{date(rf.next_auto_at)}</dd></div>
+        <div><dt className="dfs-caption">Set by</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{rf.allowance_updated_by ? `${String(rf.allowance_updated_by).replace(/^app:/, "")}, ${when(rf.allowance_updated_at)}` : "default (Monthly)"}</dd></div>
+      </dl>
+      <div className="dfs-caption" style={{ marginTop: 10 }}>{canRun ? "Use Refresh data at the top of this page to refresh now. Admin refreshes are not held by the allowance." : "Refreshes need an active key and a connected website."}</div>
+      <Disclosure summary={`History (${rf.history?.length || 0})`} className="mt-3">
+        {!rf.history?.length ? <div className="dfs-muted">No refreshes or allowance changes yet.</div> : (
+          <Table caption="Refresh history" minWidth={520} head={["When", "What", "Who", "Detail"]} rows={rf.history.map((h, i) => (
+            <tr key={i}>
+              <td className={td}>{when(h.at)}</td>
+              <td className={td}><Pill tone={h.event === "refresh_refused" ? "warn" : h.event === "refresh_queued" ? "ok" : "info"}>{REFRESH_EVENT[h.event] || h.event}</Pill></td>
+              <td className={td}>{String(h.by || "").replace(/^app:/, "")}{h.role ? <div className="dfs-caption">{h.role}</div> : null}</td>
+              <td className={td} style={{ color: "var(--dfs-text-muted)", minWidth: 220 }}>{h.event === "allowance_changed" ? `${allowanceLabel(rf, h.from)} to ${allowanceLabel(rf, h.to)}` : h.refused || (h.estimate_usd != null ? `Estimated ${money(h.estimate_usd)}` : "")}</td>
+            </tr>
+          ))} />
+        )}
+      </Disclosure>
+    </Card>
   );
 }
 
@@ -2524,7 +2763,15 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   };
   const decide = async (id, decision) => {
     if (decision === "approved" && !window.confirm("Approve this recommendation? It can then be applied from WordPress.")) return;
-    try { await act({ action: "decide", site_id: siteId, id, decision }); load(); } catch (e) { setError(e.message); }
+    let reason;
+    if (decision === "not_applicable") {
+      reason = window.prompt("Why does this not apply to the page? The reason is shown next to the score, and the finding stays out of the score until the page changes.");
+      if (reason == null) return;
+    } else if (decision === "rejected") {
+      reason = window.prompt("Reject this recommendation. Optional: say why. With a reason it is left out of the score until the page changes; without one it still counts.", "");
+      if (reason == null) return;
+    }
+    try { await act({ action: "decide", site_id: siteId, id, decision, reason }); load(); } catch (e) { setError(e.message); }
   };
   const jobOpen = ["queued", "running"].includes(res?.data?.engine?.job?.status);
   useEffect(() => {
@@ -2608,9 +2855,15 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   const [eyebrow, title, purpose] = SECTION_META[tab];
   const gaps = d.recommend.items.filter((r) => r.citation_gap);
   const byView = recView === "gaps" ? gaps : d.recommend.items;
-  const statusMatch = (r) => recStatus === "all" || (recStatus === "approved" ? ["approved", "applied"].includes(r.status) : r.status === recStatus);
-  const shownRecs = byView.filter(statusMatch);
-  const countBy = (k) => byView.filter((r) => (k === "approved" ? ["approved", "applied"].includes(r.status) : r.status === k)).length;
+  // Waiting = needs a decision (also an applied change whose check still fails, QA G06); Approved = approved, applied or verified.
+  const STATUS_GROUP = { proposed: ["proposed", "applied_not_fixed"], approved: ["approved", "applied", "verified"] };
+  const inGroup = (k, st) => (STATUS_GROUP[k] || [k]).includes(st);
+  const statusMatch = (r) => recStatus === "all" || inGroup(recStatus, r.status);
+  // Highest score gain first (QA G17); recs without points keep their order after them.
+  const lastWeek = d.measure.weeks[0];
+  const shownRecs = byView.filter(statusMatch).map((r, i) => [r, recPoints(r, lastWeek)?.points ?? -1, i])
+    .sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(([r]) => r);
+  const countBy = (k) => byView.filter((r) => inGroup(k, r.status)).length;
 
   const pagesNode = byUrl ? null : (inv.status !== "ok" ? <Empty title="No pages yet" why={inv.note} /> : (
     <div>
@@ -2640,7 +2893,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
     target: [["target-baseline", "Baseline"], ["target-pages", `Target pages${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ...(d.target.ranks?.length || d.target.ranks_note ? [["target-ranks", "Rank checker"]] : []), ["target-ai", "AI answers"], ["target-sov", "Share of voice"], ["target-engines", "Engines"], ["target-spot", "Spot checks"], ["target-log", "Answer log"]],
     recommend: [["rec-list", `Recommendations (${d.recommend.items.length})`], ["rec-pages", "Page summaries"], ...(d.after_apply && (d.after_apply.indexing?.length || d.after_apply.sitemap) ? [["rec-after", "After apply"]] : []), ["rec-changes", `Change log (${d.changes.length})`]],
     measure: d.measure?.stage07 ? [["measure-trend", "Trend"], ["measure-changed", "What changed"], ["measure-ctr", "CTR by position"], ["measure-target", "Per target"], ["measure-timeline", "Timeline"], ["measure-verdicts", "Did it work"], ["measure-suggestions", "Suggestions"]] : [],
-    setup: [["setup-sources", "Data sources"], ["setup-connections", "Connections"], ["setup-profile", "Business profile"], ...(isAdmin ? [] : [["setup-website", "Website"]])],
+    setup: [["setup-sources", "Data sources"], ...(isAdmin && d.refresh?.cost ? [["setup-refresh", "Data refresh"]] : []), ["setup-connections", "Connections"], ["setup-profile", "Business profile"], ...(isAdmin ? [] : [["setup-website", "Website"]])],
   }[tab];
 
   return (
@@ -2660,6 +2913,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
           <div className="flex gap-2 flex-wrap items-center">
             <button onClick={downloadPdf} disabled={pdfBusy} style={btn(false)} aria-describedby={pdfDesc}><FileDown size={16} aria-hidden="true" />{pdfBusy ? "Building PDF..." : "Download PDF"}</button>
             <span id={pdfDesc} className="dfs-sr">Scores, weekly changes, open recommendations, targets and baseline. Paid data in it is this month's cached pull, labelled with its date.</span>
+            <RefreshDataButton rf={d.refresh} siteId={siteId} act={act} reload={reloadQuiet} canRun={canRun} />
             <button onClick={refresh} disabled={refreshing} style={ghostBtn(false)} aria-label={refreshing ? "Refreshing" : "Refresh"}><RefreshCw size={16} aria-hidden="true" className={refreshing ? "dfs-spin" : ""} />{refreshing ? "Refreshing" : "Refresh"}</button>
             {!isAdmin && <button onClick={unlink} disabled={busy} style={ghostBtn(true)}>Remove</button>}
           </div>
@@ -2670,6 +2924,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
             : <Pill tone={d.live ? "ok" : "bad"} dot>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill>}</dd></div>
           {!byUrl && <div><dt className="dfs-caption">Last seen</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{when(d.site.last_seen_at)}</dd></div>}
           {!byUrl && <div><dt className="dfs-caption">Pages</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}><span className="dfs-num">{inv.total == null ? "not synced yet" : inv.total}</span>{inv.synced_at ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}>, synced {when(inv.synced_at)}</span> : ""}</dd></div>}
+          <div><dt className="dfs-caption">Data</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{d.refresh?.label || d.data_stamp?.label || "No data pulled yet."}{d.refresh && !isAdmin ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}> Refresh allowance: {allowanceLabel(d.refresh, d.refresh.allowance)}.</span> : null}</dd></div>
           {d.key?.expires_at && <div><dt className="dfs-caption">Access until</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{soon ? <Pill tone="warn" dot>Access ends {date(d.key.expires_at)}</Pill> : date(d.key.expires_at)}</dd></div>}
         </dl>
       </Card>
@@ -2711,7 +2966,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                     <button type="button" aria-pressed={recView === "gaps"} onClick={() => setRecView("gaps")}>Citation gaps ({gaps.length})</button>
                   </div>
                   <div className="dfs-seg" role="group" aria-label="Filter by status">
-                    {[["all", "Any status"], ["proposed", "Waiting"], ["approved", "Approved"], ["rejected", "Rejected"]].map(([k, l]) => (
+                    {[["all", "Any status"], ["proposed", "Waiting"], ["approved", "Approved"], ["rejected", "Rejected"], ["not_applicable", "Not applicable"]].map(([k, l]) => (
                       <button key={k} type="button" aria-pressed={recStatus === k} onClick={() => setRecStatus(k)}>{l}{k !== "all" ? ` (${countBy(k)})` : ""}</button>
                     ))}
                   </div>
@@ -2765,6 +3020,11 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                   </tr>
                 );
               })} />
+
+              {isAdmin && d.refresh?.cost && <>
+                <H id="setup-refresh">Data refresh</H>
+                <RefreshAllowanceCard rf={d.refresh} siteId={siteId} act={act} reload={reloadQuiet} canRun={canRun} />
+              </>}
 
               <H id="setup-connections">Connections</H>
               <div className="dfs-grid2" style={{ alignItems: "start" }}>

@@ -10,6 +10,7 @@ import { inventoryCol } from "@/lib/plugin/sites";
 import { bareHost } from "@/lib/plugin/apiKeys";
 import { getBudget } from "@/lib/plugin/budget";
 import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
+import { dataStampLabel, dayDate, nextAutoAt } from "@/lib/plugin/refreshCore";
 import { getGoogleConn } from "@/lib/plugin/googleSite";
 import { clarityDashboard } from "@/lib/plugin/claritySite";
 import { gtmDashboard } from "@/lib/plugin/gtmSite";
@@ -138,7 +139,7 @@ function paidStamp(at, monthStart) {
   return {
     fetched_at: iso(at), month_start: `${m}T00:00:00.000Z`, period: m.slice(0, 7), month_label: label,
     is_current_month: isCur, refreshes_at: `${nextMonthKey(cur)}T00:00:00.000Z`,
-    label: isCur ? `Data from ${label}, refreshes on the 1st.` : `Data from ${label}, an earlier month. This month's pull has not run yet.`,
+    label: isCur ? dataStampLabel(at) : `Data from ${dayDate(at) || label}, an earlier month. This month's pull has not run yet.`,
   };
 }
 const PAID_POLICY = "Paid data (DataForSEO keyword data, AI answer checks, LLM mentions, written summaries and suggested text) is fetched once a month, stored and reused until the 1st of the next month. The crawl, rule checks, Search Console, GA4, Bing and rank checks run every week.";
@@ -406,6 +407,13 @@ export async function buildDashboard(site, key) {
     sources,
     // Which data is paid and monthly (cached) versus free and weekly.
     paid_data: { policy: PAID_POLICY, month_label: monthName(curMonth), refreshes_at: `${nextMonthKey(curMonth)}T00:00:00.000Z` },
+    // "Data from <date>, next refresh <date>": the newest paid pull (else the newest finished analysis) and the automatic refresh on the 1st.
+    data_stamp: (() => {
+      const at = dfsOk?.created_at || (job?.status === "done" ? job.finished_at : null);
+      // The next automatic refresh is the first weekly analysis on or after the 1st (worker schedule).
+      const next = nextAutoAt(job?.created_at);
+      return { data_from: iso(at), next_refresh_at: iso(next), label: dataStampLabel(at, new Date(), next) };
+    })(),
     // The analysis job (crawl, DataForSEO, rules, suggested text) runs on the engine.
     engine: { job, countries: ANALYZE_COUNTRIES },
     // Connect Google for this website (never the token itself).
@@ -555,7 +563,9 @@ export async function buildDashboard(site, key) {
     },
     measure: {
       // Per prompt rows are only sent for the latest week; older weeks keep their totals.
-      weeks: weeks.map((w, i) => strip(i === 0 ? dropStage07(w) : { ...dropStage07(w), per_prompt: undefined })),
+      // Score checklists (seo_checks, geo_checks, readiness_checks, blockers) too: older weeks keep scores, parts and results.
+      weeks: weeks.map((w, i) => strip(i === 0 ? dropStage07(w) : { ...dropStage07(w), per_prompt: undefined, seo_checks: undefined, geo_checks: undefined,
+        readiness_checks: undefined, seo_blockers: undefined, geo_blockers: undefined, accepted_exceptions: undefined })),
       // Stage 07 comparisons of the latest weekly report; shapes documented at stage07Of.
       stage07,
       sov_by_engine: lastWeek?.sov_by_engine || null,

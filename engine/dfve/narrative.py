@@ -33,7 +33,7 @@ PAGE_BATCH = 10
 PAGE_SENTENCES = (2, 3)
 RECS_PER_PAGE = 6
 TOP_ACTIONS = 3
-OPEN = ["proposed", "approved"]
+OPEN = ["proposed", "approved", "applied_not_fixed"]
 WEEKLY_FIELDS = ("seo_score", "geo_score", "citation_rate", "mention_rate", "share_of_voice", "runs", "avg_rank", "keywords_ranked",
                  "keywords_total", "gsc_clicks", "gsc_impressions", "bing_clicks", "bing_impressions", "ga4_sessions", "ai_referral_sessions")
 RATES = {"citation_rate", "mention_rate", "share_of_voice"}
@@ -91,6 +91,9 @@ def weekly_facts(site_id: str, doc: dict) -> dict:
         else:
             this[k], last[k] = a, b
             d = _delta(a, b)
+            # Scores worked out with another method (rankings and AI citations were inside them before opt-2) are not compared.
+            if k in ("seo_score", "geo_score") and prev and (doc.get("score_method") or "outcome-1") != (prev.get("score_method") or "outcome-1"):
+                d = None
             change[k] = None if d is None else f"{d:+g}"
     recs = list(col("ve_recommendations").find({"site_id": site_id, "status": {"$in": OPEN}},
                                               {"problem": 1, "fix": 1, "priority": 1, "url": 1, "family": 1, "rule_id": 1})
@@ -104,6 +107,10 @@ def weekly_facts(site_id: str, doc: dict) -> dict:
         "week_start": str(doc["week_start"])[:10], "previous_week_start": str(prev["week_start"])[:10] if prev else None,
         "this_week": this, "last_week": last if prev else None, "change": change if prev else None,
         "seo_parts": doc.get("seo_parts"), "geo_parts": doc.get("geo_parts"), "missing": doc.get("missing") or [],
+        "score_method": doc.get("score_method") or "outcome-1",
+        "score_note": ("The SEO and GEO scores count only checks DoctorFizz and the plugin can fix, so 100 is reachable; "
+                       "rankings, AI citations and mentions are results, reported next to the scores.") if doc.get("score_method") else None,
+        "seo_score_status": doc.get("seo_score_status"), "geo_score_status": doc.get("geo_score_status"),
         "engines": {e: {k: v.get(k) for k in ("runs", "cited", "mentioned")} for e, v in (doc.get("engines") or {}).items()},
         "changes_applied_since_last_week": changes,
         "top_open_recommendations": [{"priority": r.get("priority"), "area": r.get("family"), "url": r.get("url"),
@@ -123,10 +130,9 @@ def page_facts(site_id: str, limit: int = PAGE_MAX) -> list[dict]:
 # ---------------- writing ----------------
 
 def _call(cl, prompt: str, max_tokens: int) -> dict:
-    msg = cl.messages.create(model=config.COPY_MODEL, max_tokens=max_tokens,
-                             system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
-                             messages=[{"role": "user", "content": prompt}])
-    paid_cache.record_claude(msg, config.COPY_MODEL, "narrative")
+    msg = paid_cache.claude_create(cl, "narrative", model=config.COPY_MODEL, max_tokens=max_tokens,
+                                   system=[{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}],
+                                   messages=[{"role": "user", "content": prompt}])
     return copywriter._json("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
 
 

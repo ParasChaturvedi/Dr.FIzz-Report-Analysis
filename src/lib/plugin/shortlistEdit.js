@@ -166,8 +166,10 @@ export async function editPrompts(site, { remove_ids = [], add = [] }, by) {
     ...fresh.map((p) => ({ ...p, prompt_id: freshId(p.prompt), unique_prompt: uniquePrompt(p.prompt), site_id: site.site_id, prompt_set_version: v, code: `P${String(++next).padStart(2, "0")}`, created_at: t })),
   ];
   await sets.insertOne({ site_id: site.site_id, version: v, created_at: t, keyword_set_version: last.keyword_set_version ?? null,
-    count: docs.length, status: "active", source: "manual", edited_by: by });
+    count: docs.length, status: "pending", source: "manual", edited_by: by });
+  // QA ENG-18: the set is written as pending, then its prompts, then made active, so a crash never leaves an empty active set.
   await pc.insertMany(docs);
+  await sets.updateOne({ site_id: site.site_id, version: v, status: "pending" }, { $set: { status: "active" } });
   await sets.updateMany({ site_id: site.site_id, version: { $lt: v }, status: "active" }, { $set: { status: "replaced", replaced_at: t } });
   return { ok: true, version: v, count: docs.length, added: fresh.length, removed: current.length - kept.length };
 }
@@ -277,8 +279,10 @@ export async function editPrompt(site, input, by) {
     return { ...base, ...change, edited_at: t, edited_by: by, ...(change.prompt ? { edited_from: p.edited_from || p.prompt, unique_prompt: uniquePrompt(change.prompt) } : {}) };
   });
   await sets.insertOne({ site_id: site.site_id, version: v, created_at: t, keyword_set_version: last.keyword_set_version ?? null,
-    count: docs.length, status: "active", source: "manual", edited_by: by });
+    count: docs.length, status: "pending", source: "manual", edited_by: by });
+  // QA ENG-18: the set is written as pending, then its prompts, then made active, so a crash never leaves an empty active set.
   await pc.insertMany(docs);
+  await sets.updateOne({ site_id: site.site_id, version: v, status: "pending" }, { $set: { status: "active" } });
   await sets.updateMany({ site_id: site.site_id, version: { $lt: v }, status: "active" }, { $set: { status: "replaced", replaced_at: t } });
   return { ok: true, version: v, count: docs.length, prompt_id: promptIdOf(target), code: target.code, changed: Object.keys(change) };
 }

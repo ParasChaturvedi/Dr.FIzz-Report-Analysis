@@ -149,7 +149,7 @@ def test_build_item_kinds_and_real_link_targets():
     assert copywriter.build_item("7", {**base, "rule_id": "internal_links.via_redirect"}, page, pages) is None
     lead = copywriter.build_item("8", {**base, "rule_id": "answer_first.no_direct_answer"}, {**page, "main_lead": "We run payroll."}, pages)
     assert lead["opening_text"] == "We run payroll." and "We run payroll." in copywriter.source_text(lead)
-    many = [dict(t, key=str(i)) for i in range(70)] + [dict(a, key=f"a{i}") for i in range(30)]
+    many = [dict(t, key=str(i)) for i in range(copywriter.MAX_META + 10)] + [dict(a, key=f"a{i}") for i in range(copywriter.MAX_LONG + 10)]
     sel = copywriter.select(many)
     assert sum(1 for x in sel if x.get("field")) == copywriter.MAX_META and sum(1 for x in sel if x.get("kind")) == copywriter.MAX_LONG
 

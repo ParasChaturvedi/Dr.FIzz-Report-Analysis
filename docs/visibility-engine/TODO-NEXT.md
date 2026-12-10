@@ -218,3 +218,31 @@ Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AU
 ## Paras decisions 2026-12-09 (after the requirements audit)
 - 100/100 meaning: SEO and GEO scores measure "fully optimised" (everything our tool and plugin can check and fix: technical, on-page, schema, content, AI readiness), so 100 is reachable. Rankings, AI citations and AI mentions move OUT of the score and are shown next to it as result trends.
 - Content edits: the plugin MAY apply page content changes (answer-first paragraphs, FAQs, internal links, evidence, image alt) after per-change approval, with before/after, change log and one-click rollback.
+
+## Fix batch E5 worker and tests (2026-12-10, engine, uncommitted)
+- [ ] ENG-21 Clarity daily pull: recorded exception to the "free data weekly" rule, needs Paras to confirm. The Clarity Data Export API returns only the last 1 to 3 days (about 10 requests per project per day), so the worker keeps pulling daily (worker.schedule_clarity); a weekly pull would lose 4 to 6 days of every week. Switch to weekly only if that data loss is accepted.
+- [x] ENG-16 Provisional score: after the live check confirms an applied fix, the worker queues a "recheck" job (dfve/recheck.py) that re-fetches only the changed pages, re-runs the page rules and stores delta findings and a provisional SEO/GEO score in ve_delta_checks and on the weekly report row as "provisional" (label + weekly scores for comparison). seo_score/geo_score are unchanged until the next full crawl.
+- [ ] ENG-16 app side: show weekly_report.provisional (label, seo_score_value, geo_score_value) beside the scores in SitesPanel and the plugin dashboard.
+- [x] ENG-22 Several workers: job priority (manual and first jobs first), scheduler and after-apply follow up under a Mongo lock (ve_locks), paid-call holds in Mongo (ve_budget_holds, 30 min expiry). More workers = more processes of python -m dfve.worker (mind MemoryMax in the service file).
+- [x] ENG-23 Tests run on their own database drfizz_paritytest_<pid>, dropped at the end of the session.
+
+## Found in the parasbuilds.in live test of 0.5.1 (2026-12-09)
+- [ ] LIVE-01 (high) llms.txt module replaced a site's existing custom llms.txt (served by other code) with our thinner generated one. Foreign detection must cover llms.txt (and any existing /llms.txt route or file) and stay silent. Mitigation done on parasbuilds.in: our robots/llms module switched off, original restored byte for byte.
+- [ ] LIVE-02 (high) Sitemaps module listed non-public post types (elementor_library-sitemap.xml). Only public, indexable post types may be listed; exclude builder/template types.
+- [ ] LIVE-03 (medium) Sitemaps module silently replaced core wp-sitemap on a site whose Search Console has wp-sitemap.xml submitted. Decide: keep core sitemaps unless the owner switches (or show a clear notice + resubmit to GSC). Mitigation on parasbuilds.in: our sitemaps module switched off, core wp-sitemap.xml serves again.
+- Live test result otherwise: head tags single and unchanged on home and post (title, description, canonical, robots, OG, X, JSON-LD); foreign detection correctly shows every head output as Silent with source.
+- [x] LIVE-04 (high) Plugin dashboard printed twice (submenu re-registered the top level render callback). Fixed in 0.5.2 (tag v0.5.2), uploaded to parasbuilds.in, verified single.
+- [ ] LIVE-05 (medium) Page sync sends elementor_library templates (3 on parasbuilds.in) as pages. Inventory must skip non-public / builder template post types (same root as LIVE-02).
+
+## Monthly cache + client refresh allowance (built 2026-12-10, app side, uncommitted)
+- [ ] REF-01 Engine: when job.payload.refresh, skip the month paid cache, pass refresh to the chained geo job, one extra AI pass outside RUNS_PER_MONTH, keep reuse_prompt_set; then set DFVE_REFRESH_REPULL=1 on Vercel. Do after engine + VPS GEO workflows finish (they own analyze.py, geo.py, llm_runs.py, paid_cache.py).
+- [ ] REF-02 Engine: re-check cost caps at run time, refuse whole refresh, write ve_refresh_audit.
+- [ ] REF-03 Global Claude cap ($300, host "*") check in the app refresh estimate.
+- [ ] REF-04 Plugin dashboard line + client refresh button in WordPress (needs admin.js change; owner OK).
+
+## VPS runner live test (2026-12-10)
+- [x] Report side deployed: collector.js (lock + /sorry/ = blocked), engineLock.js, geo-run-one.mjs, dfve-geo-run.socket enabled, drfizz-geo restarted. Backup /opt/drfizz/.vps-route-bak/.
+- [x] Real prompt OK via socket: google_aio and gemini returned real answers; no locks or units left behind.
+- [ ] VPS-01 (high) citations came back EMPTY on google_aio and gemini (parse_confidence 0.5). Citation scoring needs sources: fix source extraction in the collector before relying on VPS for citations.
+- [ ] VPS-02 (high) ChatGPT + Perplexity through the residential proxy CONNECT fine but the answer parser returns page junk (ChatGPT action JSON, Perplexity UI text / "Sign up and repeat your request"). Fix the two collectors' extraction; until then they stay on DataForSEO. Do NOT add them to GEO_WORKER_ENGINES.
+- [ ] VPS-03 Engine side (config.py, vps_runs.py, llm_runs.py, measure.py) deploys WITH the engine batch after its review.

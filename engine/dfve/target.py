@@ -32,7 +32,15 @@ Baseline (ve_baselines): frozen once per keyword set version and prompt set
 version from the first complete calendar month of AI runs (all 3 monthly passes
 stored for the month's planned prompts on every expected engine); an incomplete
 one is stored with complete false and the reasons, and retaken until complete.
-A complete baseline is never overwritten."""
+A complete baseline is never overwritten.
+
+Carried baseline (ENG-09): when the keyword set or prompt set gets a new version
+and a complete baseline of an earlier version exists, that baseline is carried
+over instead of starting again, as long as at least CARRY_MIN of its keywords and
+of its prompts are still in the new sets. The carry is recorded on the baseline
+(carried: the new versions, the common keywords and prompt ids, the shares), so
+deltas are worked out on the intersection and the report can flag the version
+change. Below CARRY_MIN a new baseline is frozen (rebased_from names the old one)."""
 from __future__ import annotations
 
 import logging
@@ -423,6 +431,22 @@ def _ranks(site_id: str, kw: dict, gsc: dict | None, dfs: dict | None) -> tuple[
     return out, missing
 
 
+CARRY_MIN = 0.5
+
+
+def comparable(prev: dict, kw: dict, prompt_ids: set) -> dict:
+    """What of the baseline prev can still be compared with the current keyword and prompt sets."""
+    bkw = {((r.get("keyword") or "").strip().lower(), r.get("location")) for r in prev.get("per_keyword") or [] if r.get("keyword")}
+    ckw = {((i.get("keyword") or "").strip().lower(), i.get("location")) for i in kw.get("items") or [] if i.get("keyword")}
+    bp = {r.get("prompt_id") for r in prev.get("per_prompt") or [] if r.get("prompt_id")}
+    kc, pc = bkw & ckw, bp & set(prompt_ids)
+    return {"keywords_common": len(kc), "keywords_baseline": len(bkw), "keywords_current": len(ckw),
+            "keywords_share": round(len(kc) / len(bkw), 4) if bkw else None,
+            "prompts_common": len(pc), "prompts_baseline": len(bp), "prompts_current": len(prompt_ids),
+            "prompts_share": round(len(pc) / len(bp), 4) if bp else None,
+            "prompt_ids": sorted(pc), "keywords": sorted([k, l] for k, l in kc)}
+
+
 def freeze_baseline(site_id: str) -> dict:
     """Freeze the baseline for the current keyword and prompt set versions.
     Returns {"status": "kept"|"frozen"|"incomplete"|"skipped", ...}."""
@@ -438,6 +462,29 @@ def freeze_baseline(site_id: str) -> dict:
 
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"prompt": 1, "prompt_id": 1}))
     by_oid = {p["_id"]: p.get("prompt_id") or str(p["_id"]) for p in prompts}
+
+    # A complete baseline of earlier versions is carried over while most of it can still be compared (ENG-09).
+    rebased_from = None
+    prev = bc.find_one({"site_id": site_id, "complete": True}, sort=[("created_at", -1)])
+    if prev:
+        comp = comparable(prev, kw, set(by_oid.values()))
+        ok = all(comp[k] is not None and comp[k] >= CARRY_MIN for k in ("keywords_share", "prompts_share"))
+        if ok:
+            carried = {"keyword_set_version": kw["version"], "prompt_set_version": ps["version"], "at": _now(), **comp}
+            bc.update_one({"_id": prev["_id"]}, {"$set": {"carried": carried},
+                                                 "$addToSet": {"carried_versions": {"keyword_set_version": kw["version"],
+                                                                                    "prompt_set_version": ps["version"]}}})
+            # A provisional baseline of the new versions is not needed while the old one carries.
+            bc.delete_many({**ident, "complete": False})
+            return {"status": "carried", "baseline_id": str(prev["_id"]), "week_start": prev.get("week_start"),
+                    "month_start": prev.get("month_start"), "from_versions": {"keyword_set_version": prev.get("keyword_set_version"),
+                                                                              "prompt_set_version": prev.get("prompt_set_version")},
+                    "comparable": {k: v for k, v in comp.items() if k not in ("prompt_ids", "keywords")}}
+        rebased_from = {"baseline_id": prev["_id"], "keyword_set_version": prev.get("keyword_set_version"),
+                        "prompt_set_version": prev.get("prompt_set_version"),
+                        "reason": (f"only {comp['keywords_common']} of {comp['keywords_baseline']} baseline keywords and "
+                                   f"{comp['prompts_common']} of {comp['prompts_baseline']} baseline prompts are in the new sets "
+                                   f"(at least {int(CARRY_MIN * 100)} percent of each is needed to carry it)")}
     by_text = {(p.get("prompt") or "").lower(): p.get("prompt_id") or str(p["_id"]) for p in prompts}
     runs = list(col("ve_platform_runs").find({"site_id": site_id, "prompt_set_version": ps["version"]}, {"answer": 0}).sort("captured_at", 1))
     engines = _expected_engines(runs)
@@ -518,7 +565,8 @@ def freeze_baseline(site_id: str) -> dict:
     # week_start is kept for older readers and holds the same month start.
     doc = {**ident, "created_at": _now(), "month_start": chosen, "period": month_label(chosen), "week_start": chosen, "engines_expected": engines, "per_engine": per_engine,
            "per_prompt": pp_list, "per_keyword": per_keyword, "complete": not missing, "missing": missing, "notes": notes,
-           "gsc_snapshot_id": (gsc or {}).get("_id"), "dfs_snapshot_id": (dfs or {}).get("_id"), "source": "engine"}
+           "gsc_snapshot_id": (gsc or {}).get("_id"), "dfs_snapshot_id": (dfs or {}).get("_id"), "source": "engine",
+           "rebased_from": rebased_from}
     old = bc.find_one({**ident, "complete": False})
     if old:
         # An incomplete baseline is retaken; the filter keeps a complete one from ever being replaced.

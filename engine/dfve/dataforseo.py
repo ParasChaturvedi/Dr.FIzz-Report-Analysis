@@ -57,7 +57,9 @@ def ranked_keywords(domain: str, location_name: str, language_code: str, *, host
         serp = (it.get("ranked_serp_element") or {}).get("serp_item") or {}
         items.append({
             **_kw_data(kd),
-            "position": serp.get("rank_absolute"),
+            # Position among organic results (rank_group); rank_absolute also counts ads and SERP features (ENG-10).
+            "position": serp.get("rank_group") if serp.get("rank_group") is not None else serp.get("rank_absolute"),
+            "rank_absolute": serp.get("rank_absolute"),
             "url": serp.get("url"),
             "serp_type": serp.get("type"),
         })

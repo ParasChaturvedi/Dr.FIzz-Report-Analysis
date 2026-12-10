@@ -37,6 +37,52 @@ BING_CRAWL_MAX = _t()["bing_crawl_max"]
 SIGNAL_NAMES = signal_names()
 
 
+def is_question_heading(text: str, t: dict | None = None) -> bool:
+    """A heading a visitor would ask (G08): ends in "?" or starts "How much does", "What is" and the like.
+    Headings about the business itself ("What we do", "Why choose us?") and calls to action are not."""
+    t = t or _t()
+    h = (text or "").strip()
+    if not h or not re.search(t["faq_heading_question"], h, re.I):
+        return False
+    return not re.search(t["faq_heading_not_question"], h, re.I)
+
+
+def question_headings(page: dict, t: dict | None = None) -> list[str]:
+    return [h for h in (page.get("h2") or []) + (page.get("h3") or []) if is_question_heading(h, t)]
+
+
+def schema_type_name(v) -> str:
+    """ "https://schema.org/Dentist", "schema:Dentist" and "Dentist" are all "Dentist"."""
+    return re.split(r"[/:#]", str(v or "").strip())[-1]
+
+
+def bot_blocks(bots: dict) -> dict:
+    """Blocked AI crawlers split by what blocking them costs (G10, rules/ai_bots.json):
+    required: search and user fetch agents (blocking them removes the site from those answers);
+    warn: training agents the catalogue still warns about (Google-Extended feeds Gemini grounding);
+    training: other training agents, informational only."""
+    cat = ruleset.ai_bots()
+    purpose = ruleset.bot_purposes()
+    must = set((cat.get("readiness") or {}).get("must_allow_purposes") or [])
+    warn = set((cat.get("readiness") or {}).get("warn_when_blocked") or [])
+    blocked = [b for b, ok in (bots or {}).items() if not ok]
+    # A token missing from the catalogue (an older crawl) is treated as a search agent: never silently a pass.
+    return {"required": [b for b in blocked if purpose.get(b, "search") in must and b not in warn],
+            "warn": [b for b in blocked if b in warn],
+            "training": [b for b in blocked if b not in warn and purpose.get(b, "search") not in must]}
+
+
+def ai_crawler_summary(disc: dict | None) -> dict | None:
+    """What the weekly report shows about AI crawlers (G10): blocked agents split by purpose, with the
+    training blocks shown as information only. None when the crawl did not read robots.txt (never a pass)."""
+    bots = (disc or {}).get("ai_bots")
+    if not bots:
+        return None
+    b = bot_blocks(bots)
+    return {"checked": sorted(bots), "blocked_required": b["required"], "blocked_warn": b["warn"],
+            "blocked_training": b["training"]}
+
+
 def _path(u: str) -> str:
     s = urlsplit(u or "")
     return (s.path or "/").rstrip("/") or "/"
@@ -90,18 +136,19 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
     disc = crawl.get("discovery") or {}
 
     # ── GEO: can AI engines read, identify and quote the site ──
-    bots = disc.get("ai_bots") or {}
-    blocked = [b for b, ok in bots.items() if not ok]
-    if blocked and base:
-        out.append(F("geo.ai_bots_blocked", base, {"blocked": blocked}, bots=", ".join(blocked)))
+    blocks = bot_blocks(disc.get("ai_bots") or {})
+    if blocks["required"] and base:
+        out.append(F("geo.ai_bots_blocked", base, {"blocked": blocks["required"]}, bots=", ".join(blocks["required"])))
+    if blocks["warn"] and base:
+        out.append(F("geo.google_extended_blocked", base, {"blocked": blocks["warn"]}))
     if disc.get("llms_txt") == "missing" and base:
         out.append(F("geo.llms_txt_missing", base, {}))
     ok_pages = [p for p in pages if p.get("status") == 200 and "word_count" in p]
     types = {x for p in ok_pages for x in (p.get("schema_types") or [])}
-    if ok_pages and base and not types & set(t["org_schema_types"]):
+    if ok_pages and base and not {schema_type_name(x) for x in types} & set(t["org_schema_types"]):
         out.append(F("geo.org_schema_missing", base, {"schema_types_found": sorted(types)[:20]}))
     for p in ok_pages:
-        qs = [h for h in (p.get("h2") or []) + (p.get("h3") or []) if question.search(h.strip())]
+        qs = question_headings(p, t)
         if len(qs) >= t["faq_min_question_headings"] and "FAQPage" not in (p.get("schema_types") or []):
             out.append(F("geo.faq_schema_missing", p["url"], {"questions": qs[:8]}, count=len(qs), example=qs[0][:t["faq_example_chars"]]))
 
@@ -259,3 +306,22 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
             seen.add(k)
             uniq.append(f)
     return uniq
+
+
+def denominators(crawl: dict, gsc: dict | None) -> dict:
+    """What the counted readiness checks are measured against (stored on the crawl, read by scoring.py):
+    geo.faq_schema_missing: readable pages with at least faq_min_question_headings question headings;
+    gsc.question_gap: pages with a question search above the query floor in Search Console (one finding per page).
+    None when the data was not there (no Search Console snapshot)."""
+    t = _t()
+    question = re.compile(t["question_pattern"], re.I)
+    ok_pages = [p for p in crawl.get("pages") or [] if p.get("status") == 200 and "word_count" in p]
+    faq = sum(1 for p in ok_pages if len(question_headings(p, t)) >= t["faq_min_question_headings"])
+    qgap = None
+    if gsc and gsc.get("status") == "ok":
+        tq = gsc.get("top_queries") or []
+        cfg = t["query_floor"]
+        q_floor = _floor([q.get("impressions") for q in tq], cfg["share_of_top"], cfg["minimum"], t.get("floor_min_values", 5))
+        qgap = len({q.get("page") for q in tq if q.get("position") and q.get("page") and (q.get("impressions") or 0) >= q_floor
+                    and question.search(q.get("query") or "")})
+    return {"geo.faq_schema_missing": faq, "gsc.question_gap": qgap}

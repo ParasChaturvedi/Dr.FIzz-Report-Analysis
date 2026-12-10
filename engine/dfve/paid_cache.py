@@ -14,7 +14,11 @@ cached: it cost nothing, so a later job in the same month may try again.
 
 Claude spend is also written to ve_cost_ledger with provider "anthropic" (usage
 tokens x the model price below). It is not counted in the DataForSEO cap:
-budget.get_budget filters by provider."""
+budget.get_budget filters by provider. Every Claude call goes through claude_create
+(ENG-07): it holds an estimate against the site's monthly Claude limit and the
+global all-sites limit first, and refuses the call (budget.CapReached) when either
+would be passed. A model missing from CLAUDE_PRICES is priced at the Opus rate,
+with a warning, so its spend is never left out of the ledger."""
 from __future__ import annotations
 
 import contextvars
@@ -137,10 +141,21 @@ def claude_context(site_id: str, host: str, job_id=None):
         _ctx.reset(tok)
 
 
-def claude_usd(model: str, usage) -> float | None:
+FALLBACK_MODEL = "claude-opus-5-5"  # the dearest priced model: an unknown model is never under-counted
+
+
+def model_price(model: str) -> dict:
     p = CLAUDE_PRICES.get(model)
-    if not p or usage is None:
+    if p is None:
+        log.warning("no price for Claude model %s: priced at the %s rate", model, FALLBACK_MODEL)
+        p = CLAUDE_PRICES[FALLBACK_MODEL]
+    return p
+
+
+def claude_usd(model: str, usage) -> float | None:
+    if usage is None:
         return None
+    p = model_price(model)
 
     def n(k):
         v = getattr(usage, k, None)
@@ -165,6 +180,37 @@ def record_claude(msg, model: str, kind: str) -> None:
             budget.record(c["host"], c["site_id"], usd, f"{model}:{kind}", c.get("job_id"), provider="anthropic")
     except Exception as e:  # noqa: BLE001
         log.warning("claude cost not recorded: %s", type(e).__name__)
+
+
+def claude_estimate(model: str, kw: dict) -> float:
+    """Most a call can cost: its input (about 3.5 characters a token, system included) plus max_tokens of output."""
+    p = model_price(model)
+    chars = len(json.dumps(kw.get("messages") or [], default=str, ensure_ascii=False)) + \
+        len(json.dumps(kw.get("system") or "", default=str, ensure_ascii=False))
+    return round((chars / 3.5 * p["input"] + int(kw.get("max_tokens") or 0) * p["output"]) / 1e6, 6)
+
+
+def claude_create(client, kind: str, **kw):
+    """client.messages.create(**kw) inside the current site's monthly Claude limit and the global limit.
+    Raises budget.CapReached (no call made, nothing paid) when the estimate does not fit; records the real
+    charge afterwards. Outside a site context (no job) only the global limit applies."""
+    model = kw.get("model") or ""
+    est = claude_estimate(model, kw)
+    c = _ctx.get()
+    host = (c or {}).get("host") or ""
+    if c:
+        budget.reserve(host, est, provider="anthropic")
+    else:
+        g = budget.get_global_budget("anthropic")
+        if g["spent"] + est > g["cap"]:
+            raise budget.CapReached(g, est)
+    try:
+        msg = client.messages.create(**kw)
+        record_claude(msg, model, kind)
+        return msg
+    finally:
+        if c:
+            budget.release(host, est, provider="anthropic")
 
 
 def ensure_indexes() -> None:

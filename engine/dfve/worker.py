@@ -2,7 +2,11 @@
 analysis for every newly connected site and a weekly re-run.
 
     python -m dfve.worker            # run forever
-    python -m dfve.worker --once     # one scheduler pass + at most one job (tests)"""
+    python -m dfve.worker --once     # one scheduler pass + at most one job (tests)
+
+Several workers may run at once (ENG-22): start more processes (each claims jobs
+atomically, paid-call holds are shared in Mongo, and the scheduler and the
+after-apply follow up run in one worker at a time under a Mongo lock)."""
 from __future__ import annotations
 
 import argparse
@@ -13,14 +17,18 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, apply_followup, clarity_pull, config, geo, jobs, paid_cache, ranks, ui_check
+from . import analyze, apply_followup, clarity_pull, config, geo, jobs, paid_cache, ranks, recheck, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
 HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
-            "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run}
+            "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run,
+            "recheck": recheck.run}
 SCHEDULE_EVERY = 300
+FAILED_RETRY_AFTER = timedelta(hours=24)  # a failed analysis is queued again a day later, not a week later (ENG-14)
 FOLLOWUP_EVERY = 60  # after-apply live checks and batched sitemap submits (apply_followup)
+SCHEDULER_LOCK = "scheduler"
+FOLLOWUP_LOCK = "apply_followup"
 
 
 def live_sites():
@@ -48,12 +56,31 @@ def schedule() -> int:
         n += schedule_ranks(s, due)
         n += schedule_ui(s)
         n += schedule_clarity(s)
+        n += schedule_recheck(s)
         last = col("ve_jobs").find_one({"type": "analyze", "site_id": s["site_id"]}, sort=[("created_at", -1)])
-        if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
+        reason = analyze_reason(last, due)
+        if not reason:
             continue
-        jobs.enqueue("analyze", s["site_id"], s.get("host"), requested_by="engine", reason="weekly" if last else "first")
+        jobs.enqueue("analyze", s["site_id"], s.get("host"), requested_by="engine", reason=reason)
         n += 1
     return n
+
+
+def analyze_reason(last: dict | None, due: datetime, now: datetime | None = None) -> str | None:
+    """Why a new analysis is queued now, or None. First analysis, then every REANALYZE_DAYS; a failed
+    analysis is queued again FAILED_RETRY_AFTER after it failed instead of waiting a week (ENG-14)."""
+    if not last:
+        return "first"
+    now = now or datetime.now(timezone.utc)
+
+    def aware(d):
+        return d.replace(tzinfo=timezone.utc) if d is not None and d.tzinfo is None else d
+    fin = aware(last.get("finished_at"))
+    if last.get("status") == "failed" and fin and fin <= now - FAILED_RETRY_AFTER:
+        return "retry after failure"
+    if last.get("status") in jobs.OPEN or aware(last["created_at"]) > due:
+        return None
+    return "weekly"
 
 
 def schedule_ranks(s: dict, due: datetime) -> int:
@@ -68,9 +95,24 @@ def schedule_ranks(s: dict, due: datetime) -> int:
     return 1
 
 
+def schedule_recheck(s: dict) -> int:
+    """Provisional score after applied fixes (ENG-16): when a change was confirmed live on the public page
+    after the latest full crawl, re-check only the changed pages (dfve/recheck.py). Free: the site's own pages."""
+    if not recheck.due(s["site_id"]):
+        return 0
+    if col("ve_jobs").find_one({"type": "recheck", "site_id": s["site_id"], "status": {"$in": jobs.OPEN}}, {"_id": 1}):
+        return 0
+    # High priority: it is quick, and the user is waiting to see the applied fix count.
+    jobs.enqueue("recheck", s["site_id"], s.get("host"), requested_by="engine", reason="applied fix live", priority=jobs.PRIORITY_HIGH)
+    return 1
+
+
 def schedule_clarity(s: dict) -> int:
     """Daily Microsoft Clarity pull (free API): only when Clarity is connected for the
-    site, at most once per site per UTC day, counted from job creation."""
+    site, at most once per site per UTC day, counted from job creation.
+    Daily on purpose, an exception to the weekly rule for free data (ENG-21): the Clarity
+    Data Export API returns only the last 1 to 3 days, so a weekly pull would lose 4 to 6
+    days of every week. Recorded in docs/visibility-engine/TODO-NEXT.md for the owner."""
     if not clarity_pull.connected(s["site_id"]):
         return 0
     last = col("ve_jobs").find_one({"type": "clarity", "site_id": s["site_id"]}, sort=[("created_at", -1)])
@@ -130,7 +172,7 @@ def main() -> None:
     last_sched = 0.0
     last_follow = 0.0
     while True:
-        if not a.once and time.time() - last_follow > FOLLOWUP_EVERY:
+        if not a.once and time.time() - last_follow > FOLLOWUP_EVERY and jobs.try_lock(FOLLOWUP_LOCK, worker_id, FOLLOWUP_EVERY * 2):
             try:
                 f = apply_followup.tick()
                 if f.get("status") != "idle":
@@ -138,7 +180,7 @@ def main() -> None:
             except Exception:  # noqa: BLE001
                 log.error("after-apply follow up: %s", traceback.format_exc())
             last_follow = time.time()
-        if not a.no_schedule and time.time() - last_sched > SCHEDULE_EVERY:
+        if not a.no_schedule and time.time() - last_sched > SCHEDULE_EVERY and jobs.try_lock(SCHEDULER_LOCK, worker_id, SCHEDULE_EVERY * 2):
             try:
                 jobs.reap()
                 q = schedule()

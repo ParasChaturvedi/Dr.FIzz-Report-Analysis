@@ -178,6 +178,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     ["Report date", fmtDate(now)],
     ["Week of", cur ? fmtDate(cur.week_start) : "no weekly report yet"],
     ["AI engine runs", aiP ? `${aiP.fallback_previous_month ? "cached from " : ""}${aiMonth || "unknown month"}, ${aiP.passes_done} of ${aiP.runs_planned} runs done` : "no AI answer runs yet"],
+    ["Data date", d.data_stamp?.label || "not pulled yet"],
     ["Keyword data (DataForSEO)", d.analyze?.keywords?.paid ? `${d.analyze.keywords.paid.month_label}, pulled ${fmtDate(d.analyze.keywords.created_at)}, monthly` : "not pulled yet"],
     ["Ruleset (recommendations)", rulesetRecs || "no recommendations yet"],
     ["Ruleset (weekly scores)", rulesetWeek || "no weekly report yet"],
@@ -195,10 +196,18 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   if (!cur) empty(d.measure?.note || "No weekly report yet.");
   else {
     para(`Week of ${fmtDate(cur.week_start)}, worked out ${fmtDate(cur.created_at)}.${prev ? ` Changes are against the week of ${fmtDate(prev.week_start)}.` : " There is no earlier week to compare with yet."}`, { size: 9.5, color: MUTED });
+    // Score method opt-2 (QA ENG-01, ENG-03): scores reachable to 100, published only with enough coverage; reports
+    // without score_method used the old outcome method and are not compared with opt-2 weeks.
+    const sameMethod = prev && (cur.score_method || "outcome-1") === (prev.score_method || "outcome-1");
     const row = (label, field, fmt, opts) => [label, fmt(cur[field]), prev ? delta(cur, prev, field, opts) || "no data" : ""];
+    const scoreRow = (label, k) => [label, cur[`${k}_score`] != null ? String(cur[`${k}_score`])
+      : cur[`${k}_score_status`] === "partial" ? `${cur[`${k}_score_partial_label`] || "partial"} (${cur[`${k}_score_value`]} so far)` : "no data",
+      !prev ? "" : sameMethod ? delta(cur, prev, `${k}_score`) || "no data" : "score method changed, not compared"];
+    const rk = cur.results?.rankings;
     table(["Measure", "This week", "Change vs last week"], [
-      row("SEO score (of 100)", "seo_score", num),
-      row("GEO score (of 100)", "geo_score", num),
+      scoreRow("SEO score (of 100)", "seo"),
+      scoreRow("GEO score (of 100)", "geo"),
+      ...(rk ? [["Shortlist keywords in the Google top 10 (result)", rk.measured ? `${rk.top10} of ${rk.measured} measured` : "not measured", ""]] : []),
       row("Cited by AI engines (linked)", "citation_rate", pct, { rate: true }),
       row("Named by AI engines", "mention_rate", pct, { rate: true }),
       row("Share of voice", "share_of_voice", pct, { rate: true }),
@@ -215,7 +224,11 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
       ["SEO score parts", parts(cur.seo_parts) || "no data"],
       ["GEO score parts", parts(cur.geo_parts) || "no data"],
       [cur.ai_period ? `AI answer runs counted (${monthName(cur.ai_period.month_start || cur.ai_period.period) || "month"})` : "AI answer runs counted", num(cur.runs)],
-      ...(cur.missing?.length ? [["Not in the scores yet", cur.missing.join(", ")]] : []),
+      ...(cur.score_method ? [["How the scores work", "Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings, AI citations and mentions are results, listed separately."],
+        ["Checks covered", `SEO ${cur.seo_coverage != null ? Math.round(cur.seo_coverage * 100) + "%" : "no data"}, GEO ${cur.geo_coverage != null ? Math.round(cur.geo_coverage * 100) + "%" : "no data"}${cur.pages_scored != null ? `, scored on ${cur.pages_scored}${cur.pages_discovered ? ` of ${cur.pages_discovered}` : ""} pages` : ""}`]]
+        : [["How the scores work", "Old method: rankings and AI citations were part of these scores."]]),
+      ...(cur.accepted_exceptions?.length ? [["Marked not applicable", `${cur.accepted_exceptions.length} finding(s) left out of the scores, each with a reason`]] : []),
+      ...(cur.missing?.length ? [["Not in this report", cur.missing.join(", ")]] : []),
     ]);
     if (Array.isArray(cur.top_brands) && cur.top_brands.length) {
       sub(cur.ai_period ? "Brands the AI engines named most this month" : "Brands the AI engines named most in this report");
@@ -250,7 +263,10 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   if (weeks.length > 1) {
     heading("Week by week");
     table(["Week", "SEO", "GEO", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"],
-      weeks.slice(0, 12).map((w) => [fmtDate(w.week_start), num(w.seo_score), num(w.geo_score), pct(w.citation_rate), pct(w.mention_rate), pct(w.share_of_voice), num(w.avg_rank), num(w.gsc_clicks), num(w.ai_referral_sessions)]),
+      // Weeks scored with the old outcome method (no score_method) are marked: their scores are not comparable (QA ENG-01).
+      weeks.slice(0, 12).map((w) => [`${fmtDate(w.week_start)}${w.score_method ? "" : " (old score method)"}`,
+        w.seo_score == null && w.seo_score_status === "partial" ? "partial" : num(w.seo_score),
+        w.geo_score == null && w.geo_score_status === "partial" ? "partial" : num(w.geo_score), pct(w.citation_rate), pct(w.mention_rate), pct(w.share_of_voice), num(w.avg_rank), num(w.gsc_clicks), num(w.ai_referral_sessions)]),
       [1.6, 0.8, 0.8, 1, 1, 1.2, 1, 1, 1]);
   }
 

@@ -99,3 +99,27 @@ test("helpers", () => {
   assert.equal(bustUrl("https://example.com/a/?p=1", 5), "https://example.com/a/?p=1&dfve_live_check=5");
   assert.equal(inspectLink("sc-domain:example.com", "https://example.com/a/"), "https://search.google.com/search-console/inspect?resource_id=sc-domain%3Aexample.com&id=https%3A%2F%2Fexample.com%2Fa%2F");
 });
+
+// QA G06: the served text is also run through the crawl's length and keyword first rules.
+test("classify reports the crawl rules the served text fails", async () => {
+  const { ruleIssues, META_RULES } = await import("../src/lib/plugin/liveCheck.js");
+  const ok = "Payroll services for small firms and startups | Acme";
+  assert.ok(ok.length >= META_RULES.title_min && ok.length <= META_RULES.title_max);
+  const live = classify({ field: "seo_title", expected: ok, previous: "Old", head: { title: ok }, keyword: "payroll services" });
+  assert.equal(live.status, "live");
+  assert.deepEqual(live.rule_issues, []);
+  assert.equal(live.passes_rules, true);
+  // A title template adds the site name: the applied text is live, but the page title is now too long.
+  const wrapped = classify({ field: "seo_title", expected: ok, previous: "Old", head: { title: `${ok} | Acme Widgets Ltd` } });
+  assert.equal(wrapped.status, "live");
+  assert.equal(wrapped.passes_rules, false);
+  assert.deepEqual(wrapped.rule_issues.map((x) => x.rule), ["title.too_long"]);
+  // Keyword first: same 3 character offset as the engine rule.
+  assert.deepEqual(ruleIssues({ field: "seo_title", text: `An ${ok}`, keyword: "payroll services" }), []);
+  assert.equal(ruleIssues({ field: "seo_title", text: `The ${ok}`, keyword: "payroll services" }).length, 1, "4 characters is past the offset");
+  assert.deepEqual(ruleIssues({ field: "seo_title", text: "Acme Ltd: payroll services for small firms and startups", keyword: "payroll services" }).map((x) => x.rule), ["meta_rules.keyword_first"]);
+  assert.deepEqual(ruleIssues({ field: "seo_description", text: "Too short" }).map((x) => x.rule), ["meta.too_short"]);
+  const none = classify({ field: "seo_description", expected: "x", previous: "y", head: { title: "t", description: null } });
+  assert.equal(none.passes_rules, null);
+  assert.ok(![...live.rule_issues, ...wrapped.rule_issues].some((x) => /[–—]/.test(x.note)));
+});

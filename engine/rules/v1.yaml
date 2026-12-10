@@ -162,8 +162,8 @@ crawl:
       name: "Images without alt text"
       family: "Accessibility"
       priority: 3
-      problem: "{images_no_alt} of {images} images have no alt text."
-      fix: "Add short alt text that describes each meaningful image."
+      problem: "{images_no_alt} of {images} content images have no alt attribute."
+      fix: "Add short alt text that describes each meaningful image. A purely decorative image can keep an empty alt (alt=\"\"), which is correct and not flagged. Tracking pixels and hidden images are not counted."
     links.broken_internal:
       name: "Broken internal links"
       family: "Links"
@@ -212,9 +212,49 @@ signals:
     faq_min_question_headings: 2
     faq_example_chars: 80
     question_pattern: '^(how|what|why|when|which|who|where|can|do|does|is|are|should|best|top|vs\b)|\bvs\b|\?$'
+    # FAQ readiness (G08): a heading is a question when it ends in "?" or starts with an interrogative
+    # followed by an auxiliary ("How much does", "What is"). Service headings about the business itself
+    # ("What we do", "Why choose us?", "What makes us different?") and calls to action ("Ready to start?")
+    # are not questions a visitor asks. question_pattern above is for search queries only.
+    faq_heading_question: '\?\s*$|^(how|what|why|when|which|who|where)\s+(is|are|was|were|do|does|did|can|could|should|would|will|much|many|long|often|to)\b'
+    faq_heading_not_question: '^(how|what|why|when|which|who|where)(\s+\w+)?\s+(we|us|our)\b|\b(choose|hire|pick|trust|contact|join|call)\s+us\b|^(ready|want|need|looking|interested|got)\b'
     utility_url_pattern: '/(thank-?you|thanks|cart|checkout|my-account|account|login|register|lost-password|order-received|wishlist|search|privacy-policy|terms[^/]*|cookie[^/]*|refund[^/]*)/?$'
     skip_post_types: [elementor_library, wp_block, wp_template, wp_template_part, wp_navigation, attachment]
-    org_schema_types: [Organization, LocalBusiness, ProfessionalService, Corporation, Person, Store, Restaurant, MedicalBusiness, LegalService]
+    # Organization and every schema.org descendant of it (LocalBusiness and its subtypes such as Dentist or
+    # Plumber, which the plugin's local SEO module outputs), plus Person for a personal brand (G04).
+    # A full schema.org URL ("https://schema.org/Dentist") counts as its type.
+    org_schema_types: [Organization, Person,
+      Airline, Consortium, Cooperative, Corporation, FundingScheme, GovernmentOrganization, LibrarySystem, NGO,
+      NewsMediaOrganization, OnlineBusiness, OnlineStore, PoliticalParty, Project, FundingAgency, ResearchProject,
+      ResearchOrganization, SearchRescueOrganization, WorkersUnion,
+      PerformingGroup, DanceGroup, MusicGroup, TheaterGroup, SportsOrganization, SportsTeam,
+      EducationalOrganization, CollegeOrUniversity, ElementarySchool, HighSchool, MiddleSchool, Preschool, School,
+      MedicalOrganization, DiagnosticLab, Hospital, MedicalClinic, Pharmacy, Physician, VeterinaryCare, CovidTestingFacility,
+      LocalBusiness, AnimalShelter, ArchiveOrganization, ChildCare, Dentist, DryCleaningOrLaundry, EmploymentAgency,
+      InternetCafe, Library, ProfessionalService, RadioStation, RealEstateAgent, RecyclingCenter, SelfStorage,
+      ShoppingCenter, TelevisionStation, TouristInformationCenter, TravelAgency,
+      AutomotiveBusiness, AutoBodyShop, AutoDealer, AutoPartsStore, AutoRental, AutoRepair, AutoWash, GasStation,
+      MotorcycleDealer, MotorcycleRepair,
+      EmergencyService, FireStation, PoliceStation,
+      EntertainmentBusiness, AdultEntertainment, AmusementPark, ArtGallery, Casino, ComedyClub, MovieTheater, NightClub,
+      FinancialService, AccountingService, AutomatedTeller, BankOrCreditUnion, InsuranceAgency,
+      FoodEstablishment, Bakery, BarOrPub, Brewery, CafeOrCoffeeShop, Distillery, FastFoodRestaurant, IceCreamShop,
+      Restaurant, Winery,
+      GovernmentOffice, PostOffice,
+      HealthAndBeautyBusiness, BeautySalon, DaySpa, HairSalon, HealthClub, NailSalon, TattooParlor,
+      HomeAndConstructionBusiness, Electrician, GeneralContractor, HVACBusiness, HousePainter, Locksmith, MovingCompany,
+      Plumber, RoofingContractor,
+      LegalService, Attorney, Notary,
+      LodgingBusiness, BedAndBreakfast, Campground, Hostel, Hotel, Motel, Resort, SkiResort, VacationRental,
+      MedicalBusiness, CommunityHealth, Dermatology, DietNutrition, Emergency, Geriatric, Gynecologic, Midwifery, Nursing,
+      Obstetric, Oncologic, Optician, Optometric, Otolaryngologic, Pediatric, Physiotherapy, PlasticSurgery, Podiatric,
+      PrimaryCare, Psychiatric, PublicHealth,
+      SportsActivityLocation, BowlingAlley, ExerciseGym, GolfCourse, PublicSwimmingPool, SportsClub, StadiumOrArena,
+      TennisComplex,
+      Store, BikeStore, BookStore, ClothingStore, ComputerStore, ConvenienceStore, DepartmentStore, ElectronicsStore,
+      Florist, FurnitureStore, GardenStore, GroceryStore, HardwareStore, HobbyShop, HomeGoodsStore, JewelryStore,
+      LiquorStore, MensClothingStore, MobilePhoneStore, MovieRentalStore, MusicStore, OfficeEquipmentStore, OutletStore,
+      PawnShop, PetStore, ShoeStore, SportingGoodsStore, TireShop, ToyStore, WholesaleStore]
     bing_redirect_issues: [Code301, Code302]
 
   defaults:
@@ -226,11 +266,19 @@ signals:
 
   rules:
     geo.ai_bots_blocked:
-      name: "robots.txt blocks AI engine crawlers"
+      # Only search and user fetch agents (rules/ai_bots.json readiness.must_allow_purposes). Blocking a
+      # training crawler (GPTBot, ClaudeBot, CCBot) does not remove the site from any answer (G10).
+      name: "robots.txt blocks AI search crawlers"
       family: "GEO"
       priority: 1
-      problem: "robots.txt blocks these AI crawlers: {bots}. Pages they cannot read are not cited in their answers."
-      fix: "Edit robots.txt and allow these user agents (remove their Disallow lines), unless blocking them is a deliberate choice."
+      problem: "robots.txt blocks these AI search and assistant crawlers: {bots}. Pages they cannot read are not shown or cited in their answers."
+      fix: "Edit robots.txt and allow these user agents (remove their Disallow lines), unless blocking them is a deliberate choice. Training crawlers such as GPTBot or ClaudeBot can stay blocked."
+    geo.google_extended_blocked:
+      name: "robots.txt blocks Google-Extended (Gemini)"
+      family: "GEO"
+      priority: 3
+      problem: "robots.txt blocks Google-Extended. It does not affect Google Search, but Google uses it for Gemini training and grounding, so Gemini answers may not use this site."
+      fix: "If you want Gemini answers to use the site, allow Google-Extended in robots.txt. If blocking it is a deliberate choice, mark this not applicable."
     geo.llms_txt_missing:
       name: "No llms.txt for AI engines"
       family: "GEO"
@@ -811,3 +859,100 @@ families:
         priority: 3
         problem: "{count} tag(s) are paused in the live version and never fire: {tags}."
         fix: "Unpause the tags that should collect data, or delete the ones that are no longer used, then publish."
+
+# ---------------------------------------------------------------------------
+# Scores (dfve/scoring.py, read by dfve/measure.py). Owner decision 2026-12-09:
+# the SEO score and the GEO score are optimisation scores. They count only what
+# DoctorFizz and the plugin can check and fix (technical, on page, schema,
+# content, AI readiness), so a site that passes every check it was checked on
+# scores 100. Rankings, AI citations, AI mentions and share of voice are
+# results: they are stored and shown beside the scores, never inside them.
+#
+# Every part is a weighted checklist of rules:
+#   site checks (site_rules)   pass or fail, the rule weight counts once
+#   page rules                 pass share = 1 - failing crawled pages / pages checked
+#   counted rules (denominators) pass share = 1 - findings / the stored denominator
+# A rule weight comes from its priority (priority_weights). A rule counts only
+# when its data was checked this run (crawl, Search Console, Bing, WordPress,
+# DataForSEO, its rule family); a rule that was not checked leaves the checklist
+# and lowers coverage, it is never a pass. A finding marked not applicable (or
+# rejected with a reason) leaves numerator and denominator until its evidence
+# changes. A score is published only when coverage is at least
+# min_coverage_to_publish; below that the weekly report keeps it as partial.
+# ---------------------------------------------------------------------------
+scoring:
+  method_version: "opt-2"
+  min_coverage_to_publish: 0.70
+  priority_weights: {1: 3, 2: 2, 3: 1}
+  scores:
+    seo:
+      technical: 0.50
+      on_page: 0.50
+    geo:
+      readiness: 0.50
+      content: 0.50
+  part_names:
+    technical: "Technical and indexing"
+    on_page: "On page"
+    readiness: "AI readiness"
+    content: "Content for AI answers"
+  # Rule family (the "family" of every rule above) to the part it feeds.
+  families:
+    Technical: seo.technical
+    Indexing: seo.technical
+    Links: seo.technical
+    Bing: seo.technical
+    Titles: seo.on_page
+    Meta descriptions: seo.on_page
+    Headings: seo.on_page
+    Content: seo.on_page
+    Structured data: seo.on_page
+    Accessibility: seo.on_page
+    Keywords: seo.on_page
+    GEO: geo.readiness
+  # Families left out of both scores, with the reason shown in the report.
+  not_scored:
+    Search Console: "Search Console clicks, CTR and positions are results of the work, shown as result trends."
+    Engagement: "Visitor behaviour from GA4 and Clarity is a result, not a check the plugin can pass."
+    Conversion: "Key events measure business results, not search optimisation."
+    Tracking: "Tag Manager and GA4 setup is measurement, not search optimisation."
+    Target: "Page plans for target keywords and prompts aim at rankings and citations, which are results."
+  # Per rule (exact id) or per rule id prefix (ending with a dot): overrides the family part.
+  rules:
+    "answer_first.": geo.content
+    "evidence.": geo.content
+    "freshness.": geo.content
+    "brand.": geo.content
+    bing.striking_distance: not_scored
+    gsc.no_impressions: not_scored
+    citation_gap.prompt_not_cited: not_scored
+    ga4.no_ai_referrals: not_scored
+    geo.google_extended_blocked: not_scored
+  rule_reasons:
+    bing.striking_distance: "A Bing position is a result, shown as a result trend."
+    gsc.no_impressions: "Impressions are a result, shown as a result trend."
+    citation_gap.prompt_not_cited: "AI citations are a result, shown as a result trend."
+    ga4.no_ai_referrals: "AI referral visits are a result, shown as a result trend."
+    geo.google_extended_blocked: "Blocking a training crawler is the site owner's choice; it is shown as a warning, not scored."
+  # Rules scored as one site wide pass or fail check.
+  site_rules: [site.sitemap_missing, site.lang_missing, site.viewport_missing, geo.ai_bots_blocked, geo.llms_txt_missing, geo.org_schema_missing]
+  # Rules scored against a counted denominator stored on the crawl (scoring_inputs.denominators).
+  denominators:
+    geo.faq_schema_missing: "pages with at least faq_min_question_headings question headings"
+    gsc.question_gap: "question searches in Search Console above the query floor"
+  # Rules that need a data source; a rule id prefix (ending with a dot) or an exact id.
+  sources:
+    "gsc.": gsc
+    "bing.": bing
+    "wp.": wordpress
+    "ga4.": ga4
+    kw.striking_distance_title: dataforseo
+  # Rules that need a crawl discovery field.
+  discovery:
+    geo.ai_bots_blocked: ai_bots
+    geo.google_extended_blocked: ai_bots
+    geo.llms_txt_missing: llms_txt
+  # Rule ids whose failing URLs come from outside the crawl (Search Console, WordPress): counted even when the
+  # crawl did not fetch them, and each adds one page to the denominator.
+  outside_urls: ["gsc.", "wp.", "bing."]
+  freshness_days: {gsc: 8, ga4: 8, bing: 8, crawl: 14, rank_checks: 8}
