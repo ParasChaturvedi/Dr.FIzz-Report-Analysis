@@ -42,9 +42,12 @@ class RefusedDatabase(RuntimeError):
     pass
 
 
-def guard(db_name: str | None = None) -> str:
-    """The database name, or RefusedDatabase unless it is a parity test database."""
+def guard(db_name: str | None = None, confirm_db: str | None = None) -> str:
+    """The database name, or RefusedDatabase unless it is a parity test database.
+    A production database is allowed only when the caller repeats its exact name (--confirm-db)."""
     name = db_name if db_name is not None else config.MONGODB_DB
+    if name and confirm_db and confirm_db == name:
+        return name
     if not name or not re.search(r"paritytest(_\d+)?$", name):
         raise RefusedDatabase(f"backfill_scores runs only on a paritytest database, not {name!r}")
     return name
@@ -88,9 +91,9 @@ def recompute(report: dict, exceptions: dict, recs: dict) -> tuple[dict | None, 
     return fields_for(sc), None
 
 
-def run(site_id: str, write: bool = False, now: datetime | None = None) -> dict:
+def run(site_id: str, write: bool = False, now: datetime | None = None, confirm_db: str | None = None) -> dict:
     """{db, site_id, write, reports: [{week_start, status, before, after, reason}]}."""
-    name = guard()
+    name = guard(confirm_db=confirm_db)
     now = now or datetime.now(timezone.utc)
     exceptions = scoring.exceptions_of(col("ve_recommendations").find(
         scoring.exception_filter(site_id), scoring.EXCEPTION_PROJECTION))
@@ -117,9 +120,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Recompute opt-2 scores of past weekly reports (paritytest databases only).")
     ap.add_argument("--site", required=True)
     ap.add_argument("--write", action="store_true", help="store the new scores (default: dry run)")
+    ap.add_argument("--confirm-db", help="run on a non-paritytest database: repeat its exact name (owner approved backfills only)")
     a = ap.parse_args(argv)
     try:
-        res = run(a.site, write=a.write)
+        res = run(a.site, write=a.write, confirm_db=a.confirm_db)
     except RefusedDatabase as e:
         print(str(e), file=sys.stderr)
         return 2
