@@ -246,3 +246,10 @@ Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AU
 - [ ] VPS-01 (high) citations came back EMPTY on google_aio and gemini (parse_confidence 0.5). Citation scoring needs sources: fix source extraction in the collector before relying on VPS for citations.
 - [ ] VPS-02 (high) ChatGPT + Perplexity through the residential proxy CONNECT fine but the answer parser returns page junk (ChatGPT action JSON, Perplexity UI text / "Sign up and repeat your request"). Fix the two collectors' extraction; until then they stay on DataForSEO. Do NOT add them to GEO_WORKER_ENGINES.
 - [ ] VPS-03 Engine side (config.py, vps_runs.py, llm_runs.py, measure.py) deploys WITH the engine batch after its review.
+
+
+## DEPLOYED 2026-12-10 e7df847
+- Engine batch E1-E5 (ENG-01/03/04/05/10/11/13/16/19/20/22/23, GOAL-03, G14, G17 engine side): VPS /opt/dfve-engine updated, dfve-engine.service restarted 08:40:50 UTC, clean start. Backup /opt/dfve-engine-bak-20261210-083957.tgz. Next scheduled analysis writes opt-2 scores to ve_weekly_reports (no job triggered by hand).
+- VPS runner engine side (VPS-03): vps_runs.py, config.py, llm_runs.py, measure.py deployed; `python -m dfve.vps_runs capabilities` = google_aio, gemini; DFVE_VPS_CLAUDE not set (Claude stays off on the VPS). VPS-01 and VPS-02 still open.
+- App (Vercel prod dpl_CeeH1rw8hwZvfhawW4jbe4FwtL9T on app.doctorfizz.com): not_applicable decisions with reason (recDecision.js + decide routes), refresh allowance/state/refresh actions (refreshCore.js, refreshPolicy.js, SitesPanel), live-check crawl rules, PDF and shortlist edit fixes, first analysis waits for the plugin inventory. REF-01 to REF-04 remain open (engine refresh handling not built yet).
+- Not shipped here (owned by other work): src/lib/seo/geo/** (collector.js, engineLock.js, extractors.js), scripts/geo-run-one.mjs, scripts/test-geo-extractors.mjs, scripts/fixtures/geo-extractors.
