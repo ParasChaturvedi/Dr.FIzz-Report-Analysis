@@ -13,6 +13,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import AuthScreens from "./AuthScreens";
 import { RocketLogo, C } from "./AuthShell";
 import AccountControl from "./AccountControl";
@@ -48,7 +49,10 @@ function BrandSplash() {
   );
 }
 
+const PUBLIC_PAGES = new Set(["/privacy", "/terms"]);
+
 export default function AuthGate({ children }) {
+  const pathname = usePathname();
   const [status, setStatus] = useState("loading"); // loading | out | in
   const [user, setUser] = useState(null);
   const [resetToken, setResetToken] = useState(null);
@@ -152,6 +156,8 @@ export default function AuthGate({ children }) {
     setStatus("out");
   };
 
+  // Public legal pages (needed by Google OAuth verification) are readable without signing in.
+  if (PUBLIC_PAGES.has(pathname)) return children;
   if (status === "loading") return <BrandSplash />;
   if (status === "out") {
     return (
