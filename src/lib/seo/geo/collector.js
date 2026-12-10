@@ -18,6 +18,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { buildMarketplacePrompts, MARKETPLACES } from "./marketplace-intelligence.js";
+import { ENGINE_SPECS, inPageExpression, finalizeExtraction, isGoogleGoto } from "./extractors.js";
 
 export const ENGINES = {
   // `ephemeralUrl` = a no-history / no-memory entry point. We always run each query
@@ -36,7 +37,7 @@ export const ENGINES = {
     needsSession: false, cdpStealth: true, type: "chat",
     composerSel: '#prompt-textarea, div[contenteditable="true"]',
     sendSel: '[data-testid="send-button"], button[aria-label*="Send" i]',
-    answerSel: '[data-message-author-role="assistant"]',
+    answerSel: '[data-message-role="assistant"] [data-assistant-markdown-root], [data-message-author-role="assistant"]',
   },
   gemini: {
     name: "Gemini", url: "https://gemini.google.com/app", needsSession: true, type: "chat",
@@ -195,6 +196,71 @@ async function dismissOverlays(page, budgetMs = 6000) {
   }
 }
 
+// Resolve google.com/goto?url=<token> source links (AI Overview cards) to their real destination:
+// the redirect answers 302 with the target in Location, so no page is loaded. Same context, so the
+// same network route as the search itself. Failures are simply left unresolved (dropped later).
+async function _resolveGoogleGotos(context, links) {
+  const gotos = [...new Set((links || []).map((l) => l.url).filter(isGoogleGoto))].slice(0, 30);
+  const resolved = {};
+  for (let i = 0; i < gotos.length; i += 5) {
+    await Promise.all(gotos.slice(i, i + 5).map(async (u) => {
+      try {
+        const r = await context.request.get(u, { maxRedirects: 0, timeout: 8000 });
+        const loc = r.headers()["location"];
+        if (loc && /^https?:\/\//i.test(loc)) resolved[u] = loc;
+        await r.dispose().catch(() => {});
+      } catch { /* left unresolved */ }
+    }));
+  }
+  return resolved;
+}
+
+// Calibrated chat-engine read: poll the page with the engine's extractor until the answer is
+// complete (engine's own done marker, or text stable with no stop control), a wall shows, or the
+// time runs out. Then open the engine's sources panel if it has one and read the links once more.
+async function _collectWithSpec(page, engineKey, prompt) {
+  const spec = ENGINE_SPECS[engineKey];
+  const maxMs = Number(process.env.GEO_CHAT_ANSWER_MAX_MS || 75000);
+  const start = Date.now();
+  const read = () => page.evaluate(inPageExpression(spec)).catch(() => null);
+  let raw = null, last = "", stable = 0, retried = false;
+  while (Date.now() - start < maxMs) {
+    await page.waitForTimeout(2000);
+    const r = await read();
+    if (!r) continue;
+    raw = r;
+    const early = finalizeExtraction(engineKey, raw, { prompt, final: false });
+    if (early.error_code && ["signup_wall", "login_wall", "challenge"].includes(early.error_code)) return early;
+    if (early.error_code === "engine_error" && !retried) {
+      retried = true;
+      try {
+        const retry = page.getByRole("button", { name: /^(retry|try again|regenerate|redo)\b/i }).last();
+        if (await retry.isVisible({ timeout: 1500 }).catch(() => false)) { await retry.click({ force: true }).catch(() => {}); last = ""; stable = 0; continue; }
+      } catch { /* no retry control */ }
+    }
+    const text = String(raw.text || "").trim();
+    if (!raw.found || text.length < 20) continue;
+    if (raw.complete && !raw.generating) break;
+    if (text === last && !raw.generating) { if (++stable >= 3) break; }
+    else { stable = 0; last = text; }
+  }
+  if (raw && raw.found && !raw.generating) {
+    // ChatGPT's "View sources" (and similar) panels list the cited pages beyond the inline links.
+    try {
+      const btn = page.locator(spec.rootSels.join(",")).last().getByRole("button", { name: /^(view )?sources\b/i }).first();
+      if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
+        await btn.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+        const r2 = await read();
+        if (r2 && r2.found) raw = { ...r2, complete: raw.complete || r2.complete };
+      }
+    } catch { /* no sources control */ }
+  }
+  const fin = finalizeExtraction(engineKey, raw || { found: false, text: "", links: [], interfaceText: "" }, { prompt, final: true });
+  if (!fin.error) fin.raw_html = String(raw?.html || "");
+  return fin;
+}
+
 // Page-level ask flow. Works with ANY Playwright context — a Browserless
 // newContext seeded with storageState OR a local persistent-profile context.
 // Owns only the PAGE; the caller owns the context lifecycle.
@@ -203,6 +269,7 @@ async function dismissOverlays(page, budgetMs = 6000) {
 // prompt context can carry a finer location — appended to the AI-Overview query so
 // the localized answer reflects the city/state, not just the country.
 async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel = "") {
+  const engineKey = Object.keys(ENGINES).find((k) => ENGINES[k] === cfg) || "";
   const page = await context.newPage();
   const _region = String(regionLabel || "").trim();
   // Block heavy resources (images/media/fonts) → slashes residential-proxy
@@ -229,30 +296,34 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       const gp = country ? `&gl=${country}` : "";
       await page.goto(`${cfg.url}?q=${encodeURIComponent(q)}${gp}&hl=en&num=10`, { waitUntil: "domcontentloaded", timeout: 60000 });
       await page.waitForTimeout(3000);
+      // Google's "unusual traffic" page (HTTP 429 /sorry/ captcha) is a block, not "no AI
+      // Overview for this query": raise it so it is recorded as an error, never as no signal.
+      if (/\/sorry\//.test(page.url()) || await page.locator("#captcha-form, form[action*='sorry']").count().catch(() => 0)) {
+        throw new Error("blocked: Google unusual traffic check (429 captcha page)");
+      }
       try { await page.getByRole("button", { name: /show more/i }).first().click({ timeout: 1500 }); await page.waitForTimeout(1000); } catch {}
-      // Extract ONLY the AI Overview block (+ its own source links). If Google shows
-      // no AI Overview for this query, contribute NO signal — never scrape the
-      // organic results list (that would just be a noisy SERP `site:` check again).
-      // Also return the block's raw HTML (capped) so §16 can audit the parse.
-      const { answerText, citations, raw_html, _matched } = await page.evaluate(() => {
-        const sels = ['div[data-attrid="AIOverview"]', '[data-attrid*="AIOverview" i]', 'div[aria-label*="AI Overview" i]', 'div[jsname][data-rl]'];
-        let el = null;
-        for (const s of sels) { const e = document.querySelector(s); if (e && String(e.innerText || "").trim().length > 40) { el = e; break; } }
-        if (!el) return { answerText: "", citations: [], raw_html: "", _matched: false };
-        const links = Array.from(el.querySelectorAll('a[href^="http"]')).map((a) => a.href)
-          .filter((h) => !/google\.|gstatic|youtube\.com\/(redirect|results)|accounts\.|webcache/i.test(h));
-        return {
-          answerText: String(el.innerText || "").slice(0, 8000),
-          citations: [...new Set(links)].slice(0, 30),
-          raw_html: String(el.innerHTML || el.outerHTML || "").slice(0, 20000),
-          _matched: true,
-        };
-      });
-      // §16 parse_confidence: high when the AI-Overview node was found AND it had
-      // citations; medium when text exists but no citations; low when empty.
-      const parse_confidence = !answerText ? 0.2 : (_matched && citations.length ? 0.9 : 0.5);
+      // Extract ONLY the AI Overview block (+ its own source cards and chips). If Google shows no
+      // AI Overview for this query, contribute NO signal: never scrape the organic results list.
+      // Google marks the block data-complete once it has finished rendering; give it a few seconds.
+      const aioSpec = ENGINE_SPECS.aioverviews;
+      let raw = await page.evaluate(inPageExpression(aioSpec));
+      for (let i = 0; i < 4 && raw.found && !raw.complete; i++) {
+        await page.waitForTimeout(1500);
+        raw = await page.evaluate(inPageExpression(aioSpec));
+      }
+      // Source links are opaque google.com/goto?url=<token> redirects: one redirect-less request
+      // each reads the real destination from the Location header.
+      const resolved = raw.found ? await _resolveGoogleGotos(context, raw.links) : {};
+      const fin = finalizeExtraction("aioverviews", raw, { prompt, resolved });
       const screenshot = await _maybeScreenshot(page);
-      const out = { engine: cfg.name, prompt, answerText, citations, raw_html, parse_confidence };
+      const out = {
+        engine: cfg.name, prompt,
+        answerText: fin.answerText,
+        citations: fin.citation_details.map((c) => c.url),
+        citation_details: fin.citation_details,
+        raw_html: fin.answerText ? String(raw.html || "") : "",
+        parse_confidence: fin.parse_confidence,
+      };
       if (screenshot) out.screenshot = screenshot;
       return out;
     }
@@ -333,6 +404,26 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       } catch { /* challenge not clickable headlessly */ }
     }
 
+    // Engines with a calibrated extractor (extractors.js): wait for the engine's own completion
+    // marker, read the answer node only, and report a wall or parse failure as an error with an
+    // error_code instead of returning page text as an answer.
+    if (ENGINE_SPECS[engineKey]) {
+      const fin = await _collectWithSpec(page, engineKey, prompt);
+      const screenshot = await _maybeScreenshot(page);
+      const out = fin.error
+        ? { engine: cfg.name, prompt, error: fin.error, error_code: fin.error_code }
+        : {
+          engine: cfg.name, prompt,
+          answerText: fin.answerText,
+          citations: fin.citation_details.map((c) => c.url),
+          citation_details: fin.citation_details,
+          raw_html: fin.raw_html || "",
+          parse_confidence: fin.parse_confidence,
+        };
+      if (screenshot) out.screenshot = screenshot;
+      return out;
+    }
+
     // Wait for the assistant turn to APPEAR and stop growing (stream settled),
     // reading only the answer node — never the page chrome or the prompt echo.
     let answerText = await waitForStableAnswer(page, cfg);
@@ -390,8 +481,22 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
     if (screenshot) out.screenshot = screenshot;
     return out;
   } finally {
+    await _maybeDumpHtml(page, cfg).catch(() => {});
     await page.close().catch(() => {});
   }
+}
+
+// Operator-only DOM capture for selector calibration: when GEO_DUMP_HTML_DIR is set, the full page
+// HTML is written there (one file per ask) before the page closes. Off by default; never in the repo.
+async function _maybeDumpHtml(page, cfg) {
+  const dir = String(process.env.GEO_DUMP_HTML_DIR || "").trim();
+  if (!dir) return;
+  const fs = await import("fs");
+  const path = await import("path");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const html = await _withTimeout(page.content(), 10000, "dump html");
+  const name = `${String(cfg?.name || "engine").replace(/[^a-z0-9]+/gi, "_")}-${Date.now()}.html`;
+  fs.writeFileSync(path.join(dir, name), `<!-- url: ${page.url()} -->\n${html}`, { mode: 0o600 });
 }
 
 // Market timezone so answers are region-aligned and never time-personalised by drift.
@@ -579,6 +684,16 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
     const _seed = async (context) => { try { await context.addInitScript(() => { Object.defineProperty(navigator, "webdriver", { get: () => undefined }); }); } catch {} };
     const _shut = async (c, b) => { try { await _withTimeout(Promise.resolve(c?.close?.()), 12000, "ctx close"); } catch {} try { await _withTimeout(Promise.resolve(b?.close?.()), 12000, "browser close"); } catch {} };
 
+    // One process per engine on this host: the report worker and the Visibility Engine's
+    // one-prompt CLI (scripts/geo-run-one.mjs) share these profiles (engineLock.js).
+    const { acquireEngineLock, LOCK_BUSY } = await import("./engineLock.js");
+    const _lockWait = Number(process.env.GEO_ENGINE_LOCK_WAIT_MS ?? 15 * 60 * 1000);
+    const _release = await acquireEngineLock(ek, { waitMs: _lockWait, owner: process.env.GEO_ENGINE_LOCK_OWNER || "geo-worker" });
+    if (!_release) {
+      for (const p of prompts) responses.push({ ...tagFor(p), error: `${LOCK_BUSY}: another GEO process is using the ${ek} browser on this host` });
+      continue;
+    }
+
     let context = null, browser = null;
     try {
       ({ context, browser } = await _withTimeout(_open(), LAUNCH_HARD_MS, `${ek} launch`));
@@ -613,7 +728,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
       }
     } catch (err) {
       for (const p of prompts) responses.push({ ...tagFor(p), error: String(err?.message || err) });
-    } finally { await _shut(context, browser); }
+    } finally { await _shut(context, browser); _release(); }
   }
   return responses;
 }

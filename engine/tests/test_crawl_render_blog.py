@@ -204,3 +204,113 @@ def test_wp_core_page_sitemap_is_not_a_post_sitemap():
     assert not is_post("/wp-sitemap-posts-pb_project-1.xml")
     assert is_post("/post-sitemap.xml")
     assert not is_post("/page-sitemap.xml")
+
+
+# ── data files referenced by pages (PDF-08) ─────────────────────────────────
+DATA_HOME = """<html><head><title>Prices and providers for payroll in the UK</title>
+<script>fetch('/api/prices.json').then(r => r.json()); fetch(`/api/${id}.json`); fetch("https://other.com/x.json")</script></head>
+<body><a href="/files/compare.csv">Compare</a><a href="/private/secret.csv">Secret</a><a href="/files/missing.csv">Gone</a>
+<a href="/files/soft404.json">Soft</a><a href="/files/big.csv">Big</a><a href="https://other.com/rival.csv">Rival</a>
+<a href="/files/compare.csv?x=1#t">Again</a><div data-src="/files/table.json"></div><img src="/logo.png">""" + "word " * 200 + "</body></html>"
+DATA_SITE = {
+    "/robots.txt": ("text/plain", "User-agent: *\nDisallow: /private/\n"),
+    "/": ("text/html", DATA_HOME),
+    "/files/compare.csv": ("text/csv", "provider,price\nAcenteus CCA,5\nRival,6\n"),
+    "/api/prices.json": ("application/json", '{"provider": "AcenteusCCA", "price": 5}'),
+    "/files/table.json": ("application/json", '[{"name": "Acenteus Global Ltd"}]'),
+    "/files/soft404.json": ("text/html", "<html><body>Not found</body></html>"),
+    "/files/big.csv": ("text/csv", "a,b\n" + "x,y\n" * 300_000),
+    "/private/secret.csv": ("text/csv", "Acenteus CCA"),
+}
+
+
+class _DH(_H):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path not in DATA_SITE:
+            self.send_response(404); self.end_headers(); return
+        ctype, body = DATA_SITE[path]
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("content-type", ctype + "; charset=utf-8")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_HEAD = do_GET
+
+
+@pytest.fixture()
+def data_site():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _DH)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+
+
+def test_parse_page_records_same_host_data_refs():
+    refs = crawl.parse_page("https://s.com/", "https://s.com/", DATA_HOME, "s.com")["data_refs"]
+    assert refs == [
+        {"url": "https://s.com/api/prices.json", "via": "fetch()"},
+        {"url": "https://s.com/files/compare.csv", "via": "a href"},
+        {"url": "https://s.com/private/secret.csv", "via": "a href"},
+        {"url": "https://s.com/files/missing.csv", "via": "a href"},
+        {"url": "https://s.com/files/soft404.json", "via": "a href"},
+        {"url": "https://s.com/files/big.csv", "via": "a href"},
+        {"url": "https://s.com/files/compare.csv?x=1", "via": "a href"},
+        {"url": "https://s.com/files/table.json", "via": "data-src"},
+    ], "other hosts, template URLs and images are not data files"
+
+
+def test_crawl_fetches_bounded_data_files_and_lists_the_rest(data_site):
+    c = crawl.crawl_site(data_site, max_pages=5)
+    assert c["status"] == "ok"
+    files = {f["url"]: f for f in c["data_files"]}
+    assert set(files) == {f"{data_site}/api/prices.json", f"{data_site}/files/compare.csv", f"{data_site}/files/compare.csv?x=1",
+                          f"{data_site}/files/table.json"}
+    csv = files[f"{data_site}/files/compare.csv"]
+    assert csv["text"].startswith("provider,price\nAcenteus CCA") and csv["content_type"] == "text/csv"
+    assert csv["referenced_by"] == [f"{data_site}/"] and csv["via"] == ["a href"]
+    summ = c["discovery"]["data_files"]
+    assert summ["referenced"] == 8 and summ["max_files"] == crawl.DATA_FILES_MAX and "text" not in summ["fetched"][0]
+    why = {x["url"]: x["reason"] for x in summ["not_fetched"]}
+    assert why == {f"{data_site}/private/secret.csv": "blocked by robots.txt", f"{data_site}/files/missing.csv": "HTTP 404",
+                   f"{data_site}/files/soft404.json": "not a data file (content type text/html)",
+                   f"{data_site}/files/big.csv": f"larger than {crawl.DATA_FILE_MAX_BYTES} bytes (1200004 bytes)"}
+    assert any("4 data files referenced by pages were not read" in n for n in c["discovery"]["notes"])
+
+
+def test_data_file_cap(data_site):
+    host = data_site.split("//")[1]
+    with crawl.http_client() as cl:
+        home = crawl.fetch_page(cl, data_site + "/", host)
+        files, summ = crawl.fetch_data_files(cl, [home], host, max_files=2, max_bytes=38)
+    assert [f["url"] for f in files] == [f"{data_site}/files/compare.csv"], "prices.json is over 38 bytes"
+    assert summ["not_fetched"][0] == {"url": f"{data_site}/api/prices.json", "reason": "larger than 38 bytes (39 bytes)"}
+    capped = [x for x in summ["not_fetched"] if x["reason"].startswith("over the cap")]
+    assert len(capped) == 6 and summ["not_fetched_count"] == 7
+
+
+def test_data_file_without_length_is_cut_at_the_byte_cap():
+    import httpx
+
+    def handler(req):
+        body = (b"x" * 100 for _ in range(5))  # streamed, no content-length
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=body)
+
+    page = {"url": "https://s.com/", "final_url": "https://s.com/", "data_refs": [{"url": "https://s.com/a.json", "via": "a href"}]}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as cl:
+        files, summ = crawl.fetch_data_files(cl, [page], "s.com", max_bytes=250)
+    assert files == [] and summ["not_fetched"] == [{"url": "https://s.com/a.json", "reason": "larger than 250 bytes"}]
+
+
+def test_malformed_data_refs_never_break_the_crawl():
+    """PDF-08 review: a broken URL in a page or a URL httpx refuses is skipped or listed, never raised."""
+    import httpx
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup('<a href="http://[::1/x.json">a</a><a href="/x\x01y.json">b</a><a href="/ok.json">c</a>', "html.parser")
+    assert crawl.extract_data_refs(soup, "https://s.com/", "s.com") == [{"url": "https://s.com/ok.json", "via": "a href"}]
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={}))) as cl:
+        files, summ = crawl.fetch_data_files(cl, [{"url": "https://s.com/", "data_refs": [{"url": "https://s.com/\x00.json", "via": "a href"}]}], "s.com")
+    assert files == [] and summ["not_fetched"] == [{"url": "https://s.com/\x00.json", "reason": "request failed (InvalidURL)"}]
+    assert summ["not_fetched_reasons"] == {"request failed": 1}

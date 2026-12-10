@@ -86,7 +86,7 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
     snap = col("ve_dfs_snapshots").find_one({"site_id": SID})
     assert snap["month_start"].month == 3 and snap["input_hash"]
     recs = list(col("ve_recommendations").find({"site_id": SID}))
-    with_copy = [x for x in recs if x.get("copy")]
+    with_copy = [x for x in recs if x.get("copy") and x["status"] != "merged"]  # G05: merged-away docs keep status "merged"
     assert with_copy and all(x["copy_written_at"] and x["copy_month"].month == 3 for x in with_copy)
     # G05: one text per URL and field for titles and descriptions, shared by every rec there.
     items = len({(x["url"], x["copy_kind"]) for x in with_copy if x["copy_kind"] in copywriter.LIMITS}) + \
@@ -94,7 +94,7 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
     assert r1["copy"]["written_now"] == items and r1["copy"]["month"] == "2027-03"
 
     # A rec found later in the month whose text was never written waits for the monthly update (no call).
-    late = with_copy[0]
+    late = next(x for x in with_copy if not x.get("members"))
     col("ve_recommendations").delete_one({"_id": late["_id"]})
     col("ve_paid_cache").delete_many({"site_id": SID, "kind": "claude_copy"})
 
@@ -109,7 +109,7 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
         assert "pulled 2027-03-02 (monthly)" in d["note"] and not DASH.search(d["note"])
         assert r["pages"] >= 4, "the free crawl still runs every week"
     assert col("ve_dfs_snapshots").count_documents({"site_id": SID}) == 1, "a cached pull adds no snapshot"
-    again = col("ve_recommendations").find_one({"site_id": SID, "rule_id": late["rule_id"], "url": late["url"]})
+    again = col("ve_recommendations").find_one({"site_id": SID, "rule_id": late["rule_id"], "url": late["url"], "status": {"$ne": "merged"}})
     assert again["copy"] is None and "monthly update on 2027-04-01" in again["copy_note"]
     assert not DASH.search(again["copy_note"])
 

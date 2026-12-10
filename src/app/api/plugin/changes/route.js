@@ -8,7 +8,7 @@
 // once, and a late record never moves a recommendation's status backwards.
 import { NextResponse, after } from "next/server";
 import { ObjectId } from "mongodb";
-import { verifySignedRequest } from "@/lib/plugin/sites";
+import { authErrorBody, verifySignedRequest } from "@/lib/plugin/sites";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 import { afterChange } from "@/lib/plugin/applyFollowup";
@@ -35,7 +35,7 @@ let idxReady = false;
 
 export async function POST(req) {
   const v = await verifySignedRequest(req);
-  if (v.error) return NextResponse.json({ ok: false, error: v.error, code: v.code || null }, { status: v.status });
+  if (v.error) return NextResponse.json(authErrorBody(v), { status: v.status });
   const b = v.body || {};
   if (!["check", "applied", "rolled_back"].includes(b.action)) return NextResponse.json({ ok: false, error: "bad action" }, { status: 400 });
   if (!["seo_title", "seo_description"].includes(b.field)) return NextResponse.json({ ok: false, error: "bad field" }, { status: 400 });

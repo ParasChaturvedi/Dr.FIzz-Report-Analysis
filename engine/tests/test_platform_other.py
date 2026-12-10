@@ -44,7 +44,7 @@ def test_analyze_without_plugin_inventory(fake_site, monkeypatch, tmp_path):
         assert r["crawl_status"] == "ok" and r["pages"] >= 4 and r["new_recommendations"] > 5
         snap = col("ve_dfs_snapshots").find_one({"site_id": SID})
         assert snap["status"] == "skipped" and "No country is set" in snap["error"]
-        recs = list(col("ve_recommendations").find({"site_id": SID}))
+        recs = list(col("ve_recommendations").find({"site_id": SID, "status": {"$ne": "merged"}}))  # G05: merged-away docs
         assert recs and all(x["status"] == "proposed" and x["fix"] for x in recs)
         # nothing can be applied without the plugin, but suggested text is still written
         assert all(x.get("apply") is None and x.get("post_id") is None for x in recs)

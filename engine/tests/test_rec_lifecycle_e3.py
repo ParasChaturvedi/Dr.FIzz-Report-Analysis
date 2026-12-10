@@ -120,15 +120,18 @@ def test_applied_recs_are_verified_or_not_fixed_and_never_duplicated(db, fake_si
     r1 = _run()
     assert r1["crawl_status"] == "ok" and r1["new_recommendations"] > 0
     rc = col("ve_recommendations")
-    # G05: /a/ has two title findings (too short, duplicate); one text is written for both and both carry it.
-    a_titles = list(rc.find({"site_id": SID, "url": a, "copy_kind": "seo_title"}))
-    assert len(a_titles) >= 2 and len({x["copy"] for x in a_titles}) == 1
+    # G05: /a/ has two title findings (too short, duplicate); one text is written for both, and the two recs with that
+    # same text are merged into one rec (owner decision 2026-12-10); the other doc is kept as status "merged".
+    a_titles = list(rc.find({"site_id": SID, "url": a, "copy_kind": "seo_title", "status": {"$ne": "merged"}}))
+    assert len(a_titles) == 1 and set(a_titles[0]["rule_ids"]) == {"title.too_short", "title.duplicate"}
+    assert a_titles[0]["merged_from"] == 2 and len(a_titles[0]["finding_ids"]) == 2
+    assert rc.count_documents({"site_id": SID, "url": a, "status": "merged", "merged_into": a_titles[0]["_id"]}) == 1
     assert sum(1 for it in calls[0] if it.get("field") == "seo_title" and it["url"] == a) == 1
     assert all(x["post_id"] is None and x["apply"] is None for x in rc.find({"site_id": SID})), "no inventory yet"
 
     now = datetime.now(timezone.utc)
-    ra = rc.find_one({"site_id": SID, "rule_id": "title.too_short", "url": a})
-    rb = rc.find_one({"site_id": SID, "rule_id": "title.too_short", "url": b})
+    ra = a_titles[0]
+    rb = rc.find_one({"site_id": SID, "rule_ids": "title.too_short", "url": b, "status": "proposed"})
     old_copy = ra["copy"]
     rc.update_one({"_id": ra["_id"]}, {"$set": {"status": "applied", "applied_at": now - timedelta(hours=2)}})
     rc.update_one({"_id": rb["_id"]}, {"$set": {"status": "applied", "applied_at": now}})
@@ -140,7 +143,7 @@ def test_applied_recs_are_verified_or_not_fixed_and_never_duplicated(db, fake_si
     firing = rc.find_one({"site_id": SID, "url": a, "copy_kind": None, "rule_family": {"$exists": False},
                           "rule_id": {"$not": re.compile(r"^(gsc|ga4|wp|bing|kw|target)\.")}})
     rc.update_one({"_id": firing["_id"]}, {"$set": {"status": "approved"}})
-    dup_b = rc.find_one({"site_id": SID, "rule_id": "title.duplicate", "url": b})
+    dup_b = rc.find_one({"site_id": SID, "rule_id": "meta.missing", "url": b})
     # CONN-06: the WordPress inventory arrives after the first analysis.
     col("plugin_sites").update_one({"site_id": SID}, {"$set": {"last_inventory": {"sync_id": "s1", "completed_at": now}}})
     col("plugin_inventory").insert_one({"site_id": SID, "sync_id": "s1", "batch": 1, "items": [{"id": 42, "url": b, "type": "post"}]})
@@ -150,12 +153,14 @@ def test_applied_recs_are_verified_or_not_fixed_and_never_duplicated(db, fake_si
     r2 = _run()
     assert r2["new_recommendations"] == 0, "applied and approved recs keep their key: no second rec while the fix is live"
     assert rc.count_documents({"site_id": SID}) == before
-    assert rc.count_documents({"site_id": SID, "rule_id": "title.too_short", "url": a}) == 1
+    assert rc.count_documents({"site_id": SID, "url": a, "status": {"$ne": "merged"},
+                               "$or": [{"rule_id": "title.too_short"}, {"rule_ids": "title.too_short"}]}) == 1
     na = rc.find_one({"_id": ra["_id"]})
     assert na["status"] == "applied_not_fixed" and na["applied_copy"] == old_copy and na["not_fixed_at"]
     assert na["evidence"]["metrics"] and na["live_value"] == "Same" and not DASH.search(na["reraised_note"])
-    assert na["copy"] and na["copy"] == rc.find_one({"site_id": SID, "rule_id": "title.duplicate", "url": a})["copy"], \
-        "new text is written for the page and shared with the other open title rec there"
+    assert na["copy"] and set(na["rule_ids"]) == {"title.too_short", "title.duplicate"}, \
+        "new text is written for the page, for both title rules of the one merged rec"
+    assert rc.count_documents({"site_id": SID, "url": a, "copy_kind": "seo_title", "status": {"$ne": "merged"}}) == 1
     assert rc.find_one({"_id": rb["_id"]})["status"] == "applied", "applied minutes before the crawl: a page cache may still serve the old title"
     hv = rc.find_one({"site_id": SID, "rule_id": "title.too_long", "url": home})
     assert hv["status"] == "verified" and hv["verified_at"] and hv["live_value"].startswith("Acme Widgets")
@@ -163,7 +168,7 @@ def test_applied_recs_are_verified_or_not_fixed_and_never_duplicated(db, fake_si
     assert ap["status"] == "resolved" and ap["resolved_from"] == "approved"
     assert rc.find_one({"_id": firing["_id"]})["status"] == "approved", "approved and still firing: waits for the plugin"
     nb = rc.find_one({"_id": dup_b["_id"]})
-    assert nb["post_id"] == 42 and nb["apply"] == {"field": "seo_title", "value": nb["copy"]}, "linked to the inventory (CONN-06)"
+    assert nb["post_id"] == 42 and nb["apply"] == {"field": "seo_description", "value": nb["copy"]}, "linked to the inventory (CONN-06)"
     assert r2["verified"] == 1 and r2["applied_not_fixed"] == 1 and r2["linked_to_inventory"] >= 1
 
     # The applied_not_fixed rec is decided again; once applied and no longer firing it is verified.

@@ -144,12 +144,19 @@ export async function scheduleLiveCheck(site, doc, { now = new Date() } = {}) {
 // The page's target keyword when the applied recommendation is the keyword first rule, so the live
 // check runs that rule on the served title. Null for every other rec (a striking distance keyword
 // only has to appear, not lead, so it is not checked here).
+export function keywordOfRec(r) {
+  const KF = "meta_rules.keyword_first";
+  // A merged rec (QA G05) covers several rules on one page and field: the keyword first rule may be any member.
+  const m = r?.rule_id === KF ? r : (r?.members || []).find((x) => x?.rule_id === KF);
+  const k = m ? m.evidence?.metrics?.keyword || m.query || r?.query || null : null;
+  return k ? String(k).slice(0, 200) : null;
+}
+
 async function recKeyword(recId) {
   if (!recId) return null;
   try {
-    const r = await (await col("ve_recommendations"))?.findOne({ _id: new ObjectId(String(recId)) }, { projection: { rule_id: 1, query: 1, "evidence.metrics.keyword": 1 } });
-    const k = r?.rule_id === "meta_rules.keyword_first" ? r?.evidence?.metrics?.keyword || r?.query || null : null;
-    return k ? String(k).slice(0, 200) : null;
+    const r = await (await col("ve_recommendations"))?.findOne({ _id: new ObjectId(String(recId)) }, { projection: { rule_id: 1, query: 1, "evidence.metrics.keyword": 1, members: 1 } });
+    return keywordOfRec(r);
   } catch { return null; }
 }
 
@@ -160,7 +167,7 @@ async function runCheck(row, { fetchImpl, now = new Date() } = {}) {
   const r = await checkChangeLive({ url: row.url, field: row.field, after: row.expected, before: row.previous, keyword: row.keyword || null }, row.host, { fetchImpl, assertHost: assertPublicHost });
   const attempts = (row.attempts || 0) + 1;
   const live_check = { status: r.status, seen_value: r.seen_value == null ? null : String(r.seen_value).slice(0, 2000), error: r.error || null, checked_at: now, attempts, final: false,
-    rule_issues: r.rule_issues || [], passes_rules: r.passes_rules ?? null };
+    rule_issues: r.rule_issues || [], passes_rules: r.passes_rules ?? null, tag_count: r.tag_count ?? null, duplicate_tags: r.duplicate_tags || [] };
   const next = LIVE_CHECK_OFFSETS_MS[attempts];
   const done = r.status === "live" || next == null;
   live_check.final = done;

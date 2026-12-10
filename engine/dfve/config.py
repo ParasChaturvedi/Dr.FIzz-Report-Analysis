@@ -43,6 +43,11 @@ HEARTBEAT_SECONDS = 60
 MAX_ATTEMPTS = 3
 REANALYZE_DAYS = 7
 
+# REF-01: a refresh job (payload.refresh, queued by the app's requestRefresh) re-pulls paid data only when the job
+# asks for it (payload.repull, set by the app when Vercel DFVE_REFRESH_REPULL=1) AND this engine switch is on.
+# Off by default: a refresh then runs exactly like a weekly analysis and reuses this month's paid data.
+REFRESH_REPULL = os.environ.get("DFVE_REFRESH_REPULL", "").strip().lower() in ("1", "true", "yes", "on")
+
 MAX_PAGES = int(os.environ.get("DFVE_MAX_PAGES", "500"))
 CRAWL_WORKERS = 4
 # Headless Chromium render for pages flagged needs_render (Python Playwright, optional).

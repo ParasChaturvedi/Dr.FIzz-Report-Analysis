@@ -20,7 +20,9 @@ change_pct = change / previous * 100, None when previous is 0.
   Search metrics compare with the first weekly report of the baseline month
   (an incomplete baseline is used for them, and says so); AI rates compare with
   the baseline's per engine counts, share of voice with the newest weekly report
-  of the baseline month. An incomplete baseline gives no AI delta.
+  of the baseline month. An incomplete baseline gives no AI delta. A baseline carried
+  to newer prompt or keyword sets (ENG-09) compares AI rates on the shared prompts
+  on both sides: those rows carry basis "shared_prompts" and prompts_shared.
 
 CTR buckets (ve_weekly_reports.ctr_buckets): Search Console queries and pages are
 put in a bucket by average position: 1 (under 1.5), 2 (under 2.5), 3 (under 3.5),
@@ -31,7 +33,7 @@ listed as "moved from X to Y" and never counted as a CTR change.
 Per target (ve_target_metrics, one doc per week per target of the newest ve_targets
 batch): Search Console with its position bucket, rank checker rank, Bing rank
 (monthly), AI citations and mentions of the month (k of n per engine), AI referral
-sessions, CTR vs last week (same bucket only, ctr_vs_last_week) and deltas vs the
+sessions, GA4 key events of the target page (key_events, PDF-04), CTR vs last week (same bucket only, ctr_vs_last_week) and deltas vs the
 baseline (deltas_vs_baseline, CTR again same bucket only).
 
 Timeline: stored on each weekly report (timeline, the last 26 weeks), rebuilt every
@@ -183,6 +185,24 @@ def _baseline_ai(b: dict) -> dict:
             "mention_rate": round(sum(e.get("mentioned") or 0 for e in pe.values()) / ans, 4) if ans else None}
 
 
+def _current_ai_shared(site_id: str, doc: dict, pids: set) -> dict:
+    """The current side of the AI rates on the shared prompts only (ENG-09, carried baseline): the report's per_prompt
+    rows whose prompt (ve_prompts.prompt_id, else its _id, else the prompt text) is in pids.
+    {citation_rate, mention_rate, prompts_shared, prompts_shared_measured, answered}."""
+    by_oid, by_text, _ = _prompt_maps(site_id, {doc.get("prompt_set_version")})
+    by_str = {str(k): v for k, v in by_oid.items()}
+
+    def pid(row):  # per_prompt rows hold str(ve_prompts._id); the baseline holds ve_prompts.prompt_id or str(_id)
+        raw = None if row.get("prompt_id") is None else str(row["prompt_id"])
+        return by_str.get(raw) or by_text.get((row.get("prompt") or "").lower()) or raw
+    rows = [(pid(p), p) for p in doc.get("per_prompt") or []]
+    rows = [(k, p) for k, p in rows if k in pids]
+    ans = sum(p.get("runs") or 0 for _, p in rows)
+    return {"citation_rate": round(sum(p.get("cited_runs") or 0 for _, p in rows) / ans, 4) if ans else None,
+            "mention_rate": round(sum(p.get("mentioned_runs") or 0 for _, p in rows) / ans, 4) if ans else None,
+            "prompts_shared": len(pids), "prompts_shared_measured": len({k for k, p in rows if p.get("runs")}), "answered": ans}
+
+
 def _version_flag(b: dict, doc: dict) -> dict:
     """{version_changed, carried, version_note}: whether the report's prompt set differs from the
     baseline's (ENG-09), and on what share the comparison is made."""
@@ -192,7 +212,7 @@ def _version_flag(b: dict, doc: dict) -> dict:
     note = None
     if c:
         note = (f"The keyword or prompt set changed since the baseline (now keyword set {c.get('keyword_set_version')}, prompt set "
-                f"{c.get('prompt_set_version')}). AI rates of the baseline use the {c.get('prompts_common')} of {c.get('prompts_baseline')} "
+                f"{c.get('prompt_set_version')}). AI rates vs the baseline use, on both sides, the {c.get('prompts_common')} of {c.get('prompts_baseline')} "
                 f"baseline prompts still tracked; {c.get('keywords_common')} of {c.get('keywords_baseline')} baseline keywords are still tracked.")
     elif changed:
         note = "The prompt set changed since the baseline, so the comparison mixes different prompts."
@@ -254,6 +274,9 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
     bm = _aware((b or {}).get("month_start"))
     brep_ai = _newest_report_of_month(site_id, bm) if bm else None
     bai = _baseline_ai(b) if b and b.get("complete") else {}
+    # Carried baseline: both sides of the AI rates use only the prompts the two sets share (ENG-09).
+    shared_pids = _carried_pids(b) if b and b.get("complete") else None
+    cur_shared = _current_ai_shared(site_id, doc, shared_pids) if shared_pids is not None and am else None
     for m, better in MONTHLY + [(f"sov.{e}", "higher") for e in _engines(doc, brep_ai)]:
         label = f"baseline, {llm_runs.month_label(bm)}" if bm else None
         if not b:
@@ -268,15 +291,21 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
             base.append(delta(m, get_metric(doc, m), None, cur_label, label, better=better, cadence="monthly", reason=reason))
             continue
         prev_v = bai.get(m) if m in bai else get_metric(brep_ai, m)
+        shared = cur_shared is not None and m in bai
+        cur_v = cur_shared[m] if shared else get_metric(doc, m)
         if prev_v is not None:
-            r = None
+            r = None if not (shared and cur_v is None) else "no answered AI run this month on the prompts shared with the baseline"
         elif m in bai:
             r = "the baseline month has no answered AI run"
         elif not brep_ai:
             r = f"no weekly report holds share of voice for {llm_runs.month_label(bm)}"
         else:
             r = f"no {m} value for {label}"
-        base.append(delta(m, get_metric(doc, m), prev_v, cur_label, label, better=better, cadence="monthly", reason=r))
+        row = delta(m, cur_v, prev_v, cur_label, label, better=better, cadence="monthly", reason=r)
+        if shared:
+            row.update(basis="shared_prompts", prompts_shared=cur_shared["prompts_shared"],
+                       prompts_shared_measured=cur_shared["prompts_shared_measured"], all_prompts_value=get_metric(doc, m))
+        base.append(row)
     return {"vs_last_week": last, "vs_baseline": base,
             "baseline": {"baseline_id": str(b["_id"]), "complete": bool(b.get("complete")), "period": b.get("period"),
                          "keyword_set_version": b.get("keyword_set_version"), "prompt_set_version": b.get("prompt_set_version"),
@@ -462,6 +491,22 @@ def _ai_referrals(ga4: dict | None, url: str | None) -> tuple[int | None, str | 
     return sum(r.get("sessions") or 0 for r in rows if _path(r.get("page")) == path), None
 
 
+def _key_events(ga4: dict | None, url: str | None) -> tuple[int | None, str | None]:
+    """GA4 key events of the target page (ga4.landing_pages[].key_events, matched by path like _ai_referrals)."""
+    if not ga4:
+        return None, "GA4 is not connected or has no data"
+    if not url:
+        return None, "the target has no page yet"
+    path = _path(url)
+    rows = [r for r in ga4.get("landing_pages") or [] if _path(r.get("page")) == path]
+    if not rows:
+        return None, "GA4 has no landing page row for this page in its window"
+    vals = [r.get("key_events") for r in rows if isinstance(r.get("key_events"), (int, float))]
+    if not vals:
+        return None, "the GA4 pull did not store key events for this page"
+    return sum(vals), None
+
+
 def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga4: dict | None) -> dict:
     """Write ve_target_metrics for this week, one doc per target of the newest batch."""
     site_id, ws = site["site_id"], doc["week_start"]
@@ -514,6 +559,9 @@ def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga
         refs, rr = _ai_referrals(ga4, url)
         if rr:
             reasons["ai_referral_sessions"] = rr
+        kev, kr = _key_events(ga4, url)
+        if kr:
+            reasons["key_events"] = kr
         # deltas vs the baseline
         dl = []
         blabel = f"baseline, {b.get('period')}" if b else None
@@ -548,7 +596,7 @@ def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga
                              "runs": ai["runs"], "cited_runs": ai["cited_runs"], "cited_label": ai["cited_label"], "citation_rate": ai["citation_rate"]} if ai else None,
                "mentions": {"per_engine": {e: {k: v[k] for k in ("runs", "mentioned_runs", "mentioned_label", "mention_rate")} for e, v in ai["per_engine"].items()},
                             "runs": ai["runs"], "mentioned_runs": ai["mentioned_runs"], "mentioned_label": ai["mentioned_label"], "mention_rate": ai["mention_rate"]} if ai else None,
-               "prompt_ids": sorted(pids), "rank": rank, "bing_rank": bing, "gsc": gsc_m, "ai_referral_sessions": refs,
+               "prompt_ids": sorted(pids), "rank": rank, "bing_rank": bing, "gsc": gsc_m, "ai_referral_sessions": refs, "key_events": kev,
                "deltas_vs_baseline": dl, "reasons_if_null": reasons, "created_at": llm_runs._now()}
         tm.update_one({"site_id": site_id, "week_start": ws, "kind": kind, "key": key, "location": loc}, {"$set": out}, upsert=True)
         n += 1

@@ -628,3 +628,29 @@ def test_reserve_counts_calls_in_flight(monkeypatch):
         budget.release("h", 0.06)
     budget.reserve("h", 0.06)
     budget.release("h", 0.06)
+
+
+def test_profile_location_always_reaches_the_serp_engines(db, monkeypatch):
+    """B9-08: Google AI Overviews and AI Mode never drop out for a site whose business profile stores a location,
+    whatever week it is: no keyword set and no DataForSEO snapshot are needed."""
+    fake = FakeDfs()
+    col("ve_prompt_sets").insert_one({"site_id": SID, "version": 1, "status": "active"})
+    col("ve_prompts").insert_one({"site_id": SID, "prompt_set_version": 1, "code": "P01", "prompt": "best bookkeeping 0", "prompt_id": "p_0"})
+    col("ve_business_profiles").insert_one({"site_id": SID, "version": 1, "brand_name": "Runs Example",
+                                            "locations": [{"country": "United Kingdom", "cities": []}]})
+    monkeypatch.setattr(dataforseo, "configured", lambda: True)
+    monkeypatch.setattr(dataforseo, "post", fake)
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
+    _budget(monkeypatch, left=1000.0)
+    assert col("ve_keyword_sets").count_documents({"site_id": SID}) == 0 and col("ve_dfs_snapshots").count_documents({"site_id": SID}) == 0
+    tl = llm_runs.target_location(SITE)
+    assert (tl["location_name"], tl["source"], tl["country_iso"]) == ("United Kingdom", "business_profile", "GB")
+    for week in range(3):
+        _clock(monkeypatch, WEEK1 + timedelta(days=7 * week))
+        out = llm_runs.run(SITE, 1, ObjectId())
+        assert "AI Overviews and AI Mode were skipped" not in (out.get("note") or "")
+        serp = list(col("ve_platform_runs").find({"site_id": SID, "run_number": week + 1, "engine": {"$in": list(llm_runs.SERP_ENGINES)}}))
+        assert {d["engine"] for d in serp} == set(llm_runs.SERP_ENGINES), f"week {week + 1}"
+        assert all(d["location"] == "United Kingdom" and d["location_source"] == "business_profile" and d["location_note"] is None
+                   for d in serp)
+    assert all(t["location_name"] == "United Kingdom" for ep, t in fake.calls if ep.startswith("serp/"))

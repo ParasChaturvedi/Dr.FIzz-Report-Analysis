@@ -411,6 +411,9 @@ export async function pullGoogle(site, conn) {
         totals: { sessions: sources.reduce((n, s) => n + s.sessions, 0) },
         ai_referrals: ai, ai_note: "AI referrals undercount: many AI clicks arrive with no referrer.",
       });
+      // AI referral sessions by landing page (engine measure_targets._ai_referrals reads this).
+      // A failure is recorded on its own; the field stays absent so the engine keeps its note.
+      Object.assign(doc, await ga4AiLandingPages(ga, property, dateRanges));
       // Web stream measurement IDs (G-...) of the property, for the Tag Manager checks. Free, analytics.readonly.
       Object.assign(doc, await ga4WebStreams(auth, conn.ga4_property));
     } catch (e) {
@@ -432,6 +435,36 @@ export async function pullGoogle(site, conn) {
   }
   await (await connCol()).updateOne({ _id: conn._id }, { $set: { last_pull_at: new Date(), last_pull: out } });
   return out;
+}
+
+// GA4 sessions by landing page and source for the AI assistants in AI_SOURCES:
+// { ai_landing_pages: [{ page, source, sessions }] } (page = landingPagePlusQueryString,
+// as GA4 reports it). No AI sessions in the window is a real empty list. On error:
+// { ai_landing_pages_error } and no ai_landing_pages field.
+const AI_LP_PAGE = 10000;
+const AI_LP_MAX = 50000;
+export async function ga4AiLandingPages(ga, property, dateRanges) {
+  try {
+    const dimensionFilter = { orGroup: { expressions: AI_SOURCES.map((a) => ({ filter: { fieldName: "sessionSource", stringFilter: { matchType: "CONTAINS", value: a, caseSensitive: false } } })) } };
+    const rows = [];
+    let total = null;
+    for (let offset = 0; offset < AI_LP_MAX; offset += AI_LP_PAGE) {
+      const r = await ga.properties.runReport({ property, requestBody: { dateRanges, dimensions: [{ name: "landingPagePlusQueryString" }, { name: "sessionSource" }],
+        metrics: [{ name: "sessions" }], dimensionFilter, limit: AI_LP_PAGE, offset, orderBys: [{ metric: { metricName: "sessions" }, desc: true }] } });
+      const batch = r.data.rows || [];
+      total = Number(r.data.rowCount ?? 0);
+      rows.push(...batch);
+      if (batch.length < AI_LP_PAGE || rows.length >= total) break;
+    }
+    // Filter again here so only the listed AI sources are kept, whatever the API returned.
+    const out = rows.map((r) => ({ page: r.dimensionValues?.[0]?.value ?? null, source: r.dimensionValues?.[1]?.value ?? "", sessions: Number(r.metricValues?.[0]?.value || 0) }))
+      .filter((x) => x.page && AI_SOURCES.some((a) => x.source.toLowerCase().includes(a)));
+    const res = { ai_landing_pages: out, ai_landing_pages_error: null };
+    if (total != null && total > rows.length) res.ai_landing_pages_truncated = { rows_stored: rows.length, rows_total: total };
+    return res;
+  } catch (e) {
+    return { ai_landing_pages_error: `GA4 AI landing pages: ${apiError(e)}`.slice(0, 300) };
+  }
 }
 
 // GA4 Admin API dataStreams.list: the web streams of the property and their
@@ -481,27 +514,100 @@ export async function resubmitSitemaps(site, conn, reason = "manual") {
 }
 
 // Search Console URL Inspection: Google's own index verdict for each real page.
-// Quota is 2,000 inspections a day per property; one pull uses at most INSPECT_MAX.
-const INSPECT_MAX = 100;
+// Quota is 2,000 inspections a day per property (and 600 a minute). The current
+// target URLs (latest ve_targets batch: target_url of every optimise target, i.e.
+// the existing page each keyword or prompt is aimed at) go first, then the
+// WordPress inventory by modified date, then the Search Console top pages.
+// One pull inspects at most max(INSPECT_MAX, number of targets up to
+// INSPECT_TARGET_MAX), never more than what is left of the property's daily
+// quota after the inspections already recorded on its snapshots of the last
+// 24 hours, and stops at the 60 s time limit. Targets not reached are listed
+// in index_summary.targets_skipped so the report can say which were skipped.
+export const INSPECT_MAX = 100;
+export const INSPECT_TARGET_MAX = 300;
+export const INSPECT_DAILY_QUOTA = 2000;
+const INSPECT_TIME_MS = 60000;
 const PUBLIC_TYPES = new Set(["page", "post", "product", "project", "portfolio", "service", "landing"]);
 const UTILITY = /(thank-?you|cart|checkout|my-account|privacy|terms|cookie|login|wp-admin|\?)/i;
+
+// Target URLs of the newest ve_targets batch (same reader rule as the engine's
+// measure_targets.latest_targets: newest created_at, then every doc of that run).
+export async function currentTargetUrls(siteId) {
+  const c = await getCollection("ve_targets");
+  if (!c) return [];
+  const last = await c.findOne({ site_id: siteId }, { sort: { created_at: -1 }, projection: { run_id: 1 } });
+  if (!last) return [];
+  const docs = await c.find({ site_id: siteId, run_id: last.run_id }, { projection: { target_url: 1, page: 1 } }).toArray();
+  const out = [];
+  for (const d of docs) {
+    const u = d.target_url || d.page?.url || null;
+    if (u && /^https?:\/\//i.test(u) && !out.includes(u)) out.push(u);
+  }
+  return out;
+}
+
+// Inspections already spent on this property in the last 24 hours (from its own snapshots).
+async function inspectionsUsed(siteUrl) {
+  const c = await getCollection("ve_gsc_snapshots");
+  if (!c) return 0;
+  const since = new Date(Date.now() - 86400000);
+  const snaps = await c.find({ property: siteUrl, created_at: { $gte: since }, index_summary: { $exists: true } }, { projection: { index_summary: 1 } }).toArray();
+  return snaps.reduce((n, s) => n + (Number(s.index_summary?.inspected) || 0) + (Number(s.index_summary?.failed) || 0), 0);
+}
+
+// When each URL was last inspected on this property (newest 20 snapshots that carry
+// index_status). Used to rotate targets so a pull that stops at the cap or the time
+// limit does not re-inspect the same first targets every time.
+async function lastInspectedAt(siteUrl) {
+  const c = await getCollection("ve_gsc_snapshots");
+  const at = new Map();
+  if (!c) return at;
+  const snaps = await c.find({ property: siteUrl, index_status: { $exists: true } }, { sort: { created_at: -1 }, limit: 20, projection: { created_at: 1, "index_status.url": 1 } }).toArray();
+  for (const s of snaps) for (const r of s.index_status || []) if (r?.url && !at.has(r.url)) at.set(r.url, new Date(s.created_at).getTime() || 0);
+  return at;
+}
+
+// Targets never inspected first (original order kept), then the least recently inspected.
+export function rotateTargets(targets, at) {
+  return targets.map((u, i) => ({ u, i, t: at.has(u) ? at.get(u) : -1 }))
+    .sort((a, b) => a.t - b.t || a.i - b.i).map((x) => x.u);
+}
+
+// Order and cap the URLs to inspect. Pure, so it is tested on its own.
+export function planInspection(targets, inventoryUrls, topPages, used = 0) {
+  const urls = [];
+  const seen = new Set();
+  const add = (u, skipUtility) => { if (!u || seen.has(u) || (!skipUtility && UTILITY.test(u))) return; seen.add(u); urls.push(u); };
+  targets.forEach((u) => add(u, true));
+  const nTargets = urls.length;
+  inventoryUrls.forEach((u) => add(u, false));
+  topPages.forEach((u) => add(u, false));
+  const left = Math.max(0, INSPECT_DAILY_QUOTA - used);
+  const cap = Math.min(left, Math.max(INSPECT_MAX, Math.min(nTargets, INSPECT_TARGET_MAX)));
+  return { urls, targets: urls.slice(0, nTargets), list: urls.slice(0, cap), quota_left: left };
+}
 
 async function inspectUrls(sc, siteUrl, site, topPages) {
   const inv = await getCollection("plugin_inventory");
   const sync = site.last_inventory?.sync_id;
   const items = sync && inv ? (await inv.find({ site_id: site.site_id, sync_id: sync }, { projection: { items: 1 } }).toArray()).flatMap((b) => b.items || []) : [];
-  const urls = [];
-  const add = (u) => { if (u && !UTILITY.test(u) && !urls.includes(u)) urls.push(u); };
-  items.filter((i) => i.status === "publish" && (PUBLIC_TYPES.has(i.type) || !String(i.type || "").includes("_")))
-    .sort((a, b) => String(b.modified_gmt || "").localeCompare(String(a.modified_gmt || ""))).forEach((i) => add(i.url));
-  topPages.forEach((p) => add(p.page));
-  const list = urls.slice(0, INSPECT_MAX);
+  const invUrls = items.filter((i) => i.status === "publish" && (PUBLIC_TYPES.has(i.type) || !String(i.type || "").includes("_")))
+    .sort((a, b) => String(b.modified_gmt || "").localeCompare(String(a.modified_gmt || ""))).map((i) => i.url);
+  let targets = [], targetsError = null;
+  try { targets = await currentTargetUrls(site.site_id); } catch (e) { targetsError = `Targets: ${e?.message || "read failed"}`.slice(0, 200); }
+  if (targets.length) targets = rotateTargets(targets, await lastInspectedAt(siteUrl));
+  const used = await inspectionsUsed(siteUrl);
+  const plan = planInspection(targets, invUrls, topPages.map((p) => p.page), used);
+  const { urls, list } = plan;
   const results = [];
+  const attempted = new Set();
+  const failedUrls = [];
   let failed = 0, lastError = null;
   const started = Date.now();
   for (let i = 0; i < list.length; i += 5) {
-    if (Date.now() - started > 60000) break; // keep the pull inside the request time limit
+    if (Date.now() - started > INSPECT_TIME_MS) break; // keep the pull inside the request time limit
     await Promise.all(list.slice(i, i + 5).map(async (url) => {
+      attempted.add(url);
       try {
         const r = await sc.urlInspection.index.inspect({ requestBody: { inspectionUrl: url, siteUrl } });
         const x = r.data.inspectionResult || {};
@@ -512,17 +618,23 @@ async function inspectUrls(sc, siteUrl, site, topPages) {
           google_canonical: ix.googleCanonical || null, user_canonical: ix.userCanonical || null, crawled_as: ix.crawledAs || null,
           in_sitemap: (ix.sitemap || []).length > 0, mobile: x.mobileUsabilityResult?.verdict || null,
           rich_results: (x.richResultsResult?.detectedItems || []).map((d) => d.richResultType).filter(Boolean),
+          target: plan.targets.includes(url),
         });
       } catch (e) {
-        failed += 1; lastError = e?.message || "request failed";
+        failed += 1; lastError = e?.message || "request failed"; failedUrls.push(url);
       }
     }));
   }
   const count = (f) => results.filter(f).length;
+  const tSet = new Set(plan.targets);
   return {
     index_status: results,
     index_summary: { inspected: results.length, candidates: urls.length, indexed: count((r) => r.verdict === "PASS"),
-      not_indexed: count((r) => r.verdict && r.verdict !== "PASS"), failed, error: failed ? String(lastError).slice(0, 200) : null },
+      not_indexed: count((r) => r.verdict && r.verdict !== "PASS"), failed, error: failed ? String(lastError).slice(0, 200) : null,
+      targets_total: plan.targets.length, targets_inspected: count((r) => tSet.has(r.url)),
+      targets_failed: failedUrls.filter((u) => tSet.has(u)),
+      targets_skipped: plan.targets.filter((u) => !attempted.has(u)),
+      targets_error: targetsError, quota_used_before: used, quota_left_before: plan.quota_left },
   };
 }
 

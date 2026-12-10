@@ -1,0 +1,304 @@
+// src/lib/seo/geo/extractors.js
+// ─────────────────────────────────────────────────────────────────────────────
+// Per-engine answer + citation extraction for the GEO collector.
+//
+// Two halves:
+//   1. extractAnswerDom(doc, spec): runs INSIDE the engine page (page.evaluate) and also under
+//      jsdom in the unit tests (scripts/test-geo-extractors.mjs). It must stay self-contained:
+//      no reference to anything outside its own body, because Playwright ships it as source text.
+//      It returns the raw read: answer text, raw links, completion flags, and the page's interface
+//      text (everything outside the answer) for wall detection.
+//   2. finalizeExtraction(engine, raw, opts): plain Node. Turns the raw read into the collector
+//      result: clean answer, citations [{url,title,domain}] (redirects unwrapped, own links dropped,
+//      deduped), an honest parse_confidence, or an error_code when the page did not really show an
+//      answer (signup_wall, login_wall, challenge, incomplete_answer, parse_failed).
+//
+// Selectors were calibrated against real pages captured on the VPS on 2026-12-10.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Interface text that means "no answer was really shown". Matched on the page text OUTSIDE the
+// answer root (and on the answer itself when it is short), never on the user's own prompt.
+const WALLS = [
+  { code: "signup_wall", rx: /sign up and repeat your request|sign up to (?:continue|get (?:an )?answers?|keep (?:chatting|asking))|create (?:a free |an )?account to continue/i },
+  { code: "login_wall", rx: /log ?in to continue|sign in to continue|you(?:'|’)ve reached (?:our|the) limit|you have reached (?:our|the) limit|limit (?:reached|exceeded) for (?:free|logged.out)|please (?:log|sign) in to (?:use|continue)/i },
+  { code: "challenge", rx: /verify you are human|performing security verification|checking your browser|unusual traffic from your computer|complete the captcha|just a moment\.\.\./i },
+];
+
+// Per-engine page specs (data only: they cross into the page as JSON).
+export const ENGINE_SPECS = {
+  aioverviews: {
+    engine: "aioverviews",
+    base: "https://www.google.com/",
+    // The AI Overview block. Google now renders it with the AI Mode markup (data-subtree="aimc",
+    // data-container-id="main-col"); the older attrid / aria-label forms stay as fallbacks.
+    rootSels: ['div[jsname][data-rl]:has([data-subtree="aimc"])', 'div[data-attrid="AIOverview"]', '[data-attrid*="AIOverview" i]', 'div[jsname][data-rl]'],
+    pick: "first",
+    minRootText: 40,
+    textSels: ['[data-container-id="main-col"]'],
+    // Source chips ("Finifi", "Tally Solutions +2") sit inline in the answer; the highlight markers
+    // are screen-reader text; the heading and "AI Mode reply for ..." line are chrome.
+    dropSel: '[data-skip-highlighting],[data-ignore-copy],[role="heading"],span[data-animation-atomic],[data-animation-atomic],[aria-label$="related results"],[data-src-id],ul:has([data-src-id])',
+    linkScope: "root",
+    extraLinkSels: [],
+    // Google keeps parts of the rendered block under display:none wrappers (and a dumped page has
+    // no layout), so visibility is not a usable filter here: the drop list above does the work.
+    ignoreVisibility: true,
+    completeClosest: '[data-complete="true"]',
+    ownDomains: ["google.com", "google.co.in", "gstatic.com", "googleusercontent.com", "googleapis.com"],
+  },
+  gemini: {
+    engine: "gemini",
+    base: "https://gemini.google.com/",
+    rootSels: ["model-response"],
+    pick: "last",
+    minRootText: 1,
+    textSels: ["message-content", ".model-response-text"],
+    // "?" superscripts on glossary terms, follow-up suggestion chips, footnote numbers.
+    dropSel: 'sup[hide-from-message-actions],sources-list,source-footnote,sources-carousel,sources-carousel-inline,source-inline-chip,.source-inline-chip-container,message-actions,model-response-disclaimers,hallucination-disclaimer,thinking-overlay,.cdk-visually-hidden',
+    linkScope: "root",
+    extraLinkSels: ["context-sidebar a[href]", "sources-sidebar a[href]", "deep-research-source-lists a[href]"],
+    completeSel: 'copy-button, button[aria-label="Copy"], message-actions',
+    stopSel: 'button[aria-label="Stop response"],button[aria-label="Stop generating"],button[data-test-id="stop-button"]',
+    ownDomains: ["google.com", "gstatic.com", "googleusercontent.com", "googleapis.com"],
+  },
+  chatgpt: {
+    engine: "chatgpt",
+    base: "https://chatgpt.com/",
+    rootSels: ['[data-message-role="assistant"]', '[data-message-author-role="assistant"]'],
+    pick: "last",
+    minRootText: 1,
+    textSels: ["[data-assistant-markdown-root]", ".markdown"],
+    dropSel: '[data-testid*="carousel" i],[aria-roledescription="carousel"],[role="toolbar"]',
+    linkScope: "text",
+    // Opened by the "View sources" control (collector clicks it once the answer is complete).
+    extraLinkSels: ['[data-testid*="source" i] a[href]', 'section[aria-label*="source" i] a[href]', 'aside a[href]', '[role="dialog"]:has(a[href*="utm_source=chatgpt.com"]) a[href]'],
+    completeAttr: "data-message-complete",
+    stopSel: 'button[data-testid="stop-button"],button[aria-label="Stop streaming"],button[aria-label*="Stop generating" i]',
+    ownDomains: ["chatgpt.com", "openai.com", "oaiusercontent.com", "oaistatic.com"],
+  },
+  perplexity: {
+    engine: "perplexity",
+    base: "https://www.perplexity.ai/",
+    rootSels: ['[id^="markdown-content"]', 'div.prose', '.prose'],
+    pick: "longest",
+    minRootText: 1,
+    textSels: [],
+    dropSel: '[data-testid*="citation" i] .sr-only',
+    linkScope: "root",
+    extraLinkSels: ['[data-testid*="source" i] a[href]', 'div:has(> [data-testid="sources-list"]) a[href]'],
+    stopSel: 'button[aria-label*="Stop" i]',
+    ownDomains: ["perplexity.ai", "pplx.ai"],
+  },
+};
+
+// ── 1. In-page read (self-contained) ─────────────────────────────────────────
+export function extractAnswerDom(doc, spec) {
+  var q = function (root, sel) { try { return Array.prototype.slice.call(root.querySelectorAll(sel)); } catch (e) { return []; } };
+  var tlen = function (e) { return String(e.textContent || "").length; };
+  var root = null;
+  for (var i = 0; i < spec.rootSels.length && !root; i++) {
+    var all = q(doc, spec.rootSels[i]).filter(function (e) { return tlen(e) >= (spec.minRootText || 1); });
+    if (!all.length) continue;
+    if (spec.pick === "last") root = all[all.length - 1];
+    else if (spec.pick === "longest") root = all.reduce(function (a, b) { return tlen(b) > tlen(a) ? b : a; });
+    else root = all[0];
+  }
+  var textRoot = null;
+  if (root) {
+    for (var j = 0; j < (spec.textSels || []).length && !textRoot; j++) {
+      var t = q(root, spec.textSels[j]).filter(function (e) { return tlen(e) > 0; });
+      if (t.length) textRoot = t[0];
+    }
+    if (!textRoot) textRoot = root;
+  }
+  var DROP = 'script,style,noscript,template,svg,button,input,textarea,select,nav,[role="button"],[aria-hidden="true"],[hidden]' + (spec.dropSel ? "," + spec.dropSel : "");
+  var isDropped = function (el) { try { return el.matches(DROP); } catch (e) { return false; } };
+  var win = doc.defaultView;
+  var invisible = function (el) {
+    if (spec.ignoreVisibility) return false;
+    if (typeof el.checkVisibility === "function") return !el.checkVisibility({ visibilityProperty: true });
+    try { var st = win && win.getComputedStyle ? win.getComputedStyle(el) : null; return !!st && (st.display === "none" || st.visibility === "hidden"); } catch (e) { return false; }
+  };
+  var BLOCK = { P: 1, DIV: 1, LI: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, PRE: 1, UL: 1, OL: 1, BLOCKQUOTE: 1, TABLE: 1, TR: 1, SECTION: 1, ARTICLE: 1 };
+  var walk = function (node, skipEl) {
+    if (node.nodeType === 3) return node.textContent || "";
+    if (node.nodeType !== 1) return "";
+    if (skipEl && node === skipEl) return "\n";
+    if (isDropped(node) || invisible(node)) return "";
+    var tag = node.tagName;
+    if (tag === "BR") return "\n";
+    var parts = [];
+    for (var c = node.firstChild; c; c = c.nextSibling) parts.push(walk(c, skipEl));
+    var text = parts.join("");
+    if (tag === "TD" || tag === "TH") return text.trim() + " | ";
+    if (tag === "LI" && node.parentElement) {
+      var p = node.parentElement;
+      if (p.tagName === "OL") {
+        var lis = Array.prototype.filter.call(p.children, function (n) { return n.tagName === "LI"; });
+        text = (Number(p.getAttribute("start") || 1) + lis.indexOf(node)) + ". " + text.trim();
+      } else if (p.tagName === "UL") text = "- " + text.trim();
+    }
+    return BLOCK[tag] ? "\n" + text + "\n" : text;
+  };
+  var tidy = function (s) {
+    return String(s || "").replace(/[ \t ]+/g, " ").replace(/ *\| *\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  };
+  var text = textRoot ? tidy(walk(textRoot, null)) : "";
+
+  var links = [];
+  var base = doc.baseURI && /^https?:/.test(doc.baseURI) ? doc.baseURI : spec.base;
+  var pushLink = function (a) {
+    var href = a.getAttribute("href") || "";
+    if (!href || /^(#|javascript:|mailto:|tel:)/i.test(href)) return;
+    var abs; try { abs = new URL(href, base).href; } catch (e) { return; }
+    var title = String(a.getAttribute("aria-label") || a.getAttribute("title") || a.textContent || "").replace(/\s+/g, " ").trim();
+    links.push({ url: abs, title: title.slice(0, 300) });
+  };
+  if (root) q(spec.linkScope === "text" ? textRoot : root, "a[href]").forEach(pushLink);
+  (spec.extraLinkSels || []).forEach(function (sel) { q(doc, sel).forEach(pushLink); });
+
+  var complete = false;
+  if (root && spec.completeAttr) complete = root.hasAttribute(spec.completeAttr) && root.getAttribute(spec.completeAttr) !== "false";
+  if (root && !complete && spec.completeClosest) complete = !!root.closest(spec.completeClosest) || q(root, spec.completeClosest).length > 0;
+  if (root && !complete && spec.completeSel) complete = q(root, spec.completeSel).length > 0;
+  var generating = false;
+  if (spec.stopSel) generating = q(doc, spec.stopSel).some(function (b) { return !invisible(b); });
+
+  // Interface text outside the answer, for wall detection (capped).
+  var iface = "";
+  if (doc.body) iface = tidy(walk(doc.body, root)).replace(/\s+/g, " ").slice(0, 6000);
+  var html = root ? String(root.innerHTML || "").slice(0, 20000) : "";
+  return { found: !!root, html: html, text: text.slice(0, 20000), links: links.slice(0, 200), complete: complete, generating: generating, interfaceText: iface, title: String(doc.title || "").slice(0, 200) };
+}
+
+// Playwright form: one expression string, so the function travels as source text.
+export function inPageExpression(spec) {
+  return "(" + extractAnswerDom.toString() + ")(document, " + JSON.stringify(spec) + ")";
+}
+
+// ── 2. Node side ─────────────────────────────────────────────────────────────
+function _host(u) { try { return new URL(u).hostname.toLowerCase(); } catch { return ""; } }
+function _ownDomain(host, own) { return own.some((d) => host === d || host.endsWith("." + d) || (d === "google.com" && /(^|\.)google\.[a-z.]+$/.test(host))); }
+
+// Google /url?q= and /url?url= wrappers carry the destination in the query. /goto?url=<token> does
+// not (opaque token): the collector resolves those with one redirect-less request (resolveGoogleGoto).
+export function unwrapRedirect(url) {
+  let u;
+  try { u = new URL(url); } catch { return url; }
+  const host = u.hostname.toLowerCase();
+  if (/(^|\.)google\.[a-z.]+$/.test(host) && u.pathname === "/url") {
+    const dest = u.searchParams.get("q") || u.searchParams.get("url");
+    if (dest && /^https?:\/\//i.test(dest)) return dest;
+  }
+  return url;
+}
+
+export function isGoogleGoto(url) {
+  try { const u = new URL(url); return /(^|\.)google\.[a-z.]+$/.test(u.hostname) && u.pathname === "/goto"; } catch { return false; }
+}
+
+// utm tags the engines add to their outbound links (?utm_source=chatgpt.com) are not part of the
+// cited page.
+function _cleanUrl(url) {
+  const u = new URL(url);
+  u.hash = "";
+  for (const k of [...u.searchParams.keys()]) if (/^utm_/i.test(k)) u.searchParams.delete(k);
+  return u.href;
+}
+
+export function normalizeCitations(links, { ownDomains = [], resolved = {} } = {}) {
+  const out = [];
+  const seen = new Map();
+  for (const l of links || []) {
+    let url = String(l?.url || "");
+    if (resolved[url]) url = resolved[url];
+    url = unwrapRedirect(url);
+    let u;
+    try { u = new URL(url); } catch { continue; }
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password) continue;
+    const host = u.hostname.toLowerCase();
+    if (!host.includes(".") || _ownDomain(host, ownDomains)) continue;
+    const href = _cleanUrl(url);
+    const title = String(l?.title || "").replace(/\s+/g, " ").trim();
+    // Same page cited twice (http/https, www, trailing slash) counts once.
+    const key = href.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/(?=$|\?)/, "");
+    if (seen.has(key)) {
+      // Keep the most descriptive title (a source card's page title beats a chip's site name).
+      const prev = seen.get(key);
+      if (title.length > prev.title.length) prev.title = title;
+      continue;
+    }
+    const c = { url: href, title, domain: host.replace(/^www\./, "") };
+    seen.set(key, c);
+    out.push(c);
+  }
+  return out;
+}
+
+export function detectWall(raw, prompt = "") {
+  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const asked = norm(prompt);
+  let iface = norm(raw?.interfaceText);
+  if (asked) iface = iface.split(asked).join(" ");
+  const answer = norm(raw?.text);
+  for (const w of WALLS) {
+    if (w.rx.test(iface)) return w.code;
+    if (answer && answer.length < 400 && w.rx.test(answer)) return w.code;
+  }
+  if (/^just a moment/i.test(norm(raw?.title))) return "challenge";
+  return null;
+}
+
+// Short replies that are the engine's own error message, not an answer (Gemini: "I seem to be
+// encountering an error. Can I try something else for you?").
+const _STUB_RX = /^(something went wrong|an error occurred|network error|please try again|try again later)|\b(i (?:seem to be |am |'m )?encounter(?:ing|ed) an error|something went wrong|an error occurred|could you try again|(?:i'm|i am) having a hard time (?:fulfilling|with) (?:your|this) request|can i (?:help you with|try) something else)\b/i;
+
+// Interface/state text that must never be stored as an answer (seen on 2026-12-10 before the
+// calibrated extractors: ChatGPT UI action JSON, Perplexity's tab strip, raw script/JSON blobs).
+const _JUNK_RX = /^\s*[\[{]\s*"|ng-action|conversation\.scroll-to-message|AnswerLinksImages|^(?:Answer\s*)?Links\s*Images\s*Share/i;
+
+// raw → { answerText, citation_details, parse_confidence } or { error, error_code }.
+// opts.final: the wait is over (answer complete or time ran out); before that a missing answer is
+// "keep waiting", not an error.
+export function finalizeExtraction(engine, raw, { prompt = "", resolved = {}, final = true } = {}) {
+  const spec = ENGINE_SPECS[engine];
+  if (!spec) throw new Error(`no extractor spec for ${engine}`);
+  const name = { aioverviews: "Google AI Overviews", gemini: "Gemini", chatgpt: "ChatGPT", perplexity: "Perplexity" }[engine] || engine;
+  const wall = detectWall(raw, prompt);
+  let text = String(raw?.text || "").trim();
+  if (engine === "aioverviews") text = text.replace(/^AI Overview\s*/i, "").replace(/^AI Mode reply for [^\n]*\n/i, "").trim();
+  const asked = String(prompt || "").replace(/\s+/g, " ").trim();
+  const textIsPrompt = asked && text.replace(/\s+/g, " ").trim() === asked;
+
+  if (engine === "aioverviews") {
+    // No AI Overview on this query is a real result (empty answer), not a failure.
+    if (!raw?.found || text.length < 40) return { answerText: "", citation_details: [], parse_confidence: raw?.found ? 0.3 : 0.2 };
+  } else {
+    // A wall shown INSIDE the answer node (short text that is the wall itself) is a wall too.
+    const answerIsWall = wall && text.length < 600 && WALLS.some((w) => w.code === wall && w.rx.test(text.replace(/\s+/g, " ")));
+    if (wall && (!raw?.found || text.length < 80 || textIsPrompt || answerIsWall)) {
+      const why = { signup_wall: "the page asked to sign up before answering", login_wall: "the page asked to log in before answering", challenge: "the page showed a security check instead of an answer" }[wall];
+      return { error: `${name}: ${why} (${wall}); no answer was collected`, error_code: wall };
+    }
+    if (!raw?.found || !text || textIsPrompt) {
+      return { error: `${name}: no answer element found on the page (parse_failed)`, error_code: "parse_failed" };
+    }
+    if (_JUNK_RX.test(text)) {
+      return { error: `${name}: the answer node held interface text, not an answer (parse_failed)`, error_code: "parse_failed" };
+    }
+    if (text.length < 400 && _STUB_RX.test(text)) {
+      return { error: `${name}: the engine showed an error message instead of an answer (engine_error)`, error_code: "engine_error" };
+    }
+    if (final && !raw.complete && raw.generating) {
+      return { error: `${name}: the answer was still being written when time ran out (incomplete_answer)`, error_code: "incomplete_answer" };
+    }
+  }
+  const citation_details = normalizeCitations(raw.links, { ownDomains: spec.ownDomains, resolved });
+  const unresolved = (raw.links || []).some((l) => isGoogleGoto(l.url) && !resolved[l.url]);
+  let parse_confidence;
+  if (raw.complete) parse_confidence = citation_details.length ? 0.95 : 0.85;
+  else parse_confidence = citation_details.length ? 0.8 : 0.7; // answer settled without the engine's own done marker
+  if (unresolved) parse_confidence = Math.min(parse_confidence, 0.7);
+  if (wall) parse_confidence = Math.min(parse_confidence, 0.6);
+  return { answerText: text.slice(0, 8000), citation_details: citation_details.slice(0, 50), parse_confidence };
+}

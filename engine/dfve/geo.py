@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import logging
 import traceback
+from contextlib import nullcontext
 
 from datetime import datetime, timezone
 
-from . import bing_ranks, budget, llm_mentions, llm_runs, measure, shortlist, target
+from . import bing_ranks, budget, config, llm_mentions, llm_runs, measure, paid_cache, refresh, shortlist, target
 from .db import col
 
 BUILDS = "ve_shortlist_builds"  # {site_id, built_at, month_start, reason}: when the engine last rebuilt the shortlist
@@ -63,6 +64,14 @@ def run(job: dict, lease) -> dict:
     site_id = site["site_id"]
     brand = llm_runs.brand_terms(site)
     notes = []
+    # REF-01: a geo job queued by a refresh analysis. It re-pulls only when the analysis did (payload.repull) and the
+    # engine switch is still on; with reuse_prompt_set the keyword and prompt sets are never rebuilt.
+    p = job.get("payload") or {}
+    is_refresh = bool(p.get("refresh"))
+    repull = is_refresh and bool(p.get("repull")) and config.REFRESH_REPULL
+    reuse = is_refresh and bool(p.get("reuse_prompt_set"))
+    since = refresh.since(job) if repull else None
+    refresh_job_id = p.get("refresh_job_id") or str(job["_id"])
 
     # B9: shortlist from real data (DataForSEO ranked keywords, keyword ideas and
     # overview per profile location, Search Console), scored with the site's weights.
@@ -71,6 +80,11 @@ def run(job: dict, lease) -> dict:
     kw, ps = None, None
     try:
         due, why_due = shortlist_due(site_id)
+        if reuse:
+            due, why_due = False, "kept for the refresh (the keyword and prompt sets are reused)"
+            if repull:
+                notes.append("Refresh: the keyword shortlist and prompt set are kept, so keyword ideas and keyword overview "
+                             "metrics are not pulled again; LLM mentions, Bing ranks and one extra AI answer pass are.")
         if due:
             lease.progress("shortlist", "scoring keywords")
             sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
@@ -84,7 +98,8 @@ def run(job: dict, lease) -> dict:
                                                                        "reason": why_due, "keyword_set_version": kw["version"]}}, upsert=True)
         else:
             kw = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
-            notes.append(f"Keyword shortlist {why_due} (version {kw['version']}): it is rebuilt with the month's first geo job or after a hand edit.")
+            if kw:
+                notes.append(f"Keyword shortlist {why_due} (version {kw['version']}): it is rebuilt with the month's first geo job or after a hand edit.")
         if not kw:
             notes.append("No keyword shortlist: there is no ranking data yet (DataForSEO found no keywords and Search Console is not connected or empty).")
 
@@ -92,7 +107,9 @@ def run(job: dict, lease) -> dict:
         ps, bad = active_prompt_set(site_id)
         if bad:
             notes.append(bad)
-        if not ps and kw:
+        if not ps and reuse:
+            notes.append("No active prompt set to reuse for the refresh; it is written by the next weekly geo job.")
+        elif not ps and kw:
             lease.progress("prompts", "writing the prompt set")
             prompts, why = shortlist.build_prompts_monthly(site, kw, gsc, brand, job["_id"])
             if len(prompts) >= shortlist.MIN_PROMPTS and shortlist.save_prompt_set(site_id, prompts, kw["version"]):
@@ -122,7 +139,7 @@ def run(job: dict, lease) -> dict:
     mentions = None
     lease.progress("llm_mentions", "counting AI mentions of the brand and competitors")
     try:
-        mentions = llm_mentions.run(site, job["_id"])
+        mentions = llm_mentions.run(site, job["_id"], refresh_since=since)
         if mentions.get("note"):
             notes.append(mentions["note"])
     except Exception as e:  # noqa: BLE001 - mentions must not stop the weekly report
@@ -134,7 +151,8 @@ def run(job: dict, lease) -> dict:
     if kw:
         lease.progress("bing_ranks", "checking Bing ranks for the shortlisted keywords")
         try:
-            bing = bing_ranks.run(site, job["_id"])
+            with paid_cache.refresh_scope(since) if repull else nullcontext():
+                bing = bing_ranks.run(site, job["_id"])
             if bing.get("note"):
                 notes.append(bing["note"])
         except Exception as e:  # noqa: BLE001 - Bing ranks must not stop the AI runs and the weekly report
@@ -147,7 +165,8 @@ def run(job: dict, lease) -> dict:
     if ps:
         lease.progress("ai_answers", "asking ChatGPT, Claude, Gemini, Perplexity and Google AI")
         try:
-            runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress)
+            runs = llm_runs.run(site, ps["version"], job["_id"], progress=lease.progress,
+                                refresh_job_id=refresh_job_id if repull else None)
             if runs.get("note"):
                 notes.append(runs["note"])
         except Exception as e:  # noqa: BLE001 - answers already paid for are stored one by one; the report still runs
@@ -167,4 +186,8 @@ def run(job: dict, lease) -> dict:
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
     return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
             "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or ""),
-            "claude_budget": budget.get_budget(site.get("host") or "", "anthropic")}
+            "claude_budget": budget.get_budget(site.get("host") or "", "anthropic"),
+            **({"refresh": {"repull": repull, "refresh_job_id": refresh_job_id, "reuse_prompt_set": reuse,
+                            "keyword_set_version": kw and kw["version"], "prompt_set_version": ps and ps["version"],
+                            **({} if repull else {"reason": "This refresh reused this month's paid data (no re-pull)."})}}
+               if is_refresh else {})}

@@ -8,7 +8,8 @@
 import { getCollection } from "@/lib/cache/mongo";
 import { inventoryCol } from "@/lib/plugin/sites";
 import { bareHost } from "@/lib/plugin/apiKeys";
-import { getBudget } from "@/lib/plugin/budget";
+import { getBudget, getGlobalBudget } from "@/lib/plugin/budget";
+import { pluginUpdate } from "@/lib/plugin/pluginVersion";
 import { ANALYZE_COUNTRIES, latestAnalyze } from "@/lib/plugin/engineJobs";
 import { dataStampLabel, dayDate, nextAutoAt } from "@/lib/plugin/refreshCore";
 import { getGoogleConn } from "@/lib/plugin/googleSite";
@@ -283,7 +284,7 @@ export async function buildDashboard(site, key) {
   const runsCol = runQuery ? await veCol(VE.runs) : null;
   const runs = runsCol ? await runsCol.find(runQuery, { projection: { answer: 0 } }).sort({ captured_at: -1 }).limit(20000).toArray() : [];
   const recentRuns = runsCol ? await runsCol.find(runQuery).sort({ captured_at: -1 }).limit(100).toArray() : [];
-  const recs = await list(VE.recommendations, { site_id: siteId, status: { $ne: "resolved" } }, { priority: 1, created_at: -1 }, 1000);
+  const recs = await list(VE.recommendations, { site_id: siteId, status: { $nin: ["resolved", "merged"] } }, { priority: 1, created_at: -1 }, 1000);
   const changes = await list(VE.changes, { site_id: siteId }, { at: -1 }, 200);
   // After apply (Stage 06): Request Indexing list, sitemap resubmit state, pending live checks.
   //   { gsc_property, indexing: [{id, url, change_id, reason, added_at, requested_at, requested_by, url_inspection}],
@@ -373,6 +374,8 @@ export async function buildDashboard(site, key) {
   }));
   for (const row of Object.values(promptRates)) for (const e of Object.values(row.engines)) e.run_numbers.sort((a, b) => a - b);
   const budget = await getBudget(site.host);
+  // Claude spend (ENG-07): the same ledger numbers the engine checks before every Claude call (budget.py reserve).
+  const [claudeSite, claudeAll] = await Promise.all([getBudget(site.host, "anthropic").catch(() => null), getGlobalBudget("anthropic").catch(() => null)]);
   const weights = await getWeights(siteId);
   const mentions = await llmMentions(siteId);
   const uiChecks = await uiCheckStatus(siteId, monthRuns, monthOf, latestMonth);
@@ -482,7 +485,20 @@ export async function buildDashboard(site, key) {
       note: budget?.capped
         ? "This month's DataForSEO limit (USD " + budget.cost_cap_usd + ") is reached, so paid keyword, ranking and AI answer checks are paused until next month."
         : null,
+      // Claude (written copy, summaries): this website's limit and the limit of all websites together.
+      // null when the cost ledger could not be read. Admin only, like the rest of limits.
+      claude: claudeSite ? {
+        spent_usd: claudeSite.spent_usd, cap_usd: claudeSite.cost_cap_usd, cap_is_default: !!claudeSite.is_default,
+        capped: !!claudeSite.capped || !!claudeAll?.capped, month: claudeSite.month,
+        site_capped: !!claudeSite.capped,
+        global: claudeAll ? { spent_usd: claudeAll.spent_usd, cap_usd: claudeAll.cost_cap_usd, cap_is_default: !!claudeAll.is_default, capped: !!claudeAll.capped } : null,
+        note: claudeSite.capped ? `This month's Claude limit for this website (USD ${claudeSite.cost_cap_usd}) is reached, so suggested text and written summaries are paused until next month.`
+          : claudeAll?.capped ? `This month's Claude limit for all websites together (USD ${claudeAll.cost_cap_usd}) is reached, so suggested text and written summaries are paused until next month.`
+          : null,
+      } : null,
     },
+    // Plugin version against the served release and the oldest supported one (CONN-18). WordPress sites only.
+    plugin_update: other ? null : pluginUpdate(site.meta?.plugin_version || null),
     inventory,
     analyze: {
       cuts: gsc?.cuts || [],
@@ -564,8 +580,9 @@ export async function buildDashboard(site, key) {
     measure: {
       // Per prompt rows are only sent for the latest week; older weeks keep their totals.
       // Score checklists (seo_checks, geo_checks, readiness_checks, blockers) too: older weeks keep scores, parts and results.
+      // plan_to_100 (the path to 100 per score) is sent for the latest week only too.
       weeks: weeks.map((w, i) => strip(i === 0 ? dropStage07(w) : { ...dropStage07(w), per_prompt: undefined, seo_checks: undefined, geo_checks: undefined,
-        readiness_checks: undefined, seo_blockers: undefined, geo_blockers: undefined, accepted_exceptions: undefined })),
+        readiness_checks: undefined, seo_blockers: undefined, geo_blockers: undefined, accepted_exceptions: undefined, plan_to_100: undefined })),
       // Stage 07 comparisons of the latest weekly report; shapes documented at stage07Of.
       stage07,
       sov_by_engine: lastWeek?.sov_by_engine || null,
@@ -640,7 +657,10 @@ async function aiPeriodOf(siteId, prSet, runs, month, curMonth) {
   const plan = pc ? await pc.findOne({ site_id: siteId, month_start: new Date(`${month}T00:00:00Z`), prompt_set_version: prSet.version }) : null;
   const planned = Number(plan?.runs_planned) || RUNS_PER_MONTH;
   const ai = runs.filter((r) => AI_ENGINES.has(r.engine));
-  const done = ai.reduce((n, r) => Math.max(n, r.run_number || 1), 0);
+  // A data refresh pass (refresh_pass, REF-01) is an extra pass outside the planned runs: not in passes_done,
+  // counted in refresh_passes (same rule as the engine's measure.ai_month); its answers still count in the rates.
+  const done = ai.filter((r) => !r.refresh_pass).reduce((n, r) => Math.max(n, r.run_number || 1), 0);
+  const refreshPasses = new Set(ai.filter((r) => r.refresh_pass).map((r) => r.run_number || 1)).size;
   const isCurrent = month === curMonth;
   const passes = Array.isArray(plan?.passes) ? plan.passes : [];
   const lastRunAt = ai.reduce((t, r) => (r.captured_at && (!t || new Date(r.captured_at) > t) ? new Date(r.captured_at) : t), null);
@@ -654,7 +674,7 @@ async function aiPeriodOf(siteId, prSet, runs, month, curMonth) {
   const days = nextAt ? Math.max(0, Math.ceil((nextAt.getTime() - Date.now()) / 86400000)) : null;
   return {
     month_start: `${month}T00:00:00.000Z`, period: month.slice(0, 7), label: monthName(month),
-    passes_done: done, runs_planned: planned, runs_complete: `${done} of ${planned}`,
+    passes_done: done, runs_planned: planned, runs_complete: `${done} of ${planned}`, refresh_passes: refreshPasses,
     is_current_month: isCurrent, fallback_previous_month: !isCurrent,
     complete: done >= planned,
     last_pass_at: iso(lastPassAt), next_run_at: iso(nextAt), next_run_in_days: days,

@@ -1,7 +1,9 @@
 """Brand consistency (TODO 5.4, spec Stage 04 "Brand"): the brand name and legal
 name from the business profile used the same way in the title, meta description,
 headings, body copy, footer, tables, JSON-LD schema, llms.txt and crawled data
-files (CSV, JSON, text).
+files (CSV, JSON, text): files crawled as pages and same host files the pages
+load outside their HTML (crawl.fetch_data_files). Spots in a data file have
+where "data_file" and the file URL.
 
 brand.old_name          an old name from the profile still appears
 brand.spelling_variant  the brand written with other spacing or punctuation
@@ -21,6 +23,7 @@ from .. import families as fw
 from ._textutil import excerpt, page_paragraphs
 
 NAME = "brand"
+DATA_FILE = "data_file"  # evidence location of text read from a CSV or JSON file (with the file URL on the spot)
 
 
 def _loose(name: str) -> str:
@@ -46,7 +49,7 @@ def _texts(p: dict) -> list[tuple[str, str]]:
     for s in p.get("schema_names") or []:
         out.append((f'schema {s.get("type") or "node"} {s.get("field")}', s.get("value") or ""))
     if p.get("data_text"):
-        out.append(("data file", p["data_text"]))
+        out.append((DATA_FILE, p["data_text"]))
     return out
 
 
@@ -86,6 +89,16 @@ class _Matcher:
         return True
 
 
+def _label(where: str) -> str:
+    """Location label for the problem text shown to users ("data file", not the "data_file" key)."""
+    return "data file" if where == DATA_FILE else where
+
+
+def _file(page: dict) -> dict:
+    """{"data_file": {url, content_type, referenced_by, via}} for a data file source, else {}."""
+    return {"data_file": page["data_file"]} if page.get("data_file") else {}
+
+
 def evaluate(ctx):
     sec = fw.section(ctx, NAME)
     if not sec:
@@ -104,9 +117,16 @@ def evaluate(ctx):
 
     ok_ids = {id(p) for p in ctx.get("ok_pages") or []}
     sources = [(p["url"], _texts(p), p) for p in ctx.get("pages") or [] if p.get("url") and (id(p) in ok_ids or p.get("data_text"))]
-    llms = (ctx.get("crawl") or {}).get("llms_txt_text")
+    crawl = ctx.get("crawl") or {}
+    llms = crawl.get("llms_txt_text")
     if llms and ctx.get("base"):
         sources.append((ctx["base"].rstrip("/") + "/llms.txt", [("llms.txt", llms)], {}))
+    # CSV and JSON files the pages load outside their HTML (crawl.fetch_data_files): only files whose text was read.
+    have = {u for u, _t, _p in sources}
+    for f in crawl.get("data_files") or []:
+        if f.get("url") and f.get("text") and f["url"] not in have:
+            have.add(f["url"])
+            sources.append((f["url"], [(DATA_FILE, f["text"])], {"data_file": {k: f.get(k) for k in ("url", "content_type", "referenced_by", "via")}}))
 
     out = []
     for url, texts, page in sources:
@@ -114,6 +134,8 @@ def evaluate(ctx):
         for where, text in texts:
             for m in mt.matches(text):
                 spot = {"where": where, "text": m["text"], "excerpt": excerpt(text, m["start"], m["end"], width)}
+                if where == DATA_FILE:
+                    spot["file_url"] = url
                 if m["kind"] == "old":
                     old_spots.setdefault(m["name"], []).append(spot)
                 elif mt.is_variant(m["text"]):
@@ -129,16 +151,16 @@ def evaluate(ctx):
         for old, spots in old_spots.items():
             out.append(fw.finding_from_spec(
                 ctx, NAME, f"{NAME}.old_name", url, selector=", ".join(dict.fromkeys(s["where"] for s in spots)),
-                metrics={"old_name": old, "brand": brand, "legal_name": legal, "count": len(spots), "spots": spots[:cap]},
+                metrics={"old_name": old, "brand": brand, "legal_name": legal, "count": len(spots), "spots": spots[:cap], **_file(page)},
                 old_name=old, brand=brand, legal=legal or brand, count=len(spots),
-                spots="; ".join(f'{s["where"]}: "{s["excerpt"]}"' for s in spots[:cap])))
+                spots="; ".join(f'{_label(s["where"])}: "{s["excerpt"]}"' for s in spots[:cap])))
         if var_spots:
             variants = list(dict.fromkeys(s["text"] for s in var_spots))
             out.append(fw.finding_from_spec(
                 ctx, NAME, f"{NAME}.spelling_variant", url, selector=", ".join(dict.fromkeys(s["where"] for s in var_spots)),
-                metrics={"brand": brand, "legal_name": legal, "variants": variants, "count": len(var_spots), "spots": var_spots[:cap]},
+                metrics={"brand": brand, "legal_name": legal, "variants": variants, "count": len(var_spots), "spots": var_spots[:cap], **_file(page)},
                 brand=brand, legal=legal or brand, variants=", ".join(f'"{v}"' for v in variants),
-                spots="; ".join(f'{s["where"]}: "{s["excerpt"]}"' for s in var_spots[:cap])))
+                spots="; ".join(f'{_label(s["where"])}: "{s["excerpt"]}"' for s in var_spots[:cap])))
         if schema_bad:
             out.append(fw.finding_from_spec(
                 ctx, NAME, f"{NAME}.schema_name", url, selector="script[type=application/ld+json]",
@@ -160,4 +182,8 @@ def evaluate(ctx):
     notes = [] if mt.olds else ["old names were not checked: the business profile lists none."]
     if not llms:
         notes.append("llms.txt text was not checked: the crawl found no llms.txt.")
+    df = (crawl.get("discovery") or {}).get("data_files")
+    if isinstance(df, dict) and df.get("not_fetched_count"):
+        notes.append(f'{df["not_fetched_count"]} data files referenced by pages were not checked (not read by the crawl; '
+                     "each is listed with its reason in the crawl discovery).")
     return {"findings": uniq, "checked": checked, "notes": notes}

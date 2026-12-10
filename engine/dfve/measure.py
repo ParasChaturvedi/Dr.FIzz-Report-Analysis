@@ -53,6 +53,20 @@ engine's answered runs of the month. A run counts once per brand it names. The
 headline share_of_voice is the same definition summed over all engines; the
 share against every brand AI answers name is share_of_voice_all_brands.
 
+Run counts (RUNS-COUNT-OFF-BY-ONE): runs (= runs_answered) counts answered runs;
+runs_checked = runs + runs_no_answer (runs with no AI answer: none shown, or the run
+failed, runs_failed being a part of them). results carries runs_checked and
+runs_no_answer too, so a reader never sees 132 vs 133 without the reason.
+
+Also stored: unmapped_rules (findings of rules mapped to no score part, logged as
+a warning), plan_to_100 (scoring.plan_to_100: every failing check by points with
+the expected score after each step, and the checks that did not run),
+results.rankings.by_location (every location of the keyword set; Search Console
+only for the main one) and results.ai_search_reports (the uploaded Search Console
+AI and Bing AI Performance CSVs inside freshness_days.ai_csv; results only).
+ai_period.refresh_passes counts extra refresh passes (refresh_pass runs), which
+stay in the rates but not in passes_done.
+
 Stage 07 comparisons are added to the same row after it is saved: deltas (vs last
 week and vs baseline), ctr_buckets, change_verdicts and timeline (measure_targets),
 ve_target_metrics per target, and the month's shortlist suggestions
@@ -142,6 +156,9 @@ def build(site: dict) -> dict:
         pp_list.append(pp)
     pp_list.sort(key=lambda x: (x["prompt_code"] or "", x["prompt"].lower(), x["engine"]))
     checked = len(runs)
+    # runs = answered runs; runs_checked also holds the runs with no AI answer (failed runs are a part of those).
+    no_answer = sum(e["no_answer"] for e in per_engine.values())
+    failed = sum(e["failed"] for e in per_engine.values())
     month_runs = list(runs)  # every deduped run of the month, unanswered ones included (per target counts skip those)
     runs = [r for r in runs if r.get("has_answer") is not False]
     n = len(runs)
@@ -181,9 +198,14 @@ def build(site: dict) -> dict:
     elif not any(m.startswith("site crawl") for m in missing):
         missing.append("site crawl")
     exceptions = scoring.exceptions_of(col("ve_recommendations").find(
-        {"site_id": site_id, "status": {"$in": list(scoring.EXCEPTION_STATUSES)}, "exception": {"$ne": None}},
-        {"rule_id": 1, "url": 1, "status": 1, "exception": 1, "evidence": 1, "decided_at": 1}))
-    sc = scoring.compute(crawl, findings, exceptions=exceptions, fresh=fresh, crawled_urls=crawled)
+        scoring.exception_filter(site_id), scoring.EXCEPTION_PROJECTION))
+    open_recs = scoring.open_recs_by_rule(col("ve_recommendations").find(
+        {"site_id": site_id, "status": {"$in": list(scoring.OPEN_REC_STATUSES)}}, {"rule_id": 1, "rule_ids": 1, "members.rule_id": 1, "members.exception": 1, "status": 1, "apply": 1}))
+    sc = scoring.compute(crawl, findings, exceptions=exceptions, fresh=fresh, crawled_urls=crawled, recs=open_recs)
+    if sc["unmapped_rules"]:
+        # A finding whose rule is in no score part and not in the not scored list: a ruleset error, kept on the report.
+        logging.getLogger("dfve").warning("measure %s: findings of unmapped rules left out of the scores: %s", site_id,
+                                          ", ".join(sorted(sc["unmapped_rules"])))
     disc = (crawl or {}).get("discovery") or {}
 
     # Rankings of the shortlist: a result, never part of a score (ENG-01, ENG-10).
@@ -196,7 +218,8 @@ def build(site: dict) -> dict:
 
     doc = {
         "site_id": site_id, "week_start": ws, "created_at": now, "prompt_set_version": ps["version"] if ps else None,
-        "runs": n, "runs_checked": checked, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
+        "runs": n, "runs_checked": checked, "runs_answered": n, "runs_no_answer": no_answer, "runs_failed": failed,
+        "runs_note": RUNS_NOTE, "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
         "share_of_voice": round(sov, 4) if sov is not None else None,
         "share_of_voice_all_brands": round(sov_all, 4) if sov_all is not None else None, "engines": per_engine, "top_brands": top_brands, "tracked_competitors": tracked,
         "sov_by_engine": sov_by_engine, "per_prompt": pp_list, "rate_method": RATE_METHOD, "ai_period": ai_period,
@@ -219,6 +242,7 @@ def build(site: dict) -> dict:
             ("score_complete", "complete"), ("score_partial_label", "partial_label"), ("score_reason", "reason"),
             ("parts", "parts"), ("checks", "detail"), ("blockers", "blockers"))},
         "readiness_checks": ((sc["geo"]["detail"] or {}).get("readiness") or {}).get("checks") or [],
+        "unmapped_rules": sc["unmapped_rules"], "plan_to_100": scoring.plan_to_100(sc),
         "accepted_exceptions": sc["accepted_exceptions"], "reraised_exceptions": sc["reraised"],
         "not_scored": dict(scoring.cfg().get("not_scored") or {}),
         # Pages the scores were worked out on (ENG-20): the crawl reads at most the page cap, a moving slice each week.
@@ -230,7 +254,10 @@ def build(site: dict) -> dict:
         "results": {"rankings": {k: v for k, v in rank_res.items() if k != "ranks"},
                     "citation_rate": round(cit, 4) if cit is not None else None, "mention_rate": round(men, 4) if men is not None else None,
                     "share_of_voice": round(sov, 4) if sov is not None else None, "runs": n,
-                    "ai_period": ai_period.get("period")},
+                    "runs_checked": checked, "runs_no_answer": no_answer,
+                    "ai_period": ai_period.get("period"),
+                    # Uploaded AI report CSVs (Search Console AI and Bing AI Performance): results only (PDF-18).
+                    "ai_search_reports": ai_search_reports(site_id, tnow)},
         "missing": missing, "source": "engine",
         # Paid data is pulled once a month and reused (owner decision 2026-12-08): the report says when it was fetched.
         "paid_data": paid_data_stamps(site_id, kw),
@@ -281,6 +308,9 @@ def paid_data_stamps(site_id: str, kw: dict | None) -> dict:
     return {"ranked_keywords": one((dfs or {}).get("created_at")), "keyword_metrics": one((kw or {}).get("metrics_fetched_at"))}
 
 
+RUNS_NOTE = ("runs counts answered AI runs; runs_checked also counts runs_no_answer runs that gave no AI answer (no AI answer "
+             "shown, or the run failed: runs_failed), so runs_checked = runs + runs_no_answer")
+
 RATE_METHOD = ("citation_rate and mention_rate are cited (or mentioned) runs divided by answered runs, all runs of the month (up to 3 per prompt and engine); "
                "per prompt and engine, cited or mentioned means more than half of its answered runs (2 of 3)")
 
@@ -288,7 +318,8 @@ RATE_METHOD = ("citation_rate and mention_rate are cited (or mentioned) runs div
 def ai_month(site_id: str, texts: list[str], prompt_set_version, ws) -> dict:
     """The month whose AI runs the report uses: the current month, else the previous one when the
     current month has no runs yet. {month_start, period, passes_done, runs_planned, runs_complete,
-    cached, fallback_previous_month, _runs (newest first)}."""
+    cached, fallback_previous_month, refresh_passes, _runs (newest first)}. Refresh runs (refresh_pass) count in the
+    rates but not in passes_done; refresh_passes is the number of refresh passes in the month."""
     cur = llm_runs.month_start()
     m, rows = cur, []
     for m in (cur, llm_runs.month_start(cur - timedelta(days=1))):
@@ -301,14 +332,17 @@ def ai_month(site_id: str, texts: list[str], prompt_set_version, ws) -> dict:
     plan = col(llm_runs.MONTH_PLANS).find_one({"site_id": site_id, "month_start": m, "prompt_set_version": prompt_set_version}) \
         if prompt_set_version is not None else None
     planned = int(plan["runs_planned"]) if plan and plan.get("runs_planned") else llm_runs.RUNS_PER_MONTH
-    done = max((r.get("run_number") or 1 for r in rows if r.get("engine") in llm_runs.ALL_ENGINES), default=0)
+    # A refresh pass (refresh_pass: True, an extra pass the owner asked for) is not one of the month's planned passes:
+    # it is left out of passes_done but its runs stay in the rates (REF-01).
+    done = max((r.get("run_number") or 1 for r in rows if r.get("engine") in llm_runs.ALL_ENGINES and not r.get("refresh_pass")), default=0)
+    refresh = len({r.get("run_number") or 1 for r in rows if r.get("refresh_pass")})
 
     def aware(d):
         return d if d is None or d.tzinfo else d.replace(tzinfo=timezone.utc)
     # Per engine coverage of the month (llm_runs.coverage: "48 of 50 prompts measured on Gemini (VPS browser)").
     return {"month_start": m, "period": llm_runs.month_label(m), "passes_done": done, "runs_planned": planned,
             "coverage": (plan or {}).get("coverage"), "coverage_note": (plan or {}).get("coverage_note"),
-            "runs_complete": f"{done} of {planned}", "fallback_previous_month": bool(rows) and m != cur,
+            "runs_complete": f"{done} of {planned}", "refresh_passes": refresh, "fallback_previous_month": bool(rows) and m != cur,
             # cached: no AI run came in this week, so the numbers are the month's runs stored earlier
             "cached": bool(rows) and not any(aware(r.get("captured_at")) and aware(r["captured_at"]) >= ws for r in rows),
             "_runs": rows}
@@ -357,27 +391,9 @@ def _is_us(brand: str, site: dict) -> bool:
     return any(re.search(r"(?<![a-z0-9])" + re.escape(t.lower()) + r"(?![a-z0-9])", b) for t in brand_terms(site) if t)
 
 
-def rankings_result(site_id: str, kw: dict | None, gsc: dict | None, now) -> dict:
-    """The shortlist's Google ranks for the main location, per keyword: this week's rank checker result (last
-    rank_checks days), else the Search Console position (gsc is already inside its freshness window), else not
-    measured (left out of the share). The build time position of the shortlist is never used (ENG-10).
-    {top10_share, top10, ranked, measured, not_measured, total, sources {rank_checker, gsc}, ranks [..], note}."""
-    out = {"top10_share": None, "top10": 0, "ranked": 0, "measured": 0, "not_measured": 0, "total": 0,
+def _rank_side(keys: list[str], checks: dict, gpos: dict) -> dict:
+    out = {"top10_share": None, "top10": 0, "ranked": 0, "measured": 0, "not_measured": 0, "total": len(keys),
            "sources": {"rank_checker": 0, "gsc": 0}, "ranks": [], "note": None}
-    if not kw or not kw.get("items"):
-        out["note"] = "no keyword shortlist yet"
-        return out
-    main = (kw.get("locations") or [None])[0]
-    keys = list(dict.fromkeys((it.get("keyword") or "").strip().lower() for it in kw["items"]
-                              if it.get("location") in (None, main) and it.get("keyword")))
-    out["total"] = len(keys)
-    checks = {}
-    for c in col("ve_rank_checks").find({"site_id": site_id, "source": "itzfizz_rank_checker",
-                                        "checked_at": {"$gte": now - timedelta(days=_fresh_days("rank_checks"))}}).sort("checked_at", 1):
-        k = (c.get("keyword") or "").strip().lower()
-        if k in keys and not c.get("error") and c.get("location") in (None, main):
-            checks[k] = c
-    gpos = {(q.get("query") or "").strip().lower(): q.get("position") for q in (gsc or {}).get("top_queries") or []}
     for k in keys:
         if k in checks:
             r = checks[k].get("rank")
@@ -394,6 +410,72 @@ def rankings_result(site_id: str, kw: dict | None, gsc: dict | None, now) -> dic
             out["top10"] += r <= 10
     out["ranked"] = len(out["ranks"])
     out["top10_share"] = round(out["top10"] / out["measured"], 4) if out["measured"] else None
-    if not out["measured"]:
-        out["note"] = "no rank checker result this week and no Search Console position from the last 8 days"
+    return out
+
+
+def rankings_result(site_id: str, kw: dict | None, gsc: dict | None, now) -> dict:
+    """The shortlist's Google ranks for the main location, per keyword: this week's rank checker result (last
+    rank_checks days), else the Search Console position (gsc is already inside its freshness window), else not
+    measured (left out of the share). The build time position of the shortlist is never used (ENG-10).
+    {top10_share, top10, ranked, measured, not_measured, total, sources {rank_checker, gsc}, ranks [..], note,
+    by_location}. by_location (PDF-14): the same counts for every location of the keyword set,
+    [{location, main, top10_share, top10, ranked, measured, not_measured, total, sources, note}]; Search Console is
+    site wide, so only the main location may use it, the other locations count rank checker results only."""
+    out = {"top10_share": None, "top10": 0, "ranked": 0, "measured": 0, "not_measured": 0, "total": 0,
+           "sources": {"rank_checker": 0, "gsc": 0}, "ranks": [], "note": None, "by_location": []}
+    if not kw or not kw.get("items"):
+        out["note"] = "no keyword shortlist yet"
+        return out
+    main = (kw.get("locations") or [None])[0]
+    locs = list(dict.fromkeys([l for l in kw.get("locations") or [] if l] + [it.get("location") for it in kw["items"] if it.get("location")]))
+    if main not in locs:
+        locs.insert(0, main)
+
+    def keys_of(loc):
+        ok = (None, main) if loc == main else (loc,)
+        return list(dict.fromkeys((it.get("keyword") or "").strip().lower() for it in kw["items"]
+                                  if it.get("location") in ok and it.get("keyword")))
+    keys = {loc: keys_of(loc) for loc in locs}
+    checks = {loc: {} for loc in locs}
+    for c in col("ve_rank_checks").find({"site_id": site_id, "source": "itzfizz_rank_checker",
+                                        "checked_at": {"$gte": now - timedelta(days=_fresh_days("rank_checks"))}}).sort("checked_at", 1):
+        k = (c.get("keyword") or "").strip().lower()
+        if c.get("error"):
+            continue
+        loc = main if c.get("location") in (None, main) else c.get("location")
+        if loc in checks and k in keys[loc]:
+            checks[loc][k] = c
+    gpos = {(q.get("query") or "").strip().lower(): q.get("position") for q in (gsc or {}).get("top_queries") or []}
+    for loc in locs:
+        r = _rank_side(keys[loc], checks[loc], gpos if loc == main else {})
+        if not r["measured"]:
+            r["note"] = ("no rank checker result this week and no Search Console position from the last 8 days" if loc == main else
+                         "no rank checker result this week for this location (Search Console is site wide, so only the main location uses it)")
+        if loc == main:
+            out.update(r)
+        out["by_location"].append({"location": loc, "main": loc == main, **{k: v for k, v in r.items() if k != "ranks"}})
+    return out
+
+
+def ai_search_reports(site_id: str, now) -> dict:
+    """The newest uploaded AI report CSVs (app: src/lib/plugin/bingSite.js importAiCsv) inside freshness_days.ai_csv:
+    {google_ai: {uploaded_at, kind, totals, by_feature, rows_count} | None, bing_ai: {...} | None, note}. Results
+    only, never in a score; a missing or stale upload is None with the reason in note."""
+    days = int((scoring.cfg().get("freshness_days") or {}).get("ai_csv") or 35)
+    out, reasons = {}, []
+    for key, name, label in (("google_ai", "ve_gsc_ai_snapshots", "Search Console AI report"),
+                             ("bing_ai", "ve_bing_ai_snapshots", "Bing AI Performance report")):
+        d = col(name).find_one({"site_id": site_id}, {"rows": 0}, sort=[("created_at", -1)])
+        at = _aware((d or {}).get("created_at"))
+        if not d:
+            out[key] = None
+            reasons.append(f"No {label} CSV has been uploaded.")
+        elif at is None or at < now - timedelta(days=days):
+            out[key] = None
+            reasons.append(f"The {label} CSV is from {at.date().isoformat() if at else 'an unknown date'}, older than {days} days, so it is not used.")
+        else:
+            totals = d.get("totals") or {}
+            out[key] = {"uploaded_at": at, "kind": d.get("kind"), "totals": totals, "by_feature": d.get("by_feature"),
+                        "rows_count": d.get("row_count") if d.get("row_count") is not None else totals.get("rows")}
+    out["note"] = " ".join(["From the AI report CSV files uploaded in the app; shown as results, never part of a score."] + reasons)
     return out

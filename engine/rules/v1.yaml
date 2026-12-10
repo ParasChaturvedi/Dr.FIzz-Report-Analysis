@@ -42,12 +42,14 @@ crawl:
       name: "No language set on the <html> tag"
       family: "Technical"
       priority: 3
+      fix_by: theme  # the theme or site owner changes it; still scored (GOAL-04)
       problem: "The <html> tag has no lang attribute."
       fix: 'Set the site language (WordPress: Settings, General, Site Language) so the theme outputs <html lang="...">.'
     site.viewport_missing:
       name: "No mobile viewport tag"
       family: "Technical"
       priority: 2
+      fix_by: theme  # the theme or site owner changes it; still scored (GOAL-04)
       problem: "No mobile viewport meta tag."
       fix: 'Add <meta name="viewport" content="width=device-width, initial-scale=1"> in the theme header.'
     page.unreachable:
@@ -78,6 +80,7 @@ crawl:
       name: "Content needs JavaScript to show"
       family: "Technical"
       priority: 2
+      fix_by: theme  # the theme or site owner changes it; still scored (GOAL-04)
       problem: "Almost no text is in the HTML; the content seems to need JavaScript."
       fix: "Make sure the main content is in the server HTML (server rendering or a static fallback) so search and AI crawlers can read it."
     title.missing:
@@ -804,6 +807,7 @@ families:
         name: "Script errors on a money page"
         family: "Technical"
         priority: 1
+        fix_by: theme  # the theme or site owner changes it; still scored (GOAL-04)
         problem: "{pct}% of {sessions} Clarity sessions on this page had a JavaScript error in the last {days} days (flag at {js_error_pct}%)."
         fix: "Open the sessions with script errors in Clarity ({link}, filter by URL {page_url}) to see the error, then fix the failing script or plugin. Errors can stop forms, buttons and tracking from working."
 
@@ -955,4 +959,5 @@ scoring:
   # Rule ids whose failing URLs come from outside the crawl (Search Console, WordPress): counted even when the
   # crawl did not fetch them, and each adds one page to the denominator.
   outside_urls: ["gsc.", "wp.", "bing."]
-  freshness_days: {gsc: 8, ga4: 8, bing: 8, crawl: 14, rank_checks: 8}
+  # ai_csv: the AI report CSV uploads (ve_gsc_ai_snapshots, ve_bing_ai_snapshots), results only (PDF-18).
+  freshness_days: {gsc: 8, ga4: 8, bing: 8, crawl: 14, rank_checks: 8, ai_csv: 35}

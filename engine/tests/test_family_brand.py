@@ -120,3 +120,31 @@ def test_crawl_end_to_end_keeps_llms_text_out_of_pages(fake_site):
     home = c["pages"][0]
     assert home["schema_names"] == [{"type": "Organization", "field": "name", "value": "Acme"}]
     assert "tables" in home and "footer_text" in home
+
+
+def test_data_files_loaded_outside_the_html_are_checked_with_file_url():
+    """PDF-08: CSV and JSON files a page loads (crawl.fetch_data_files) are read with where "data_file" and the file URL."""
+    a = page("https://s.com/a/", tables=["Provider | Price\nAcenteus CCA | 5"])
+    c = ctx([a])
+    c["crawl"]["data_files"] = [
+        {"url": "https://s.com/files/compare.csv", "content_type": "text/csv", "referenced_by": ["https://s.com/a/"], "via": ["a href"],
+         "text": "provider,price\nAcenteus CCA,5\nRival,6\n"},
+        {"url": "https://s.com/api/prices.json", "content_type": "application/json", "referenced_by": ["https://s.com/"], "via": ["fetch()"],
+         "text": '{"provider": "Acenteus-Global Ltd", "price": 5}'},
+        {"url": "https://s.com/files/clean.json", "content_type": "application/json", "referenced_by": ["https://s.com/"], "via": ["data-src"],
+         "text": '{"provider": "Acenteus Global Ltd"}'},
+    ]
+    c["crawl"]["discovery"] = {"data_files": {"not_fetched_count": 2, "not_fetched": [{"url": "https://s.com/x.csv", "reason": "HTTP 404"}]}}
+    res = brand.evaluate(c)
+    f = by_key(res)
+    assert f[("brand.old_name", a["url"])]["evidence"]["metrics"]["spots"][0]["where"] == "table", "HTML tables are still checked"
+    old = f[("brand.old_name", "https://s.com/files/compare.csv")]["evidence"]["metrics"]
+    assert old["spots"] == [{"where": "data_file", "text": "Acenteus CCA", "excerpt": old["spots"][0]["excerpt"],
+                             "file_url": "https://s.com/files/compare.csv"}]
+    assert old["data_file"] == {"url": "https://s.com/files/compare.csv", "content_type": "text/csv", "referenced_by": ["https://s.com/a/"], "via": ["a href"]}
+    var = f[("brand.spelling_variant", "https://s.com/api/prices.json")]["evidence"]["metrics"]
+    assert var["variants"] == ["Acenteus-Global Ltd"] and var["spots"][0]["file_url"] == "https://s.com/api/prices.json"
+    assert not any(u == "https://s.com/files/clean.json" for _r, u in f), "a file with the right name raises nothing"
+    assert any("2 data files referenced by pages were not checked" in n for n in res["notes"])
+    assert 'data file: "' in f[("brand.old_name", "https://s.com/files/compare.csv")]["problem"]
+    assert "data_file" not in f[("brand.old_name", "https://s.com/files/compare.csv")]["problem"], "the key is not shown to users"

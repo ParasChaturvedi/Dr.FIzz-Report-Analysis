@@ -99,8 +99,7 @@ def _score_inputs(site_id: str, crawl: dict, pages: list[dict]):
              if _latest_fresh(name, {"site_id": site_id, "status": "ok"}, k, tnow, missing, k)}
     crawled = {scoring.norm_url(u) for p in pages for u in (p.get("url"), p.get("final_url")) if u}
     exceptions = scoring.exceptions_of(col("ve_recommendations").find(
-        {"site_id": site_id, "status": {"$in": list(scoring.EXCEPTION_STATUSES)}, "exception": {"$ne": None}},
-        {"rule_id": 1, "url": 1, "status": 1, "exception": 1, "evidence": 1, "decided_at": 1}))
+        scoring.exception_filter(site_id), scoring.EXCEPTION_PROJECTION))
     return fresh, crawled, exceptions
 
 

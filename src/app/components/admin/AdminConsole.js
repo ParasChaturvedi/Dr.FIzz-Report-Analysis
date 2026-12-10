@@ -32,6 +32,31 @@ function device(ua) {
   return [br, os].filter(Boolean).join(" on ");
 }
 
+// score-text:start (scripts/test-connector-app.mjs reads this block)
+// Honest score text for the console (ADMIN-CONSOLE-SCORE-MARKER): a partial score shows the worked out value
+// as "so far", a report without score_method was scored with the old outcome method, nothing yet is "none yet".
+function scoreText(sc, k) {
+  if (!sc) return "none yet";
+  const v = sc[k];
+  const old = sc.method ? "" : " (old method)";
+  if (v != null) return `${v}${old}`;
+  if (sc[`${k}_status`] === "partial" && sc[`${k}_value`] != null) return `${sc[`${k}_partial_label`] || "partial"} (${sc[`${k}_value`]} so far)${old}`;
+  return "none yet";
+}
+function scoresLine(sc, sep) {
+  return sc ? `SEO ${scoreText(sc, "seo")}${sep}GEO ${scoreText(sc, "geo")}` : "none yet";
+}
+function provisionalLine(sc) {
+  const p = sc?.provisional;
+  if (!p) return "";
+  // A provisional score under the publish coverage is partial: shown as "so far", never as a plain score.
+  const one = (k) => (p[k] != null ? `${p[k]}` : p[`${k}_status`] === "partial" && p[`${k}_value`] != null ? `partial (${p[`${k}_value`]} so far)` : null);
+  const seo = one("seo"), geo = one("geo");
+  if (seo == null && geo == null) return "";
+  return `SEO ${seo ?? "none yet"}, GEO ${geo ?? "none yet"}`;
+}
+// score-text:end
+
 function Pill({ tone = "idle", children }) {
   const c = { ok: ["#DCFCE7", "#166534"], warn: ["#FEF3C7", "#92400E"], bad: ["#FEE2E2", "#B91C1C"], idle: ["#F3F4F6", "#4B5563"], info: ["#EEF2FF", "#4338CA"] }[tone];
   return <span className="rounded-full px-2.5 py-0.5 whitespace-nowrap" style={{ fontSize: 11.5, fontWeight: 600, background: c[0], color: c[1] }}>{children}</span>;
@@ -138,7 +163,8 @@ function SiteCard({ s, onOpenSite }) {
         <div>
           <KV k="Key" v={s.key ? `${s.key.client_name || s.key.prefix}, until ${stamp(s.key.expires_at).split(",")[0]}` : "none"} />
           <KV k="Search Console / GA4" v={s.google ? `${s.google.gsc || "no GSC"}${s.google.ga4 ? `, GA4 ${s.google.ga4}` : ""}` : "not connected"} />
-          <KV k="SEO / GEO score" v={s.scores ? `${s.scores.seo ?? "?"} / ${s.scores.geo ?? "?"}` : "none yet"} />
+          <KV k="SEO / GEO score" v={scoresLine(s.scores, " / ")} />
+          {provisionalLine(s.scores) && <KV k="Provisional after applied fixes" v={provisionalLine(s.scores)} />}
           <KV k="Last job" v={s.last_job ? `${s.last_job.type} ${s.last_job.status}, ${when(s.last_job.at)}` : "none"} />
         </div>
         <div>
@@ -378,7 +404,7 @@ function SitesTable({ sites, onOpenSite, actions }) {
         <td className={td}>{s.key ? <><Pill tone={s.key.state === "active" ? "ok" : "bad"}>{s.key.state}</Pill><div style={{ color: "#6B7280", fontSize: 12 }}>{s.key.client_name || s.key.prefix}, until {stamp(s.key.expires_at).split(",")[0]}</div></> : ""}</td>
         <td className={td} style={{ fontSize: 12 }}>{s.google ? <div>Google: {s.google.gsc || "no GSC"}{s.google.ga4 ? `, GA4 ${s.google.ga4}` : ""}</div> : <div style={{ color: "#9CA3AF" }}>Google not connected</div>}
           {s.bing ? <div>Bing: {s.bing.site_url}</div> : <div style={{ color: "#9CA3AF" }}>Bing not connected</div>}</td>
-        <td className={td}>{s.scores ? `SEO ${s.scores.seo ?? "?"}, GEO ${s.scores.geo ?? "?"}` : <span style={{ color: "#9CA3AF" }}>none yet</span>}</td>
+        <td className={td}>{s.scores ? <>{scoresLine(s.scores, ", ")}{provisionalLine(s.scores) && <div style={{ color: "#6B7280", fontSize: 11.5 }}>provisional after applied fixes: {provisionalLine(s.scores)}</div>}</> : <span style={{ color: "#9CA3AF" }}>none yet</span>}</td>
         <td className={td}>{s.last_job ? <><Pill tone={["done", "succeeded", "ok"].includes(s.last_job.status) ? "ok" : ["error", "failed"].includes(s.last_job.status) ? "bad" : "warn"}>{s.last_job.type} {s.last_job.status}</Pill><div style={{ color: "#6B7280", fontSize: 12 }}>{when(s.last_job.at)}</div></> : ""}</td>
         <td className={td} style={{ fontSize: 12 }}>{Object.entries(s.recommendations || {}).map(([k, v]) => `${v} ${k}`).join(", ") || "none"}</td>
         <td className={td}>{s.cost ? `$${s.cost.spent_usd} of $${s.cost.cap_usd}` : ""}{s.cost?.total_usd != null && <div style={{ color: "#9CA3AF", fontSize: 11.5 }}>${s.cost.total_usd} all time</div>}</td>

@@ -17,13 +17,15 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, apply_followup, clarity_pull, config, geo, jobs, paid_cache, ranks, recheck, ui_check
+from . import analyze, apply_followup, clarity_pull, config, geo, google_pull, jobs, paid_cache, ranks, recheck, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
 HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
             "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run,
-            "recheck": recheck.run}
+            "recheck": recheck.run,
+            # Pulls a person queued from the Sites page (B9-01); the app calls back into its engine routes.
+            jobs.GOOGLE_PULL: google_pull.google_job, jobs.BING_PULL: google_pull.bing_job}
 SCHEDULE_EVERY = 300
 FAILED_RETRY_AFTER = timedelta(hours=24)  # a failed analysis is queued again a day later, not a week later (ENG-14)
 FOLLOWUP_EVERY = 60  # after-apply live checks and batched sitemap submits (apply_followup)

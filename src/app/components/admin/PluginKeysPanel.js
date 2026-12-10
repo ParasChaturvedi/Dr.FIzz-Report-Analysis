@@ -17,7 +17,7 @@ function fmtWhen(d) {
     if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
     if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
     return dt.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
-  } catch { return "—"; }
+  } catch { return "unknown"; }
 }
 
 function Stat({ label, value, accent }) {
@@ -40,8 +40,8 @@ function Pill({ ok, warn, children }) {
 }
 
 function fmtDate(d) {
-  if (!d) return "—";
-  try { return new Date(d).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }); } catch { return "—"; }
+  if (!d) return "not set";
+  try { return new Date(d).toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" }); } catch { return "unknown"; }
 }
 
 // "23 days left" / "ended 4 days ago"
@@ -397,7 +397,7 @@ export default function PluginKeysPanel({ onClose, onOpenSite }) {
                                 <td className="px-2 py-2.5"><Pill ok={s.status === "connected"}>{s.status === "connected" ? "Connected" : `Disconnected${s.revoked_by ? ` (${s.revoked_by})` : ""}`}</Pill></td>
                                 <td className="px-2 py-2.5" style={{ color: "#374151" }}>{s.last_inventory ? s.last_inventory.items : "not yet"}</td>
                                 <td className="px-2 py-2.5" style={{ color: "#374151" }}>{fmtWhen(s.last_seen_at)}</td>
-                                <td className="px-2 py-2.5" style={{ color: "#6B7280" }}>{[s.meta?.wp_version, s.meta?.plugin_version].filter(Boolean).join(" / ") || "—"}</td>
+                                <td className="px-2 py-2.5" style={{ color: "#6B7280" }}>{[s.meta?.wp_version, s.meta?.plugin_version].filter(Boolean).join(" / ") || <span style={{ color: "#9CA3AF" }}>not reported yet</span>}</td>
                                 <td className="px-2 py-2.5" style={{ color: "#374151" }}>{s.linked_email || <span style={{ color: "#9CA3AF" }}>not linked</span>}</td>
                                 <td className="px-2 py-2.5 whitespace-nowrap" style={{ color: "#374151" }}>
                                   {s.budget ? (

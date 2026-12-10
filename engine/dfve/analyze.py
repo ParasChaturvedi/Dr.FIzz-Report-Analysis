@@ -13,7 +13,7 @@ from bson import ObjectId
 
 from datetime import timedelta
 
-from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, paid_cache, profile, rules, scoring, signals
+from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, paid_cache, profile, rec_merge, refresh, rules, scoring, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -99,7 +99,7 @@ def copy_allowance(host: str) -> float:
     return max(0.0, left) * copywriter.BUDGET_SHARE
 
 
-def monthly_copy(site_id: str, host: str, want: list[dict], job: dict, lease) -> tuple:
+def monthly_copy(site_id: str, host: str, want: list[dict], job: dict, lease, allow_call: bool = True) -> tuple:
     """(copy {key: text}, written_at {key: datetime}, deferred keys, info, note). want is sorted by score impact.
     An item whose content key (copywriter.item_hash) was written this month reuses that text with its original date.
     Copy runs (ve_paid_cache kind claude_copy_run, ENG-15): the month's first run takes as many items as the Claude
@@ -123,6 +123,11 @@ def monthly_copy(site_id: str, host: str, want: list[dict], job: dict, lease) ->
     info = {"written_now": 0, "reused_from_cache": reused, "deferred": 0, "backlog": 0, "claude_called": False, "backlog_keys": set()}
     if not todo:
         return copy, at, set(), info, None
+    if not allow_call:  # REF-02: a refused refresh makes no paid call; the next analysis writes these
+        info["deferred"] = len(todo)
+        return copy, at, {str(it["key"]) for it in todo}, info, (
+            f"Suggested text for {len(todo)} recommendation(s) was not written: the refresh was refused before any paid call. "
+            "It is written by the next analysis.")
     gate = paid_cache.get(site_id, "claude_copy_run", "month")
     g = (gate or {}).get("data") or {}
     runs = int(g.get("runs") or 1) if gate else 0
@@ -237,6 +242,24 @@ def run(job: dict, lease) -> dict:
         col("ve_jobs").update_one({"_id": job["_id"]}, {"$set": {"crawl_id": crawl_id}})
     notes = []
 
+    # REF-01 / REF-02: a refresh re-pulls paid data only when the job asks for it and the engine allows it, and only
+    # after the run-time cost check passed; a refused refresh makes no paid call at all.
+    rmode = refresh.mode(job)
+    repull, no_paid, refresh_info = False, False, None
+    if rmode["refresh"]:
+        refresh_info = {"repull": False, "reason": rmode["reason"]} if not rmode["repull"] else {"repull": True}
+        if rmode["repull"]:
+            g = refresh.gate(site, job)
+            est = {k: g["estimate"][k] for k in ("total", "dataforseo", "anthropic")}
+            if g["ok"]:
+                repull = True
+                refresh_info.update(estimate=est, parts=g["estimate"]["parts"])
+            else:
+                no_paid = True
+                refresh_info = {"repull": False, "refused": True, "message": g["message"], "skipped": g["skipped"], "estimate": est}
+                notes.append(f"{g['message']} The crawl and the free checks still ran; no paid data was pulled, no suggested text "
+                             "was written, and the AI answer pass was not queued.")
+
     # 1. crawl
     lease.progress("crawl", "fetching robots.txt and sitemaps")
     c = crawl.crawl_site(site.get("site_url") or f"https://{host}", progress=lease.progress)
@@ -268,8 +291,11 @@ def run(job: dict, lease) -> dict:
                 "location_source": loc_src, "language_code": payload.get("language_code") or profile.language(prof) or "en",
                 "profile_version": (prof or {}).get("version"), "job_id": str(job["_id"]), "month_start": ms}
         snap["input_hash"] = ranked_input_hash(host, loc, snap["language_code"])
-        cached = col("ve_dfs_snapshots").find_one({"site_id": site_id, "kind": "ranked_keywords", "status": "ok", "month_start": ms,
-                                                   "input_hash": snap["input_hash"]}, sort=[("created_at", -1)]) if loc else None
+        # A re-pull refresh skips the month's snapshot, but reuses one this refresh already pulled (a retried job pays once).
+        cq = {"site_id": site_id, "kind": "ranked_keywords", "status": "ok", "month_start": ms, "input_hash": snap["input_hash"]}
+        if repull:
+            cq["created_at"] = {"$gte": refresh.since(job)}
+        cached = col("ve_dfs_snapshots").find_one(cq, sort=[("created_at", -1)]) if loc else None
         if cached:
             keywords = cached.get("items") or []
             at = cached["created_at"] if cached["created_at"].tzinfo else cached["created_at"].replace(tzinfo=timezone.utc)
@@ -278,6 +304,8 @@ def run(job: dict, lease) -> dict:
                    "note": f"Ranked keywords in {loc} pulled {at.date().isoformat()} (monthly); reused from the database, no new DataForSEO call."}
         elif not loc:
             snap.update(status="skipped", error=f"Keyword data was not pulled: {loc_src}. Add the target country in the Business tab in DoctorFizz.")
+        elif no_paid:
+            snap.update(status="skipped", error="Keyword data was not pulled: the refresh was refused before any paid call (monthly limit).")
         elif not dataforseo.configured():
             snap.update(status="skipped", error="Keyword data was not pulled: DataForSEO is not set up on the engine.")
         else:
@@ -346,10 +374,33 @@ def run(job: dict, lease) -> dict:
         except Exception as e:  # noqa: BLE001 - enrichment is extra context and must never stop the analysis
             logging.getLogger("dfve").error("rec enrichment failed: %s", traceback.format_exc())
             notes.append(f"Rec enrichment was not run ({type(e).__name__}).")
+    # B9-05: a finding is saved (and turned into a rec) only with evidence (rules.has_evidence). One that has none is
+    # counted by rule; it still counts as fired, so an open rec is never resolved because its evidence was missing.
+    dropped_ev: dict = {}
+    dropped_keys: set = set()
+
+    def _with_evidence(fs):
+        keep = []
+        for f in fs:
+            if rules.has_evidence(f):
+                keep.append(f)
+            else:
+                dropped_ev[f.get("rule_id")] = dropped_ev.get(f.get("rule_id"), 0) + 1
+                dropped_keys.add(families.rec_key(f))
+        return keep
+    core_findings = _with_evidence(core_findings)
+    fam["findings"] = _with_evidence(fam["findings"])
+    findings = core_findings + fam["findings"]
+    if dropped_ev:
+        notes.append(f"{sum(dropped_ev.values())} finding(s) were not saved because they carried no evidence: "
+                     + ", ".join(f"{k} ({v})" for k, v in sorted(dropped_ev.items())) + ".")
     t = _now()
+    finding_ids: dict = {}  # rec_key -> ve_findings id of this crawl (merged recs list theirs, QA G05)
     if findings:
-        col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
-                                          "ruleset_version": rv, "created_at": t} for f in findings])
+        ins = col("ve_findings").insert_many([{**{k: v for k, v in f.items() if k != "apply_field"}, "site_id": site_id, "crawl_id": crawl_id,
+                                                "ruleset_version": rv, "created_at": t} for f in findings])
+        for f, fid in zip(findings, ins.inserted_ids):
+            finding_ids.setdefault(families.rec_key(f), str(fid))
     col("ve_crawls").replace_one({"_id": crawl_id}, {
         "_id": crawl_id, "site_id": site_id, "host": host, "created_at": t, "status": c["status"], "error": c["error"],
         "page_count": len(ok_pages), "fetched": len(pages), "failed": sum(1 for p in pages if not p.get("status") or p["status"] >= 400),
@@ -375,14 +426,19 @@ def run(job: dict, lease) -> dict:
     existing_all = list(rc.find({"site_id": site_id, "status": {"$in": TRACKED}}))
     existing: dict = {}
     for r in existing_all:  # older runs may have left two recs with one key (G06): the earliest status in TRACKED keeps it
-        k = families.rec_key(r)
-        if k not in existing or TRACKED.index(r["status"]) < TRACKED.index(existing[k]["status"]):
-            existing[k] = r
-    fired = {families.rec_key(f) for f in findings} | set(fam.get("fired") or ())
+        for k in rec_merge.keys_of(r):  # a merged rec (G05) stands for the key of every rule it covers
+            if k not in existing or TRACKED.index(r["status"]) < TRACKED.index(existing[k]["status"]):
+                existing[k] = r
+    open_recs = list({id(r): r for r in existing.values()}.values())  # each rec once, merged recs included
+    fired = {families.rec_key(f) for f in findings} | set(fam.get("fired") or ()) | dropped_keys
     resolved = reraised = verified = not_fixed = 0
     # Accepted exceptions (not applicable, or rejected with a reason) come back as proposed when the evidence changed (ENG-05).
     fired_ev = {families.rec_key(f): f for f in findings}
-    for key, r in existing.items():
+    for r in open_recs:
+        if r.get("members"):
+            reraised += rec_merge.reraise(rc, r, fired_ev, t)
+            continue
+        key = families.rec_key(r)
         f = fired_ev.get(key)
         h = scoring.exception_hash(r)
         if f and h and r["status"] in ("not_applicable", "rejected") and h != scoring.evidence_hash(f.get("evidence")):
@@ -405,6 +461,9 @@ def run(job: dict, lease) -> dict:
         """Did this crawl check the rec's rule on its page? Only then may its status move."""
         if sampled and r.get("url") and _norm(r["url"]) not in crawled_norm:
             return False
+        if r.get("members"):  # a merged rec (G05) moves only when the crawl checked every rule it covers
+            return all(checkable({**r, "members": None, "rule_id": m.get("rule_id"), "rule_family": m.get("rule_family")})
+                       for m in r["members"])
         rid = r.get("rule_id") or ""
         if r.get("rule_family") or rid.split(".")[0] in family_names:
             return families.can_resolve(r, fam)  # a family rec: only when its family ran fine and checked that rule
@@ -429,8 +488,9 @@ def run(job: dict, lease) -> dict:
             st = r["status"]
             if st not in ("proposed", "approved", "applied", "applied_not_fixed") or not checkable(r):
                 continue
-            key = families.rec_key(r)
-            fires = key in fired
+            keys = rec_merge.keys_of(r)
+            fires = any(k in fired for k in keys)
+            key = next((k for k in keys if k in fired_ev), keys[0])
             if st in ("proposed", "approved") and not fires:
                 # An approved rec that no longer fires was fixed another way: the plugin no longer applies it.
                 rc.update_one({"_id": r["_id"], "status": st}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_crawl": str(crawl_id),
@@ -457,7 +517,7 @@ def run(job: dict, lease) -> dict:
     by_key = {families.rec_key(f): f for f in findings if f.get("enrichment")}
     for key, r in existing.items():
         f = by_key.get(key)
-        if not f:
+        if not f or (r.get("members") and key != families.rec_key(r)):  # a merged rec takes only its own rule's
             continue
         before, now = set((r.get("enrichment") or {}).get("fields") or []), list(f["enrichment"]["fields"])
         upd = {k: f[k] for k in now if (not r.get(k) or k in before) and r.get(k) != f[k]}
@@ -470,7 +530,7 @@ def run(job: dict, lease) -> dict:
     fresh = {families.rec_key(f): f for f in fam["findings"] if f.get("key_ignores")}
     for key, r in existing.items():
         f = fresh.get(key)
-        if not f or r["status"] != "proposed":
+        if not f or r["status"] != "proposed" or r.get("members"):
             continue
         upd = {k: f.get(k) for k in ("url", "query", "prompt_id", "competitor_source", "problem", "fix", "evidence", "priority")
                if r.get(k) != f.get(k)}
@@ -529,13 +589,18 @@ def run(job: dict, lease) -> dict:
             it = copywriter.build_item(str(i), f, page_of(f["url"]), pages)
             if it:
                 long_items.append({**it, "impact": impact(f)})
+    rec_f: dict = {}  # rec id -> the finding its copy is written from (a merged rec: its first rule that fired)
     if c["status"] == "ok":
-        for k, r in existing.items():
-            f = fired_by_key.get(k)
-            if r["status"] not in COPY_STATUSES or not f:
+        for r in open_recs:
+            fs = [fired_by_key[k] for k in rec_merge.keys_of(r) if k in fired_by_key]
+            if r["status"] not in COPY_STATUSES or not fs:
                 continue
+            f = rec_f[str(r["_id"])] = fs[0]
             if copywriter.copy_kind(f) in copywriter.LIMITS:
-                add_member(f, {"key": f"r{r['_id']}", "rec": r, "copy": r.get("copy"), "impact": impact(f)})
+                add_member(f, {"key": f"r{r['_id']}", "rec": r, "f": f, "copy": r.get("copy"), "impact": sum(impact(x) for x in fs)})
+                for x in fs[1:]:  # the other rules of a merged rec (G05): the one text must pass them too
+                    if (_norm(x["url"]), copywriter.copy_kind(x)) == (_norm(f["url"]), copywriter.copy_kind(f)):
+                        groups[(_norm(f["url"]), copywriter.copy_kind(f))]["findings"].append(x)
             elif not r.get("copy"):
                 it = copywriter.build_item(f"r{r['_id']}", f, page_of(f["url"]), pages)
                 if it:
@@ -558,7 +623,7 @@ def run(job: dict, lease) -> dict:
         want.append({**item, "impact": sum(m["impact"] for m in g["members"])})
     want = sorted(want + long_items, key=lambda it: -it["impact"])  # stable: equal impact keeps the finding order
     kinds = {str(it["key"]): copywriter.item_kind(it) for it in want}
-    copy, copy_at, deferred, copy_info, copy_note = monthly_copy(site_id, host, want, job, lease)
+    copy, copy_at, deferred, copy_info, copy_note = monthly_copy(site_id, host, want, job, lease, allow_call=not no_paid)
     backlog_keys = copy_info.pop("backlog_keys", set())
     if copy_note:
         notes.append(copy_note)
@@ -593,13 +658,12 @@ def run(job: dict, lease) -> dict:
             if "new" in m:
                 member_text[m["key"]] = text
             elif text and text != m.get("copy") or (not text and not m.get("copy")):
-                f = fired_by_key[families.rec_key(m["rec"])]
-                backfilled += rec_update(m["rec"], f, m["key"], text, kinds.get(key))
-    rec_by_key = {f"r{x['_id']}": x for x in existing.values()}
+                backfilled += rec_update(m["rec"], m["f"], m["key"], text, kinds.get(key))
+    rec_by_key = {f"r{x['_id']}": x for x in open_recs}
     for it in long_items:
         r = rec_by_key.get(str(it["key"]))
         if r:
-            backfilled += rec_update(r, fired_by_key[families.rec_key(r)], str(it["key"]), copy.get(str(it["key"])), kinds.get(str(it["key"])))
+            backfilled += rec_update(r, rec_f[str(r["_id"])], str(it["key"]), copy.get(str(it["key"])), kinds.get(str(it["key"])))
 
     docs = []
     for i, f in enumerate(new):
@@ -621,16 +685,40 @@ def run(job: dict, lease) -> dict:
         })
     if docs:
         rc.insert_many(docs)
+    # G05 (owner decision 2026-12-10): recs on one URL and field with the same proposed text become one rec.
+    merge = {"groups": 0, "absorbed": 0}
+    if c["status"] == "ok":
+        fired_ids = {k: {**f, "_finding_id": finding_ids.get(k)} for k, f in fired_ev.items()}
+        m = rec_merge.merge_site(site_id, fired=fired_ids, now=t)
+        merge = {"groups": m["groups"], "absorbed": m["absorbed"]}
 
     # GEO and the weekly measure run next as their own job (they take longer). Queued even when the
     # crawl failed (ENG-14): the AI runs and the weekly report do not need this week's crawl.
+    # A refresh passes its flags on (REF-01): the geo job re-pulls only when this job does, keeps the prompt set, and runs
+    # one extra AI pass. A refused refresh queues no geo job: the weekly geo job runs as usual.
     from . import jobs
-    jobs.enqueue("geo", site_id, host, requested_by="engine",
-                 reason=f"after analyze {job['_id']}" + ("" if c["status"] == "ok" else f" (crawl {c['status']})"))
+    if not no_paid:
+        geo_payload = {}
+        if rmode["refresh"]:
+            geo_payload = {"refresh": True, "repull": repull, "refresh_job_id": str(job["_id"]),
+                           "reuse_prompt_set": rmode["reuse_prompt_set"], "refresh_role": rmode["role"],
+                           "refresh_since": refresh.since(job)}
+        g_job = jobs.enqueue("geo", site_id, host, payload=geo_payload, requested_by="engine",
+                             reason=f"after analyze {job['_id']}" + ("" if c["status"] == "ok" else f" (crawl {c['status']})"))
+        # A geo job already queued (not running) takes the refresh flags, so the refresh is not lost behind it.
+        if geo_payload and (g_job.get("payload") or {}).get("refresh_job_id") != geo_payload["refresh_job_id"]:
+            hit = col("ve_jobs").update_one({"_id": g_job["_id"], "status": "queued"},
+                                            {"$set": {f"payload.{k}": v for k, v in geo_payload.items()}}).modified_count
+            if not hit:  # the geo job already started: it runs without the refresh flags, so say so
+                notes.append("A geo job was already running, so the refresh's AI answer pass, LLM mentions and Bing ranks "
+                             "were not run again; the next geo job runs as usual.")
+                if refresh_info is not None:
+                    refresh_info["geo_queued"] = False
 
     return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
-            "findings": len(findings), "new_recommendations": len(docs), "resolved": resolved, "reraised": reraised, "suggested_text": len(copy),
+            "findings": len(findings), "new_recommendations": len(docs), "merged": merge, "resolved": resolved, "reraised": reraised, "suggested_text": len(copy),
             "verified": verified, "applied_not_fixed": not_fixed, "linked_to_inventory": linked,
             "copy": {**copy_info, "backfilled": backfilled, "month": ms_label},
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,
-            "families": fam["status"], "family_findings": len(fam["findings"])}
+            "families": fam["status"], "family_findings": len(fam["findings"]),
+            "findings_dropped_no_evidence": dropped_ev, **({"refresh": refresh_info} if refresh_info is not None else {})}

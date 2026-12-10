@@ -98,6 +98,58 @@ const evText = (v) => {
   return String(v);
 };
 
+// What the scores mean (score method opt-2, GOAL-05). Weeks without score_method used the old outcome method.
+export const SCORE_METHOD_TEXT = "Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings, AI citations and mentions are results, listed separately and never part of the scores.";
+export const OLD_METHOD_TEXT = "Old method: rankings and AI citations were part of these scores, so they are not compared with weeks scored with the current method.";
+
+// Provisional scores after confirmed fixes (ENG-16): shown beside the scores, never in place of them.
+export function provisionalText(p) {
+  if (!p || typeof p !== "object") return null;
+  const v = (k) => { const x = p[`${k}_score_value`] ?? p[`${k}_score`]; return typeof x === "number" ? String(Math.round(x * 10) / 10) : "no data"; };
+  if (v("seo") === "no data" && v("geo") === "no data") return null; // no provisional number worked out: nothing to show
+  const extra = [
+    typeof p.urls_rechecked === "number" ? `${p.urls_rechecked} ${p.urls_rechecked === 1 ? "page" : "pages"} re-checked` : null,
+    typeof p.findings_fixed === "number" ? `${p.findings_fixed} ${p.findings_fixed === 1 ? "finding" : "findings"} fixed` : null,
+    typeof p.findings_new === "number" ? `${p.findings_new} new` : null,
+  ].filter(Boolean).join(", ");
+  return `Provisional after confirmed fixes: SEO ${v("seo")}, GEO ${v("geo")} (worked out ${fmtDate(p.at)} on the changed pages only; the score updates with the next full crawl).${extra ? ` ${extra[0].toUpperCase()}${extra.slice(1)}.` : ""}`;
+}
+
+// AI answer runs of the report's month: checked, answered, without an AI answer (RUNS-COUNT). cur.runs is the answered count.
+export function runsText(w) {
+  const checked = typeof w?.runs_checked === "number" ? w.runs_checked : null;
+  const answered = typeof w?.runs_answered === "number" ? w.runs_answered : typeof w?.runs === "number" ? w.runs : null;
+  const none = typeof w?.runs_no_answer === "number" ? w.runs_no_answer : checked != null && typeof w?.runs === "number" ? checked - w.runs : null;
+  if (checked == null) return answered == null ? "no data" : `${answered} answered (the number checked was not recorded in this report)`;
+  return `${checked} checked, ${answered == null ? "no data" : answered} answered, ${none == null ? "no data" : none} without an AI answer`;
+}
+
+// AI crawler access from robots.txt (G10). Returns kv rows, or a sentence when there is nothing to list.
+export function aiCrawlerRows(w) {
+  if (!w || !("ai_crawlers" in w) || w.ai_crawlers === undefined) return "Not recorded: this weekly report was worked out before AI crawler access was recorded. It appears from the next weekly report.";
+  const a = w.ai_crawlers;
+  if (a == null) return "Not known: the last crawl did not read robots.txt, so AI crawler access was not checked. This is not counted as a pass.";
+  const list = (x) => (Array.isArray(x) && x.length ? x.join(", ") : null);
+  const blocked = new Set([...(a.blocked_required || []), ...(a.blocked_warn || []), ...(a.blocked_training || [])]);
+  const allowed = (a.checked || []).filter((b) => !blocked.has(b));
+  return [
+    ["AI search and user fetch agents", list(a.blocked_required) ? `Blocked: ${list(a.blocked_required)}. Blocking them keeps the site out of those AI answers; this counts in the GEO score.` : "None blocked."],
+    ...(list(a.blocked_warn) ? [["Warning", `Blocked: ${list(a.blocked_warn)}. Not scored, shown as a warning: it does not affect Google Search, but Gemini answers may not use the site.`]] : []),
+    ["AI training crawlers", list(a.blocked_training) ? `Blocked: ${list(a.blocked_training)}. Information only, not scored: blocking training crawlers does not remove the site from search or AI answers.` : "None blocked (information only, not scored)."],
+    ["Allowed in robots.txt", list(allowed) || "None of the checked agents"],
+  ];
+}
+
+// GA4 key events of one target (PDF-04). The field may be missing on reports made before it was recorded.
+export function keyEventsText(t) {
+  if (!t || !("key_events" in t)) return "not known: not recorded in this weekly report";
+  const k = t.key_events;
+  const val = typeof k === "number" ? k : k && typeof k === "object" ? (typeof k.value === "number" ? k.value : typeof k.count === "number" ? k.count : typeof k.key_events === "number" ? k.key_events : null) : null;
+  if (val != null) return String(val);
+  const reason = t.reasons_if_null?.key_events || t.key_events_reason || (k && typeof k === "object" ? k.reason_if_null || k.reason : null);
+  return `not known${reason ? `: ${reason}` : ""}`;
+}
+
 export function buildReportPdf(d, { now = new Date() } = {}) {
   const doc = new jsPDF({ unit: "pt", format: "a4", compress: true });
   const W = doc.internal.pageSize.getWidth();
@@ -204,10 +256,15 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
       : cur[`${k}_score_status`] === "partial" ? `${cur[`${k}_score_partial_label`] || "partial"} (${cur[`${k}_score_value`]} so far)` : "no data",
       !prev ? "" : sameMethod ? delta(cur, prev, `${k}_score`) || "no data" : "score method changed, not compared"];
     const rk = cur.results?.rankings;
-    table(["Measure", "This week", "Change vs last week"], [
+    table(["Score", "This week", "Change vs last week"], [
       scoreRow("SEO score (of 100)", "seo"),
       scoreRow("GEO score (of 100)", "geo"),
-      ...(rk ? [["Shortlist keywords in the Google top 10 (result)", rk.measured ? `${rk.top10} of ${rk.measured} measured` : "not measured", ""]] : []),
+    ], [3, 2, 2.4]);
+    const pv = provisionalText(cur.provisional);
+    if (pv) para(pv, { size: 9.5 });
+    sub(cur.score_method ? "Results, listed separately (not part of the scores)" : "Results");
+    table(["Result", "This week", "Change vs last week"], [
+      ...(rk ? [["Shortlist keywords in the Google top 10", rk.measured ? `${rk.top10} of ${rk.measured} measured` : "not measured", ""]] : []),
       row("Cited by AI engines (linked)", "citation_rate", pct, { rate: true }),
       row("Named by AI engines", "mention_rate", pct, { rate: true }),
       row("Share of voice", "share_of_voice", pct, { rate: true }),
@@ -223,13 +280,23 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
     kv([
       ["SEO score parts", parts(cur.seo_parts) || "no data"],
       ["GEO score parts", parts(cur.geo_parts) || "no data"],
-      [cur.ai_period ? `AI answer runs counted (${monthName(cur.ai_period.month_start || cur.ai_period.period) || "month"})` : "AI answer runs counted", num(cur.runs)],
-      ...(cur.score_method ? [["How the scores work", "Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings, AI citations and mentions are results, listed separately."],
+      [cur.ai_period ? `AI answer runs (${monthName(cur.ai_period.month_start || cur.ai_period.period) || "month"})` : "AI answer runs", runsText(cur)],
+      ...(cur.score_method ? [["How the scores work", SCORE_METHOD_TEXT],
         ["Checks covered", `SEO ${cur.seo_coverage != null ? Math.round(cur.seo_coverage * 100) + "%" : "no data"}, GEO ${cur.geo_coverage != null ? Math.round(cur.geo_coverage * 100) + "%" : "no data"}${cur.pages_scored != null ? `, scored on ${cur.pages_scored}${cur.pages_discovered ? ` of ${cur.pages_discovered}` : ""} pages` : ""}`]]
-        : [["How the scores work", "Old method: rankings and AI citations were part of these scores."]]),
+        : [["How the scores work", OLD_METHOD_TEXT]]),
       ...(cur.accepted_exceptions?.length ? [["Marked not applicable", `${cur.accepted_exceptions.length} finding(s) left out of the scores, each with a reason`]] : []),
       ...(cur.missing?.length ? [["Not in this report", cur.missing.join(", ")]] : []),
     ]);
+    // Per engine runs of the same month: checked = answered + without an AI answer, so the totals match the line above.
+    const engRows = Object.entries(cur.engines || {});
+    if (engRows.length) table(["Engine", "Checked", "Answered", "Without an AI answer", "Cited", "Named"],
+      engRows.map(([k, e]) => [k, num(typeof e?.runs === "number" && typeof e?.no_answer === "number" ? e.runs + e.no_answer : null), num(e?.runs), num(e?.no_answer), num(e?.cited), num(e?.mentioned)]),
+      [1.8, 1, 1, 1.4, 1, 1]);
+    // AI crawlers from robots.txt (G10): only search and user fetch agents count; training blocks are information only.
+    sub("AI crawlers (robots.txt, last crawl)");
+    const ac = aiCrawlerRows(cur);
+    if (typeof ac === "string") empty(ac);
+    else kv(ac);
     if (Array.isArray(cur.top_brands) && cur.top_brands.length) {
       sub(cur.ai_period ? "Brands the AI engines named most this month" : "Brands the AI engines named most in this report");
       para(cur.top_brands.slice(0, 10).map((b) => (b && typeof b === "object" ? `${b.brand || b.name || "?"} (${b.answers ?? b.count ?? "?"} answers)` : String(b))).join(", "), { size: 9.5 });
@@ -243,7 +310,7 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   else {
     const sp = d.measure.ai_period;
     para(`${sp ? `From the AI runs of ${monthName(sp.month_start || sp.period) || "the month"} (${sp.runs_complete || `${sp.passes_done} of ${sp.runs_planned}`} runs)${sp.fallback_previous_month ? ", cached from the previous month" : ""}.` : `Report of the week of ${fmtDate(d.measure.sov_week)}.`} Share of voice = answers naming this site, divided by answers naming this site plus answers naming each tracked competitor, on that engine.`, { size: 9.5, color: MUTED });
-    table(["Engine", "Share of voice", "Answers", "Named this site", "Named a competitor", "Competitors named"],
+    table(["Engine", "Share of voice", "Answered runs", "Named this site", "Named a competitor", "Competitors named"],
       sovRows.map(([k, e]) => {
         const comps = Object.entries(e.competitor_mentions || {}).filter(([, n]) => n > 0).map(([n, c]) => `${n} ${c}`).join(", ");
         return [k, e.sov == null ? `not available${e.note ? `: ${e.note}` : ""}` : pct(e.sov), num(e.runs), num(e.brand_mentions),
@@ -444,6 +511,16 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
       sub("Need a new page");
       table(["Keyword or prompt", "Type", "Location"], creates.map((x) => [x.text || x.key, x.kind, x.location || ""]), [4, 1, 1.4]);
     }
+  }
+  // Per target numbers of the latest weekly report (ve_target_metrics): GA4 key events of the target page (PDF-04).
+  const tms = d.measure?.stage07?.target_metrics || [];
+  sub("Per target this week");
+  if (!tms.length) empty(d.measure?.stage07?.target_metrics_note || "No per target numbers for this week yet.");
+  else {
+    table(["Keyword or prompt", "Type", "Target page", "Key events (GA4)"],
+      tms.slice(0, 40).map((x) => [`${x.text || x.key || "unknown"}${x.location ? `, ${x.location}` : ""}`, x.kind || "", x.target_url || "no page yet", keyEventsText(x)]),
+      [3, 0.9, 2.6, 2]);
+    if (tms.length > 40) para(`${tms.length - 40} more targets are on the My Website page.`, { size: 9, color: MUTED });
   }
 
   // ---------- baseline ----------

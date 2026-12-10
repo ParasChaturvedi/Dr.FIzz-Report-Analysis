@@ -42,7 +42,13 @@ async function siteRows(filter = {}) {
   const [keys, conns, weeks, jobs, recs] = await Promise.all([
     (await keysCol()).find({ key_id: { $in: sites.map((s) => s.key_id).filter(Boolean) } }).toArray(),
     (await getCollection("ve_connections")).find({ site_id: { $in: ids }, status: "connected" }, { projection: { site_id: 1, provider: 1, google_email: 1, gsc_property: 1, ga4_property: 1, bing_site_url: 1, last_pull_at: 1 } }).toArray(),
-    (await getCollection("ve_weekly_reports")).aggregate([{ $match: { site_id: { $in: ids } } }, { $sort: { week_start: -1 } }, { $group: { _id: "$site_id", seo: { $first: "$seo_score" }, geo: { $first: "$geo_score" }, week: { $first: "$week_start" } } }]).toArray(),
+    (await getCollection("ve_weekly_reports")).aggregate([{ $match: { site_id: { $in: ids } } }, { $sort: { week_start: -1 } }, { $group: { _id: "$site_id", seo: { $first: "$seo_score" }, geo: { $first: "$geo_score" }, week: { $first: "$week_start" },
+      // Honest score state (ADMIN-CONSOLE-SCORE-MARKER): a partial score is not a score, and reports without
+      // score_method used the old outcome method, so the console marks both instead of showing a bare number.
+      method: { $first: "$score_method" }, seo_status: { $first: "$seo_score_status" }, geo_status: { $first: "$geo_score_status" },
+      seo_value: { $first: "$seo_score_value" }, geo_value: { $first: "$geo_score_value" },
+      seo_partial_label: { $first: "$seo_score_partial_label" }, geo_partial_label: { $first: "$geo_score_partial_label" },
+      provisional: { $first: "$provisional" } } }]).toArray(),
     (await getCollection("ve_jobs")).aggregate([{ $match: { site_id: { $in: ids } } }, { $sort: { created_at: -1 } }, { $group: { _id: "$site_id", type: { $first: "$type" }, status: { $first: "$status" }, at: { $first: "$created_at" }, error: { $first: "$error" } } }]).toArray().catch(() => []),
     (await getCollection("ve_recommendations")).aggregate([{ $match: { site_id: { $in: ids } } }, { $group: { _id: { s: "$site_id", st: "$status" }, n: { $sum: 1 } } }]).toArray(),
   ]);
@@ -71,7 +77,18 @@ async function siteRows(filter = {}) {
       key: k ? { key_id: k.key_id, prefix: k.prefix, client_name: k.client_name, client_email: k.client_email, state: keyState(k), expires_at: k.expires_at } : null,
       google: g ? { email: g.google_email || null, gsc: g.gsc_property || null, ga4: g.ga4_property || null, last_pull_at: g.last_pull_at || null } : null,
       bing: b ? { site_url: b.bing_site_url || null, last_pull_at: b.last_pull_at || null } : null,
-      scores: w ? { seo: w.seo ?? null, geo: w.geo ?? null, week: w.week } : null,
+      scores: w ? {
+        seo: w.seo ?? null, geo: w.geo ?? null, week: w.week, method: w.method || null,
+        seo_status: w.seo_status || null, geo_status: w.geo_status || null,
+        seo_value: w.seo_value ?? null, geo_value: w.geo_value ?? null,
+        seo_partial_label: w.seo_partial_label || null, geo_partial_label: w.geo_partial_label || null,
+        // Provisional (recheck.py): seo/geo are the published scores; a partial one keeps its worked out value as *_value.
+        provisional: w.provisional?.provisional ? {
+          label: w.provisional.label || null, seo: w.provisional.seo_score ?? null, geo: w.provisional.geo_score ?? null,
+          seo_status: w.provisional.seo_score_status || null, geo_status: w.provisional.geo_score_status || null,
+          seo_value: w.provisional.seo_score_value ?? null, geo_value: w.provisional.geo_score_value ?? null,
+        } : null,
+      } : null,
       last_job: j ? { type: j.type, status: j.status, at: j.at, error: j.error || null } : null,
       recommendations: rc,
       cost: bud ? { spent_usd: bud.spent_usd ?? null, cap_usd: bud.cost_cap_usd ?? null, total_usd: bud.total_spent_usd ?? null } : null,

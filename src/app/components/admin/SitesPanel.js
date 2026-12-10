@@ -308,6 +308,7 @@ function VerifyPanel({ res, siteId, onVerified, onRemove }) {
 function stageLines(d) {
   const s = d.sources, rc = d.recommend;
   const runs = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.runs || 0), 0);
+  const noAns = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.no_answer || 0), 0);
   const proposed = rc.items.filter((r) => r.status === "proposed").length;
   return [
     ["Analyze", s.crawl.status === "ok" ? "ok" : ["queued", "running"].includes(d.engine?.job?.status) ? "warn" : d.inventory.total ? "warn" : "idle",
@@ -316,7 +317,7 @@ function stageLines(d) {
         : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${kwCount(d.shortlist.keyword_set)} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
-    ["Target", runs ? "ok" : "idle", runs ? `${runs} AI answers checked.${d.target.ai_period ? ` Runs ${d.target.ai_period.label ? `for ${d.target.ai_period.label}` : "this month"}: ${d.target.ai_period.passes_done} of ${d.target.ai_period.runs_planned} done.` : ""}` : "AI answer checks start after the shortlist."],
+    ["Target", runs || noAns ? "ok" : "idle", runs || noAns ? `${runs + noAns} AI runs checked, ${runs} answered.${d.target.ai_period ? ` Runs ${d.target.ai_period.label ? `for ${d.target.ai_period.label}` : "this month"}: ${d.target.ai_period.passes_done} of ${d.target.ai_period.runs_planned} done.` : ""}` : "AI answer checks start after the shortlist."],
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
     ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${scoreText(d.measure.weeks[0], "seo")}, GEO ${scoreText(d.measure.weeks[0], "geo")} this week.` : "Starts after the first analysis."],
   ];
@@ -351,6 +352,48 @@ const bingState = (d) => (d.bing?.status || "not_connected");
 const clarityState = (d) => (d.clarity?.status || "not_connected");
 const missingConnections = (d) => [googleState(d) !== "connected", !["connected", "unavailable"].includes(gtmState(d)), bingState(d) !== "connected", clarityState(d) !== "connected"].filter(Boolean).length;
 
+// Pulls run as engine jobs (B9-01): the action answers 202 with a job id, then the card polls job_status until
+// the job is done and reloads the page. Polling uses its own fetch so the rest of the page is not disabled.
+const PULL_POLL_MS = 4000;
+const PULL_WAIT_MS = 15 * 60000;
+function usePullJob(siteId, reload) {
+  const [state, setState] = useState(null); // null | { status, job_id, msg, tone }
+  const alive = useRef(true);
+  // Set again on mount: React's development double mount runs the cleanup once before the real mount.
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const poll = useCallback(async (jobId, started, describe) => {
+    while (alive.current) {
+      await new Promise((r) => setTimeout(r, PULL_POLL_MS));
+      if (!alive.current) return;
+      let job = null;
+      try {
+        const r = await fetch("/api/plugin-sites/actions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "job_status", site_id: siteId, job_id: jobId }) });
+        const x = await r.json().catch(() => ({}));
+        if (!r.ok) { setState({ status: "error", job_id: jobId, tone: "bad", msg: x.error || "The pull could not be followed." }); return; }
+        job = x.job;
+      } catch { continue; } // a network blip: try again on the next tick
+      if (job.status === "done") { setState({ status: "done", job_id: jobId, ...describe(job.result || {}) }); reload(); return; }
+      if (job.status === "failed") { setState({ status: "failed", job_id: jobId, tone: "bad", msg: `The pull failed: ${job.error || "no reason given"}` }); reload(); return; }
+      if (Date.now() - started > PULL_WAIT_MS) {
+        setState({ status: "waiting", job_id: jobId, tone: "warn", msg: "The engine has not finished this pull yet. It stays queued and runs when the engine picks it up; refresh this page later to see the data." });
+        return;
+      }
+      setState({ status: job.status, job_id: jobId, tone: "info", msg: job.status === "running" ? "Pulling now. This card updates when it finishes." : job.attempts ? "Waiting to try again." : "Queued. Waiting for the engine to pick it up." });
+    }
+  }, [siteId, reload]);
+  const start = useCallback(async (act, payload, describe) => {
+    setState({ status: "starting", tone: "info", msg: "" });
+    try {
+      const r = await act({ site_id: siteId, ...payload });
+      if (!r.queued || !r.job_id) { setState({ status: "done", ...describe(r.pull || r) }); reload(); return; }
+      setState({ status: "queued", job_id: r.job_id, tone: "info", msg: r.already ? "A pull is already queued for this website. Following it." : "Queued. Waiting for the engine to pick it up." });
+      poll(r.job_id, Date.now(), describe);
+    } catch (e) { setState({ status: "error", tone: "bad", msg: e.message }); }
+  }, [siteId, reload, poll]);
+  const pending = !!state && ["starting", "queued", "running"].includes(state.status);
+  return { state, start, pending };
+}
+
 function BingCard({ d, siteId, act, reload, canRun }) {
   const b = d.bing || { status: "not_connected" };
   const [key, setKey] = useState("");
@@ -374,6 +417,14 @@ function BingCard({ d, siteId, act, reload, canRun }) {
   const FEAT = { ai_overview: "AI Overviews", ai_mode: "AI Mode" };
   const ga = d.csv_google_ai, ba = d.csv_bing_ai, bc = d.bing_crawl, subs = d.bing_submissions || [];
   const pullText = (r) => (r.pull?.status === "ok" ? `Bing: ${r.pull.rows} searches pulled.` : r.pull?.error || "Saved.");
+  // Result of a bing_pull job: { status, bing: {status, rows, error}, note }.
+  const jobText = (res) => {
+    if (res.status === "error" || res.status === "skipped") return { tone: res.status === "error" ? "bad" : "warn", msg: res.note || "The Bing pull did not run." };
+    const b = res.bing;
+    if (!b) return { tone: "warn", msg: res.note || "Nothing was pulled." };
+    return b.status === "ok" ? { tone: "ok", msg: `Bing: ${b.rows ?? 0} searches pulled.` } : { tone: "bad", msg: `Bing: ${b.error || "the pull failed"}` };
+  };
+  const pull = usePullJob(siteId, reload);
   const bd = d.bing_data;
   return (
     <Card className="dfs-anchor" id="setup-bing">
@@ -385,7 +436,7 @@ function BingCard({ d, siteId, act, reload, canRun }) {
       {canRun && (
         <div className="flex gap-2 flex-wrap items-end mt-4">
           {b.status === "connected" ? <>
-            <button disabled={working} onClick={() => run({ action: "bing_pull" }, pullText)} style={btn(true)}>{working ? "Pulling..." : "Pull Bing data now"}</button>
+            <button disabled={working || pull.pending} onClick={() => { setMsg(""); pull.start(act, { action: "bing_pull" }, jobText); }} style={btn(true)}>{pull.pending ? "Pulling..." : "Pull Bing data now"}</button>
             <button disabled={working} onClick={() => window.confirm("Disconnect Bing from this website? Stored Bing data stays; new pulls stop.") && run({ action: "bing_disconnect" }, () => "Bing disconnected.")} style={ghostBtn(true)}>Disconnect</button>
           </> : (
             <form className="flex gap-2 flex-wrap items-end w-full" onSubmit={(e) => { e.preventDefault(); run({ action: "bing_connect", api_key: key }, (r) => { setKey(""); return `Bing connected (${r.site_url}). ${pullText(r)}`; }); }}>
@@ -398,6 +449,7 @@ function BingCard({ d, siteId, act, reload, canRun }) {
         </div>
       )}
       <MsgLine msg={msg} />
+      {pull.state?.msg ? <Notice tone={pull.state.tone || "info"} className="mt-3">{pull.state.msg}</Notice> : null}
       {bc?.error && <Notice tone="bad" icon={AlertTriangle} className="mt-3">Bing crawl issues could not be read: {bc.error}</Notice>}
       {subs.some((x) => !x.ok) && <Notice tone="bad" icon={AlertTriangle} className="mt-3">The last URL submission to Bing failed. See Details.</Notice>}
       <div className="mt-3">
@@ -486,7 +538,17 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
     setWorking(false);
   };
   const pullText = (r) => [r.pull?.gsc && (r.pull.gsc.status === "ok" ? `Search Console: ${r.pull.gsc.rows} rows.` : r.pull.gsc.error), r.pull?.ga4 && (r.pull.ga4.status === "ok" ? `GA4: ${r.pull.ga4.rows} landing pages.` : r.pull.ga4.error)].filter(Boolean).join(" ") || "Saved.";
-  const pullErrors = g.last_pull && !msg ? [g.last_pull.gsc, g.last_pull.ga4].filter((x) => x && x.status !== "ok") : [];
+  // Result of a google_pull job: { status, gsc, ga4, gtm?, note } (the same pull, run by the engine).
+  const jobText = (res) => {
+    if (res.status === "error" || res.status === "skipped") return { tone: res.status === "error" ? "bad" : "warn", msg: res.note || "The Google pull did not run." };
+    const bad = [res.gsc, res.ga4, res.gtm].some((x) => x && x.status && x.status !== "ok");
+    const text = [res.gsc && (res.gsc.status === "ok" ? `Search Console: ${res.gsc.rows} rows.` : `Search Console: ${res.gsc.error || "the pull failed"}`),
+      res.ga4 && (res.ga4.status === "ok" ? `GA4: ${res.ga4.rows} landing pages.` : `GA4: ${res.ga4.error || "the pull failed"}`),
+      res.gtm && (res.gtm.status === "ok" ? "Tag Manager read." : `Tag Manager: ${res.gtm.error || "the read failed"}`)].filter(Boolean).join(" ");
+    return { tone: bad ? "bad" : "ok", msg: text || res.note || "Nothing was pulled." };
+  };
+  const pull = usePullJob(siteId, reload);
+  const pullErrors = g.last_pull && !msg && !pull.state?.msg ? [g.last_pull.gsc, g.last_pull.ga4].filter((x) => x && x.status !== "ok") : [];
   return (
     <Card className="dfs-anchor" id="setup-google">
       <IntegrationHead icon={Search} name="Google Search Console and GA4"
@@ -500,7 +562,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
         <div className="flex gap-2 flex-wrap mt-4">
           {g.status === "not_connected" && <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={btn(true)}>Connect Google</a>}
           {g.status === "connected" && !props && <>
-            <button disabled={working} onClick={() => run({ action: "google_pull", site_id: siteId }, pullText)} style={btn(true)}>{working ? "Pulling..." : "Pull data now"}</button>
+            <button disabled={working || pull.pending} onClick={() => { setMsg(""); pull.start(act, { action: "google_pull" }, jobText); }} style={btn(true)}>{pull.pending ? "Pulling..." : "Pull data now"}</button>
             {g.can_manage
               ? <button disabled={working || !g.gsc_property} onClick={() => run({ action: "google_sitemaps", site_id: siteId }, (r) => `Sitemap sent to Google: ${(r.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : `failed (${x.error})`}`).join(", ")}.`)} style={btn(false)}>Resubmit sitemap</button>
               : <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={btn(false)} aria-describedby={`gs-allow-${siteId}`}>Allow sitemap resubmit</a>}
@@ -529,6 +591,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
         </div>
       )}
       <MsgLine msg={msg} />
+      {pull.state?.msg ? <Notice tone={pull.state.tone || "info"} className="mt-3">{pull.state.msg}</Notice> : null}
       {pullErrors.map((x, i) => <Notice key={i} tone="bad" icon={AlertTriangle} className="mt-3">{x.error}</Notice>)}
       {g.last_sitemap_submit && !msg && (
         <div className="mt-3">
@@ -592,7 +655,9 @@ function GoogleData({ d, onSetup }) {
 }
 
 // Open recommendations of one rule family (rule ids look like "gtm.paused_tags").
-const recsOf = (d, prefix) => (d.recommend?.items || []).filter((r) => String(r.rule_id || "").startsWith(prefix));
+// Highest score gain first (GOAL-13), like the main recommendation list.
+const recsOf = (d, prefix) => (d.recommend?.items || []).filter((r) => String(r.rule_id || "").startsWith(prefix))
+  .map((r, i) => [r, recPoints(r, d.measure?.weeks?.[0])?.points ?? -1, i]).sort((a, b) => b[1] - a[1] || a[2] - b[2]).map(([r]) => r);
 function FamilyRecs({ items, title }) {
   if (!items.length) return null;
   return (
@@ -833,6 +898,21 @@ const SESSION_NAMES = { api_logged_out: "API, logged out", serp_api: "Search res
 const ERROR_NAMES = { blocked: "blocked by a bot check", no_session: "no login session", login_wall: "login wall", timeout: "timed out", collector_error: "collector error", empty: "empty answer" };
 const engName = (k) => ENGINE_NAMES[k] || (String(k).endsWith("_ui") ? `${ENGINE_NAMES[String(k).slice(0, -3)] || k} web UI` : k);
 const grey = (t) => <span style={{ color: "var(--dfs-text-muted)" }}>{t}</span>;
+// AI runs of a weekly report (RUNS-COUNT): runs = answered runs; runs_checked also counts the runs without an AI
+// answer. Newer reports store runs_answered, runs_no_answer and runs_failed; older ones only runs and runs_checked.
+function runCounts(w) {
+  if (!w) return null;
+  const answered = w.runs_answered ?? w.runs ?? null;
+  const checked = w.runs_checked ?? null;
+  const noAnswer = w.runs_no_answer ?? (checked != null && answered != null ? Math.max(0, checked - answered) : null);
+  return { checked, answered, no_answer: noAnswer, failed: w.runs_failed ?? null };
+}
+// "12 checked, 10 answered, 2 without an AI answer"; null when the report holds no run counts.
+function runsText(c) {
+  if (!c || c.answered == null) return null;
+  if (c.checked == null) return `${c.answered} answered`;
+  return `${c.checked} checked, ${c.answered} answered, ${c.no_answer ?? 0} without an AI answer${c.failed ? ` (${c.failed} of them failed to run)` : ""}`;
+}
 // Month label for a YYYY-MM or YYYY-MM-DD value ("December 2026").
 function monthLabel(m) {
   if (!m) return null;
@@ -857,8 +937,10 @@ function AiPeriodLine({ p }) {
   } else {
     text = `Runs this month: ${p.passes_done} of ${p.runs_planned} done. No more runs fit before the month ends.`;
   }
+  // Refresh passes (REF-01) are extra runs asked for this month, outside the planned runs; they count in the rates.
+  const extra = p.refresh_passes ? ` Plus ${p.refresh_passes} data refresh ${p.refresh_passes === 1 ? "pass" : "passes"}, outside the ${p.runs_planned} planned runs; their answers count in the rates.` : "";
   return (<div style={{ fontSize: 13, color: p.fallback_previous_month ? "var(--dfs-warn-fg)" : "var(--dfs-text-muted)", marginTop: 6 }}>
-    {text}{p.plan_note ? ` ${p.plan_note}` : ""}
+    {text}{extra}{p.plan_note ? ` ${p.plan_note}` : ""}
   </div>);
 }
 // "k of n runs this month" for one prompt on one engine (shown month).
@@ -924,7 +1006,7 @@ function UiChecks({ ui }) {
       : <div className="rounded-xl p-3" style={{ background: "var(--dfs-bg-sunken)", border: "1px solid var(--dfs-border)", fontSize: 13, color: "var(--dfs-text-2)" }}>
         <div style={{ fontWeight: 700, color: "var(--dfs-text)" }}>Copilot</div>
         {c.status === "no_data" ? <div style={{ color: "var(--dfs-text-muted)" }}>{c.note}</div> : <div>
-          {c.label || monthLabel(c.month_start) || "Month unknown"}{c.is_current_month ? "" : " (cached, not this month)"}: {c.runs} runs, {c.answered} answered, cited in {c.cited} of {c.answered}, named in {c.mentioned} of {c.answered}.
+          {c.label || monthLabel(c.month_start) || "Month unknown"}{c.is_current_month ? "" : " (cached, not this month)"}: {c.runs} checked, {c.answered} answered, {Math.max(0, (c.runs || 0) - (c.answered || 0))} without an AI answer, cited in {c.cited} of {c.answered}, named in {c.mentioned} of {c.answered}.
           {c.session_mode ? ` Session: ${SESSION_NAMES[c.session_mode] || c.session_mode}.` : ""}{c.proxy ? ` Proxy: ${c.proxy}.` : ""}
           {Object.keys(c.error_codes || {}).length ? <div style={{ color: "var(--dfs-bad-fg)" }}>Runs without an answer: {errs(c.error_codes)}.</div> : null}
           {c.hidden_sources ? <div style={{ color: "var(--dfs-text-muted)" }}>{c.hidden_sources} sources were hidden behind "+N" chips and could not be read.</div> : null}
@@ -968,7 +1050,7 @@ function EngineBox({ title, sub, children }) {
 }
 const smallNote = (t) => <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", marginTop: 6 }}>{t}</div>;
 const monthTag = (label, isCurrent) => (label ? `${label}${isCurrent === false ? " (cached, not this month)" : ""}` : "month unknown");
-const runsLine = (t) => (t ? `${t.runs} runs, ${t.answered} answered${t.no_answer ? ` (${t.no_answer} without an answer)` : ""}, cited in ${t.cited} of ${t.answered} (${pct(t.citation_rate) || "no data"}), named in ${t.mentioned} of ${t.answered} (${pct(t.mention_rate) || "no data"})` : "");
+const runsLine = (t) => (t ? `${t.runs} checked, ${t.answered} answered, ${t.no_answer ?? Math.max(0, t.runs - t.answered)} without an AI answer, cited in ${t.cited} of ${t.answered} (${pct(t.citation_rate) || "no data"}), named in ${t.mentioned} of ${t.answered} (${pct(t.mention_rate) || "no data"})` : "");
 const domainList = (list) => (list?.length ? list.map((x, i) => <span key={x.domain}>{i ? ", " : ""}{x.is_own ? <b>{x.domain}</b> : x.domain} {x.answers}</span>) : grey("none"));
 
 function ChatgptCard({ c }) {
@@ -1095,14 +1177,29 @@ const isPartial = (w, k) => w?.[`${k}_score`] == null && w?.[`${k}_score_status`
 const scoreText = (w, k) => (w?.[`${k}_score`] != null ? `${w[`${k}_score`]}/100` : isPartial(w, k) ? (w[`${k}_score_partial_label`] || "partial") : "no data");
 const pctText = (v) => (v == null ? null : `${Math.round(v * 100)}%`);
 
-function ScoreCard({ title, score, parts, what, w, k }) {
+// Who fixes a check or a recommendation (engine scoring.fix_by, GOAL-11 and GOAL-04).
+const FIX_BY = { plugin_auto: "The plugin applies it", approve_apply: "The plugin applies it after approval", theme: "Theme fix", manual: "By hand" };
+const fixByText = (f) => FIX_BY[f] || (f ? String(f).replace(/_/g, " ") : "not recorded");
+const THEME_FIX_NOTE = "The fix is in the theme (its templates or settings), so the plugin cannot apply it. Your developer or the theme settings make the change; it still counts in the score, so 100 stays reachable.";
+const CHECK_SCOPE = { site: "site wide", count: "counted", page: "per page" };
+const mapAnchor = (k, part) => `map-${k}-${part}`;
+// Provisional score after applied fixes (ENG-16, GOAL-15): worked out on the re-checked pages only, never the score.
+const provOf = (w, k) => (w?.provisional && w.provisional[`${k}_score_value`] != null ? w.provisional : null);
+const provAt = (p) => p?.created_at || p?.at || null;
+// " Provisional 84 after applied fixes, not the score." for the Overview tiles.
+const provNote = (w, k) => { const p = provOf(w, k); return p ? ` Provisional ${p[`${k}_score_value`]} after applied fixes (not the score).` : ""; };
+
+function ScoreCard({ title, score, parts, what, w, k, goTo }) {
   const tone = score == null ? "var(--dfs-text-muted)" : score >= 80 ? "var(--dfs-ok-fg)" : score >= 50 ? "var(--dfs-warn-fg)" : "var(--dfs-bad-fg)";
   const partial = isPartial(w, k);
-  // Path to 100 per part (QA G17): the top 2 blockers of each part, by points.
+  // Path to 100 per part (QA G17): the top 2 blockers of each part, by points. The full plan is below the cards.
   const allBlockers = w?.[`${k}_blockers`] || [];
   const byPart = Object.keys(parts || {}).map((p) => [p, allBlockers.filter((b) => b.part === p).slice(0, 2)]).filter(([, bs]) => bs.length);
   const blockers = byPart.flatMap(([, bs]) => bs);
   const cov = w?.[`${k}_coverage`];
+  const prov = provOf(w, k);
+  const plan = w?.plan_to_100?.[k] || null;
+  const hasMap = !!w?.[`${k}_checks`] && Object.keys(w[`${k}_checks`] || {}).length > 0;
   return (
     <Card variant="cream">
       <div className="flex items-center gap-2">
@@ -1110,15 +1207,35 @@ function ScoreCard({ title, score, parts, what, w, k }) {
         <div style={{ fontSize: 14, color: "var(--dfs-text-2)", fontWeight: 600 }}>{title}</div>
       </div>
       <div className="dfs-num" style={{ fontSize: 32, fontWeight: 700, color: tone, lineHeight: 1.1, marginTop: 10 }}>{score == null ? <span style={{ fontSize: 16, fontWeight: 600 }}>{partial ? `${w[`${k}_score_partial_label`] || "partial"} (${w[`${k}_score_value`]} so far)` : "No data"}</span> : <>{score}<span style={{ fontSize: 15, fontWeight: 500, color: "var(--dfs-text-muted)" }}> / 100</span></>}</div>
-      <div className="dfs-caption" style={{ margin: "4px 0 10px" }}>{what}{cov != null ? ` Covers ${pctText(cov)} of the checks.` : ""}{partial && w[`${k}_score_reason`] ? ` ${w[`${k}_score_reason`]}` : ""}</div>
-      {Object.entries(parts || {}).map(([k, v]) => (
-        <div key={k} className="flex items-center gap-2" style={{ fontSize: 13, color: "var(--dfs-text-2)", marginTop: 6 }}>
-          <span style={{ width: 128, flex: "0 0 auto" }}>{PART_NAMES[k] || k}</span>
-          <span className="flex-1 rounded-full overflow-hidden" style={{ height: 6, background: "var(--dfs-border)" }} aria-hidden="true"><span style={{ display: "block", height: 6, width: `${v ?? 0}%`, background: v == null ? "transparent" : "var(--dfs-gradient)", borderRadius: 6 }} /></span>
-          <span className="dfs-num" style={{ width: 52, textAlign: "right", color: v == null ? "var(--dfs-text-muted)" : "var(--dfs-text)", fontWeight: 600 }}>{v == null ? "no data" : `${v}`}</span>
+      {prov ? (
+        <div className="flex items-center gap-2 flex-wrap" style={{ marginTop: 6 }}>
+          <Pill tone="info">Provisional {prov[`${k}_score_value`]}{prov[`${k}_score`] == null && prov[`${k}_score_status`] === "partial" ? " (partial)" : ""}</Pill>
+          <span className="dfs-caption">{prov.label || "Provisional, after applied fixes."}{provAt(prov) ? ` Worked out ${when(provAt(prov))}.` : ""} Not the score: the weekly score above stays until the next full crawl.</span>
         </div>
-      ))}
-      {blockers.length > 0 && (
+      ) : null}
+      <div className="dfs-caption" style={{ margin: "4px 0 10px" }}>{what}{cov != null ? ` Covers ${pctText(cov)} of the checks.` : ""}{partial && w[`${k}_score_reason`] ? ` ${w[`${k}_score_reason`]}` : ""}</div>
+      {Object.entries(parts || {}).map(([p, v]) => {
+        const row = (
+          <>
+            <span style={{ width: 128, flex: "0 0 auto", textAlign: "left" }}>{PART_NAMES[p] || p}</span>
+            <span className="flex-1 rounded-full overflow-hidden" style={{ height: 6, background: "var(--dfs-border)" }} aria-hidden="true"><span style={{ display: "block", height: 6, width: `${v ?? 0}%`, background: v == null ? "transparent" : "var(--dfs-gradient)", borderRadius: 6 }} /></span>
+            <span className="dfs-num" style={{ width: 52, textAlign: "right", color: v == null ? "var(--dfs-text-muted)" : "var(--dfs-text)", fontWeight: 600 }}>{v == null ? "no data" : `${v}`}</span>
+          </>
+        );
+        // Each part opens its checks in the score component map (Analyze, GOAL-12) when the report holds them.
+        return hasMap && goTo
+          ? <button key={p} type="button" onClick={() => goTo("analyze", mapAnchor(k, p))} className="flex items-center gap-2 w-full" title={`See every ${PART_NAMES[p] || p} check`}
+              aria-label={`${PART_NAMES[p] || p}: ${v == null ? "no data" : v}. See every check of this part.`} style={{ fontSize: 13, color: "var(--dfs-text-2)", marginTop: 6, background: "none", border: 0, padding: 0, cursor: "pointer" }}>{row}</button>
+          : <div key={p} className="flex items-center gap-2" style={{ fontSize: 13, color: "var(--dfs-text-2)", marginTop: 6 }}>{row}</div>;
+      })}
+      {plan ? (
+        <div style={{ marginTop: 10, fontSize: 13, color: "var(--dfs-text-2)" }}>
+          <span style={{ fontWeight: 600 }}>Path to 100: </span>
+          {plan.steps?.length ? `${plan.steps.length} failing ${plan.steps.length === 1 ? "check" : "checks"}, ${plan.steps[0].name} first (+${plan.steps[0].points}).` : plan.current != null ? "every check that ran passes." : plan.reason || "no check could run."}
+          {plan.not_checked?.length ? ` ${plan.not_checked.length} ${plan.not_checked.length === 1 ? "check" : "checks"} did not run.` : ""}
+          {goTo ? <> <button type="button" className="dfs-link" onClick={() => goTo("overview", `plan-${k}`)}>See the plan</button></> : null}
+        </div>
+      ) : blockers.length > 0 && (
         <div style={{ marginTop: 10 }}>
           <div style={{ fontSize: 12, fontWeight: 600, color: "var(--dfs-text-muted)" }}>Path to 100</div>
           {byPart.map(([p, bs]) => (
@@ -1138,20 +1255,154 @@ function ScoreCard({ title, score, parts, what, w, k }) {
   );
 }
 
-// Results beside the scores (QA ENG-01): rankings, AI citations, mentions and share of voice, week by week.
-// They are outcomes of the work and never part of a score.
-function ResultTrends({ weeks }) {
+// Path to 100 for one score (GOAL-11, engine scoring.plan_to_100): every failing check, most points first, who
+// fixes it and the score expected once it and every step above it pass; then the checks that did not run.
+function PathTo100({ plan, k, title }) {
+  const [all, setAll] = useState(false);
+  if (!plan) return null;
+  const steps = plan.steps || [];
+  const shown = all ? steps : steps.slice(0, 10);
+  return (
+    <div className="dfs-anchor" id={`plan-${k}`} tabIndex={-1} style={{ marginTop: 12 }}>
+      <div style={{ fontWeight: 700, fontSize: 14, color: "var(--dfs-text)" }}>{title}</div>
+      <div className="dfs-caption" style={{ margin: "2px 0 6px" }}>
+        {plan.current != null ? `Now ${plan.current}. ` : `${plan.reason || "No check of this score could run."} `}
+        {plan.reachable != null ? (plan.reachable === 100 ? "Every check ran, so passing every step below reaches 100." : "Some checks did not run, so the most this report can show is 99 until they run.") : ""}
+      </div>
+      {!steps.length ? (plan.current != null ? <div className="dfs-muted">Every check that ran passes.</div> : null) : (<>
+        <Table caption={`${title}: steps`} minWidth={620} head={["#", "Check", "Part", "Points", "Who fixes it", "Score after this step"]} rows={shown.map((x, i) => (
+          <tr key={`${x.rule_id}${i}`}>
+            <td className={td}>{i + 1}</td>
+            <td className={td} style={{ maxWidth: 300 }}>{x.name || x.rule_id}{x.scope !== "site" && x.denominator ? <div className="dfs-caption">{x.failing} of {x.denominator} failing</div> : null}{x.open_recs ? <div className="dfs-caption">{x.open_recs} open {x.open_recs === 1 ? "recommendation" : "recommendations"}</div> : null}</td>
+            <td className={td}>{PART_NAMES[x.part] || x.part}</td>
+            <td className={td}><span className="dfs-num" style={{ fontWeight: 600 }}>+{x.points}</span></td>
+            <td className={td}>{x.fix_by === "theme" ? <Pill tone="warn">Theme fix</Pill> : fixByText(x.fix_by)}</td>
+            <td className={td}><span className="dfs-num">{x.expected_score ?? grey("not worked out")}</span></td>
+          </tr>
+        ))} />
+        {steps.length > 10 && <button type="button" className="dfs-link" style={{ marginTop: 4 }} onClick={() => setAll(!all)}>{all ? "Show the first 10" : `Show all ${steps.length} steps`}</button>}
+      </>)}
+      {plan.not_checked?.length > 0 && (
+        <Disclosure summary={`Checks that did not run (${plan.not_checked.length})`} className="mt-2">
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "var(--dfs-text-2)" }}>
+            {plan.not_checked.map((x, i) => <li key={`${x.rule_id}${i}`}>{x.name || x.rule_id} ({PART_NAMES[x.part] || x.part}): {x.reason || "no reason recorded"}</li>)}
+          </ul>
+          <div className="dfs-caption" style={{ marginTop: 4 }}>A check that did not run lowers the coverage and is never counted as a pass.</div>
+        </Disclosure>
+      )}
+    </div>
+  );
+}
+
+// Score component map (GOAL-12): every check of each score part, pass or fail, with the URLs and queries behind it.
+function checkResult(c) {
+  if (c.accepted) return <Pill tone="idle">Marked not applicable</Pill>;
+  if (c.not_applicable) return <span>{grey(`Not applicable: ${c.reason || "nothing to check"}`)}</span>;
+  if (!c.checked) return <span style={{ color: "var(--dfs-warn-fg)" }}>Did not run: {c.reason || "no reason recorded"}</span>;
+  if (!c.failing) return <Pill tone="ok">Pass</Pill>;
+  return <Pill tone="bad">{c.scope === "site" ? "Fail" : `Fail, ${c.failing} of ${c.denominator}`}</Pill>;
+}
+function ScoreMap({ w }) {
+  const scores = [["seo", "SEO score"], ["geo", "GEO score"]].filter(([k]) => w?.[`${k}_checks`] && Object.keys(w[`${k}_checks`]).length);
+  if (!w) return <Empty title="No score checks yet" why="The checks behind each score appear with the first weekly report." />;
+  if (!scores.length) return <Empty title="No check list in this report" why="This weekly report was worked out before the checks were stored. They appear from the next weekly report." />;
+  return (<>
+    <div className="dfs-muted dfs-prose" style={{ marginBottom: 6 }}>Every check behind each score part, from the weekly report of {date(w.week_start)}. Points are what the score gains when the check passes everywhere. Up to 5 failing URLs and 5 queries or prompts are listed per check.</div>
+    {scores.map(([k, label]) => Object.entries(w[`${k}_checks`]).map(([part, det]) => (
+      <div key={`${k}${part}`} className="dfs-anchor" id={mapAnchor(k, part)} tabIndex={-1} style={{ marginTop: 12 }}>
+        <div style={{ fontWeight: 700, fontSize: 14, color: "var(--dfs-text)" }}>{label}, {PART_NAMES[part] || part}{det?.score != null ? <span className="dfs-num" style={{ fontWeight: 600, color: "var(--dfs-text-muted)" }}> {det.score} / 100</span> : null}</div>
+        {!(det?.checks || []).length ? <div className="dfs-muted">No checks in this part.</div> : (
+          <Table caption={`${label}, ${PART_NAMES[part] || part}: checks`} minWidth={720} head={["Check", "Result", "Points", "Who fixes it", "Evidence"]} rows={det.checks.map((c) => (
+            <tr key={c.rule_id}>
+              <td className={td} style={{ maxWidth: 260 }}>{c.name || c.rule_id}<div className="dfs-caption">{CHECK_SCOPE[c.scope] || c.scope}{c.excepted ? `, ${c.excepted} marked not applicable` : ""}</div></td>
+              <td className={td} style={{ maxWidth: 260 }}>{checkResult(c)}</td>
+              <td className={td}>{c.points ? <span className="dfs-num" style={{ fontWeight: 600 }}>+{c.points}</span> : grey(c.checked ? "0" : "none")}</td>
+              <td className={td}>{c.fix_by === "theme" ? <Pill tone="warn">Theme fix</Pill> : fixByText(c.fix_by)}</td>
+              <td className={td} style={{ fontSize: 12, maxWidth: 340, wordBreak: "break-all" }}>
+                {c.evidence?.urls?.length ? c.evidence.urls.map((u) => <div key={u}>{isUrl(u) ? <a href={u} target="_blank" rel="noopener noreferrer" className="dfs-ext">{u}</a> : u}</div>) : null}
+                {c.evidence?.queries?.length ? <div style={{ wordBreak: "normal", color: "var(--dfs-text-2)" }}>Queries or prompts: {c.evidence.queries.join("; ")}</div> : null}
+                {c.evidence ? (c.evidence.finding_count > (c.evidence.urls?.length || 0) ? <div className="dfs-caption" style={{ wordBreak: "normal" }}>{c.evidence.finding_count} findings in all</div> : !c.evidence.finding_count ? grey("no finding") : null)
+                  : grey("not recorded in this report")}
+              </td>
+            </tr>
+          ))} />
+        )}
+      </div>
+    )))}
+  </>);
+}
+
+// AI crawlers in robots.txt (G10): blocking a search or user agent fails AI readiness; training agents are
+// information only and never scored; Google-Extended is a warning (it feeds Gemini grounding).
+function AiCrawlers({ w }) {
+  if (!w) return <Empty title="No crawler check yet" why="It comes with the first weekly report." />;
+  const a = w.ai_crawlers;
+  if (a === undefined) return <Empty title="Not recorded in this report" why="This weekly report was worked out before AI crawlers were recorded by purpose. They appear from the next weekly report." />;
+  if (a === null) return <Empty title="robots.txt was not read" why="The latest crawl could not read robots.txt, so nothing is said about AI crawlers. It is not counted as a pass." />;
+  const list = (x) => (x?.length ? x.join(", ") : null);
+  return (
+    <div className="dfs-card" style={{ fontSize: 13, color: "var(--dfs-text-2)", display: "flex", flexDirection: "column", gap: 6 }}>
+      <div>{a.blocked_required?.length ? <><Pill tone="bad">Blocked</Pill> Search and assistant crawlers blocked in robots.txt: {list(a.blocked_required)}. This fails the AI readiness check: those AI answers cannot use the site.</>
+        : <><Pill tone="ok">Allowed</Pill> Every AI search and assistant crawler checked may read the site.</>}</div>
+      {a.blocked_warn?.length ? <div><Pill tone="warn">Warning</Pill> Blocked: {list(a.blocked_warn)}. Google-Extended also controls Gemini grounding, so Gemini answers may not use the site. Shown as a warning, not scored.</div> : null}
+      {a.blocked_training?.length ? <div><Pill tone="idle">Information</Pill> Training crawlers blocked: {list(a.blocked_training)}. This is the site owner's choice; it does not remove the site from any AI answer and is not scored.</div> : null}
+      <div className="dfs-caption">{a.checked?.length ? `Checked in robots.txt: ${a.checked.join(", ")}.` : ""} From the weekly report of {date(w.week_start)}.</div>
+    </div>
+  );
+}
+
+// Best tracked competitor in the latest report (GOAL-02): share of voice from sov_by_engine (competitor mentions over
+// all tracked mentions, every engine) and the share of answered runs naming it (tracked_competitors). Real counts only.
+function bestCompetitor(w) {
+  if (!w) return null;
+  const rows = Object.values(w.sov_by_engine || {});
+  const total = rows.reduce((n, e) => n + (e.total_mentions || 0), 0);
+  let sov = null;
+  if (total) {
+    const by = {};
+    for (const e of rows) for (const [name, n] of Object.entries(e.competitor_mentions || {})) by[name] = (by[name] || 0) + (n || 0);
+    const top = Object.entries(by).sort((a, b) => b[1] - a[1])[0];
+    if (top && top[1] > 0) sov = { name: top[0], share: top[1] / total };
+  }
+  const answered = w.runs_answered ?? w.runs ?? 0;
+  const tc = [...(w.tracked_competitors || [])].sort((a, b) => (b.answers || 0) - (a.answers || 0))[0];
+  // tracked_competitors.answers sums the brand names matching the competitor, so two spellings in one answer count
+  // twice; a share above the answered runs would be wrong, so none is shown then.
+  const named = answered && tc && tc.answers > 0 && tc.answers <= answered ? { name: tc.competitor, share: tc.answers / answered } : null;
+  return { sov, named };
+}
+// "Vs baseline: +3.2 pts (from 10%, baseline, week of ...)" from Stage 07 deltas.vs_baseline (engine measure_targets).
+function baselineText(x) {
+  if (!x) return null;
+  if (x.change == null) return `Vs baseline: not available${x.reason_if_null ? `, ${x.reason_if_null}` : ""}.`;
+  const ch = isRate(x.metric) ? `${x.change > 0 ? "+" : ""}${Math.round(x.change * 1000) / 10} pts` : `${x.change > 0 ? "+" : ""}${round2(x.change)}`;
+  const shared = x.basis === "shared_prompts" ? ` On the ${x.prompts_shared ?? "?"} prompts shared with the baseline.` : "";
+  return `Vs baseline: ${x.change === 0 ? "no change" : ch}${x.previous != null ? ` (from ${fmtMetric(x.metric, x.previous)}${x.period_previous ? `, ${periodText(x.period_previous)}` : ""})` : ""}.${shared}`;
+}
+
+// Results beside the scores (QA ENG-01, GOAL-02): rankings, AI citations, mentions and share of voice, week by week,
+// with the change against the baseline and the best tracked competitor. They are outcomes and never part of a score.
+function ResultTrends({ weeks, stage07 }) {
   const chrono = [...weeks].reverse();
   const w = weeks[0] || null;
   if (!w) return null;
   const rk = w.results?.rankings || null;
+  const vsBase = new Map((stage07?.deltas?.vs_baseline || []).map((x) => [x.metric, x]));
+  const best = bestCompetitor(w);
+  const join = (...xs) => xs.filter(Boolean).join(" ");
+  const locs = (rk?.by_location || []).filter((x) => !x.main);
   const rows = [
     ["Keywords in the Google top 10", rk?.top10_share ?? null, chrono.map((x) => x.results?.rankings?.top10_share ?? null),
-      rk ? (rk.measured ? `${rk.top10} of ${rk.measured} measured keywords. Rank checker ${rk.sources?.rank_checker ?? 0}, Search Console ${rk.sources?.gsc ?? 0}, not measured ${rk.not_measured}.` : rk.note || "Not measured this week.") : "Not recorded in this report."],
-    ["Cited by AI", w.citation_rate ?? null, chrono.map((x) => x.citation_rate ?? null), w.ai_period?.period ? `AI runs of ${monthLabel(w.ai_period.period)}.` : null],
-    ["Named by AI", w.mention_rate ?? null, chrono.map((x) => x.mention_rate ?? null), null],
+      join(rk ? (rk.measured ? `${rk.top10} of ${rk.measured} measured keywords${rk.by_location?.length > 1 ? " in the main location" : ""}. Rank checker ${rk.sources?.rank_checker ?? 0}, Search Console ${rk.sources?.gsc ?? 0}, not measured ${rk.not_measured}.` : rk.note || "Not measured this week.") : "Not recorded in this report.",
+        locs.length ? `Other locations: ${locs.map((l) => `${l.location} ${l.measured ? `${l.top10} of ${l.measured}` : "not measured"}`).join(", ")}.` : null,
+        vsBase.get("rank_top10") ? baselineText(vsBase.get("rank_top10")).replace("Vs baseline:", "Keywords in the top 10 vs baseline:") : null)],
+    ["Cited by AI", w.citation_rate ?? null, chrono.map((x) => x.citation_rate ?? null),
+      join(w.ai_period?.period ? `AI runs of ${monthLabel(w.ai_period.period)}.` : null, baselineText(vsBase.get("citation_rate")))],
+    ["Named by AI", w.mention_rate ?? null, chrono.map((x) => x.mention_rate ?? null),
+      join(baselineText(vsBase.get("mention_rate")), best?.named ? `Best tracked competitor: ${best.named.name}, named in ${pctText(best.named.share)} of answered runs.` : null)],
     ["Share of voice", w.share_of_voice ?? null, chrono.map((x) => x.share_of_voice ?? null),
-      w.share_of_voice_all_brands != null ? `Against tracked competitors. Against every brand AI answers name: ${pctText(w.share_of_voice_all_brands)}.` : "Against tracked competitors."],
+      join(w.share_of_voice_all_brands != null ? `Against tracked competitors. Against every brand AI answers name: ${pctText(w.share_of_voice_all_brands)}.` : "Against tracked competitors.",
+        baselineText(vsBase.get("share_of_voice")), best?.sov ? `Best tracked competitor: ${best.sov.name} at ${pctText(best.sov.share)}.` : null)],
   ];
   return (
     <div className="dfs-kpis" style={{ marginTop: 12 }}>
@@ -1218,23 +1469,30 @@ function WeightsPanel({ d, siteId, act, reload, editable }) {
 }
 
 // Score breakdown (Overview): the two score cards and the week line.
-function ScoreBreakdown({ d }) {
+function ScoreBreakdown({ d, goTo }) {
   const w = d.measure.weeks[0] || null;
+  const plan = w?.plan_to_100 || null;
   return (
     <div>
       <div className="dfs-grid2">
-        <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} w={w} k="seo"
-          what={scoreMethod(w) === "outcome-1" ? "Old method: rankings were part of this score." : "How much of what can be checked and fixed for search passes."} />
-        <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} w={w} k="geo"
-          what={scoreMethod(w) === "outcome-1" ? "Old method: AI citations and mentions were part of this score." : "How ready the site is to be read and quoted by AI answers."} />
+        <ScoreCard title="SEO score" score={w?.seo_score ?? null} parts={w?.seo_parts} w={w} k="seo" goTo={goTo}
+          what={scoreMethod(w) === "outcome-1" ? "Old method: rankings were part of this score." : "The share of the search checks DoctorFizz and the plugin can check and fix that pass: technical and indexing, and on page."} />
+        <ScoreCard title="GEO score" score={w?.geo_score ?? null} parts={w?.geo_parts} w={w} k="geo" goTo={goTo}
+          what={scoreMethod(w) === "outcome-1" ? "Old method: AI citations and mentions were part of this score." : "The share of the AI checks DoctorFizz and the plugin can check and fix that pass: AI readiness, and content AI answers can quote."} />
       </div>
       {w ? <div className="dfs-muted" style={{ marginTop: 8 }}>Week of {date(w.week_start)}{w.created_at ? `, updated ${when(w.created_at)}` : ""}.
-        {scoreMethod(w) === "outcome-1" ? " This report uses the old score method. From the next weekly report both scores count only what DoctorFizz and the plugin can check and fix." : " Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings and AI citations are results, shown below, not part of the scores."}
+        {scoreMethod(w) === "outcome-1" ? " This report uses the old score method. From the next weekly report both scores count only what DoctorFizz and the plugin can check and fix." : " Both scores count only what DoctorFizz and the plugin can check and fix, so a site that passes every check reaches 100. Rankings, AI citations and mentions are results, shown below, never part of the scores."}
         {w.pages_scored != null ? ` Scored on ${w.pages_scored}${w.pages_discovered ? ` of ${w.pages_discovered}` : ""} pages${w.pages_sampled ? " (a different slice is checked each week)" : ""}.` : ""}
         {w.accepted_exceptions?.length ? ` ${w.accepted_exceptions.length} ${w.accepted_exceptions.length === 1 ? "finding is" : "findings are"} marked not applicable and left out.` : ""}
         {w.missing?.length ? ` Not in this report: ${w.missing.join(", ")}.` : ""}{w.ruleset_version ? ` Ruleset ${w.ruleset_version}.` : ""}</div>
         : <div className="mt-3"><Empty title="No scores yet" why="Scores are worked out after the first analysis. They update every week on their own." /></div>}
-      {w ? <><H>Results</H><ResultTrends weeks={d.measure.weeks} /></> : null}
+      {plan && (plan.seo || plan.geo) ? <>
+        <H id="ov-plan">Path to 100</H>
+        <div className="dfs-muted dfs-prose">Every failing check, most points first, who fixes it and the score expected once that step and the ones above it pass. Theme fixes count in the score like any other check; the plugin cannot make them.</div>
+        <PathTo100 plan={plan.seo} k="seo" title="SEO score" />
+        <PathTo100 plan={plan.geo} k="geo" title="GEO score" />
+      </> : null}
+      {w ? <><H>Results</H><ResultTrends weeks={d.measure.weeks} stage07={d.measure.stage07} /></> : null}
     </div>
   );
 }
@@ -1262,7 +1520,7 @@ function AiAnswersBlock({ d }) {
         <td className={td}>{e.runs ? `${e.cited} of ${e.runs}` : <span style={{ color: "var(--dfs-text-muted)" }}>no runs</span>}</td>
         <td className={td}>{e.runs ? `${e.mentioned} of ${e.runs}` : <span style={{ color: "var(--dfs-text-muted)" }}>no runs</span>}</td></tr>);
     })} /></div>
-    {w && <div className="dfs-muted" style={{ marginTop: 6 }}>Citation rate {pct(w.citation_rate)}, mention rate {pct(w.mention_rate)}, share of voice {pct(w.share_of_voice)}.{w.runs_per_prompt_max ? ` Up to ${w.runs_per_prompt_max} runs per prompt per engine ${w.ai_period ? `in ${w.ai_period.period ? monthLabel(w.ai_period.period) : "the month"}` : "in this report"}.` : ""}{w.brand_extraction_failed_runs ? ` Brand extraction failed on ${w.brand_extraction_failed_runs} answers.` : ""}</div>}
+    {w && <div className="dfs-muted" style={{ marginTop: 6 }}>{runsText(runCounts(w)) ? `AI runs in the latest weekly report: ${runsText(runCounts(w))}. ` : ""}Citation rate {pct(w.citation_rate) || "no data"}, mention rate {pct(w.mention_rate) || "no data"}, share of voice {pct(w.share_of_voice) || "no data"} (rates count answered runs only).{w.runs_per_prompt_max ? ` Up to ${w.runs_per_prompt_max} runs per prompt per engine ${w.ai_period ? `in ${w.ai_period.period ? monthLabel(w.ai_period.period) : "the month"}` : "in this report"}.` : ""}{w.brand_extraction_failed_runs ? ` Brand extraction failed on ${w.brand_extraction_failed_runs} answers.` : ""}</div>}
 
     {t.prompt_rates?.length > 0 && (<>
       <H>Prompt by prompt</H>
@@ -1309,10 +1567,11 @@ function AnswerLog({ d }) {
 function WeeklyTable({ weeks, note }) {
   if (!weeks.length) return <Empty title="No weekly reports yet" why={note} />;
   return (
-    <><Table caption="Week by week" head={["Week", "SEO", "GEO", "Top 10", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"]} rows={weeks.map((x, i) => (
+    <><Table caption="Week by week" head={["Week", "SEO", "GEO", "Top 10", "AI runs", "Cited", "Named", "Share of voice", "Avg rank", "Clicks", "AI visits"]} rows={weeks.map((x, i) => (
       <tr key={i}><td className={td}>{date(x.week_start)}{scoreMethod(x) === "outcome-1" ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>old score method</div> : null}</td>
         <td className={td}>{x.seo_score ?? (isPartial(x, "seo") ? "partial" : "")}</td><td className={td}>{x.geo_score ?? (isPartial(x, "geo") ? "partial" : "")}</td>
         <td className={td}>{pct(x.results?.rankings?.top10_share)}</td>
+        <td className={td} style={{ fontSize: 13, minWidth: 150 }}>{runsText(runCounts(x)) || ""}</td>
         <td className={td}>{pct(x.citation_rate)}</td><td className={td}>{pct(x.mention_rate)}</td><td className={td}>{pct(x.share_of_voice)}</td>
         <td className={td}>{x.avg_rank ?? ""}</td><td className={td}>{x.gsc_clicks ?? ""}</td><td className={td}>{x.ai_referral_sessions ?? ""}</td></tr>
     ))} />
@@ -1464,7 +1723,8 @@ function DeltasTable({ deltas }) {
       const a = byLast.get(m), b = base.get(m), cur = a || b;
       return (
         <tr key={m}>
-          <td className={td}>{metricName(m)}<div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>{cur?.cadence === "monthly" ? "monthly (paid AI runs)" : "weekly (free data)"}</div></td>
+          <td className={td}>{metricName(m)}<div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>{cur?.cadence === "monthly" ? "monthly (paid AI runs)" : "weekly (free data)"}</div>
+            {b?.basis === "shared_prompts" ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>vs baseline on the {b.prompts_shared ?? "?"} prompts shared with it{b.prompts_shared_measured != null ? ` (${b.prompts_shared_measured} answered this month)` : ""}{b.all_prompts_value != null ? `; all prompts now ${fmtMetric(m, b.all_prompts_value)}` : ""}</div> : null}</td>
           <td className={td}>{fmtMetric(m, cur?.current) != null ? <span className="dfs-num" style={{ fontSize: 24, lineHeight: "28px", fontWeight: 600, color: "var(--dfs-text)" }}>{fmtMetric(m, cur?.current)}</span> : grey("no data")}{cur?.period_current ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>{periodText(cur.period_current)}</div> : null}</td>
           <td className={td} style={{ maxWidth: 300 }}><DeltaCell x={a} /></td>
           <td className={td} style={{ maxWidth: 300 }}><DeltaCell x={b} /></td>
@@ -1551,7 +1811,7 @@ function TargetMetricsTable({ rows, note }) {
         <option value="all">Keywords and prompts ({rows.length})</option><option value="keyword">Keywords only</option><option value="prompt">Prompts only</option>
       </select>
     </div>
-    <Table head={["Keyword or prompt", "Target page", "Cited by AI (month)", "Named by AI (month)", "Rank", "Bing rank (monthly)", "Search Console", "AI referral sessions", "CTR vs last week", "Vs baseline"]} rows={shown.map((x) => (
+    <Table head={["Keyword or prompt", "Target page", "Cited by AI (month)", "Named by AI (month)", "Rank", "Bing rank (monthly)", "Search Console", "AI referral sessions", "GA4 key events", "CTR vs last week", "Vs baseline"]} rows={shown.map((x) => (
       <tr key={x.id}>
         <td className={td} style={{ maxWidth: 280 }}><div style={{ fontSize: 12, color: "var(--dfs-text-muted)", textTransform: "uppercase", letterSpacing: 0.3 }}>{x.kind === "prompt" ? "Prompt" : "Keyword"}{x.location ? `, ${x.location}` : ""}</div>{x.text || x.key}</td>
         <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{x.target_url ? <a href={x.target_url} target="_blank" rel="noopener noreferrer" style={{ color: "var(--dfs-text)" }}>{x.target_url}</a> : <span style={{ color: "var(--dfs-warn-fg)" }}>No page yet</span>}</td>
@@ -1561,6 +1821,7 @@ function TargetMetricsTable({ rows, note }) {
         <td className={td}>{x.bing_rank ? (x.bing_rank.error ? grey(`No rank: ${x.bing_rank.error}`) : x.bing_rank.rank != null ? <><b>#{x.bing_rank.rank}</b><div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>{periodText(x.bing_rank.month)}</div></> : grey("not found")) : why(x, "bing_rank")}</td>
         <td className={td} style={{ fontSize: 13 }}>{x.gsc ? <>{x.gsc.clicks ?? 0} clicks, {x.gsc.impressions ?? 0} impr.<div>CTR {fmtMetric("gsc_ctr", x.gsc.ctr) ?? "no data"}, position {x.gsc.position != null ? round2(x.gsc.position) : "no data"}{x.gsc.bucket ? ` (bucket ${x.gsc.bucket})` : ""}</div></> : why(x, "gsc")}</td>
         <td className={td}>{x.ai_referral_sessions != null ? x.ai_referral_sessions : why(x, "ai_referral_sessions")}</td>
+        <td className={td}>{x.key_events != null ? x.key_events : x.key_events === undefined && !x.reasons_if_null?.key_events ? grey("not recorded in this report") : why(x, "key_events")}</td>
         <td className={td} style={{ maxWidth: 220 }}><DeltaCell x={x.ctr_vs_last_week} small /></td>
         <td className={td} style={{ minWidth: 240, maxWidth: 340 }}>{(x.deltas_vs_baseline || []).map((dl) => (
           <div key={dl.metric} style={{ fontSize: 12 }}><span style={{ color: "var(--dfs-text-muted)" }}>{metricName(dl.metric)}: </span><DeltaCell x={dl} small /></div>
@@ -1739,9 +2000,78 @@ function SuggestionCard({ s, siteId, act, reload, canEdit, applyAt, autoFeedback
   );
 }
 
+// Rankings per location (PDF-14): the shortlist's top 10 count for every location of the keyword set.
+function RankingsByLocation({ w }) {
+  const rk = w?.results?.rankings;
+  if (!w || !rk) return <Empty title="No rankings in this report" why="Rankings are recorded with the weekly report once the shortlist exists." />;
+  if (!Array.isArray(rk.by_location)) return <Empty title="Not recorded by location in this report" why="This weekly report was worked out before rankings were split by location. They appear from the next weekly report." />;
+  if (!rk.by_location.length) return <Empty title="No locations yet" why={rk.note || "The keyword shortlist has no location yet."} />;
+  return (<>
+    <Table caption="Rankings by location" minWidth={560} head={["Location", "Keywords", "Measured", "In the Google top 10", "Sources", "Note"]} rows={rk.by_location.map((l) => (
+      <tr key={l.location || "main"}>
+        <td className={td} style={{ fontWeight: 600 }}>{l.location || "Main location"}{l.main ? <div className="dfs-caption">main location</div> : null}</td>
+        <td className={td}>{l.total ?? 0}</td>
+        <td className={td}>{l.measured ?? 0}{l.not_measured ? <div className="dfs-caption">{l.not_measured} not measured</div> : null}</td>
+        <td className={td}>{l.measured ? <>{l.top10} of {l.measured} <span style={{ color: "var(--dfs-text-muted)" }}>({pctText(l.top10_share) || "no data"})</span></> : grey("not measured")}</td>
+        <td className={td} style={{ fontSize: 12 }}>Rank checker {l.sources?.rank_checker ?? 0}{l.main ? `, Search Console ${l.sources?.gsc ?? 0}` : ""}</td>
+        <td className={td} style={{ fontSize: 12, color: "var(--dfs-text-muted)", maxWidth: 280 }}>{l.note || ""}</td>
+      </tr>
+    ))} />
+    <div className="dfs-caption" style={{ marginTop: 4 }}>Rankings are a result, never part of a score. Search Console is site wide, so only the main location can use its positions; other locations count rank checker results only.</div>
+  </>);
+}
+
+// AI report CSV uploads used by the weekly report (PDF-18, results.ai_search_reports): Search Console generative AI
+// report and Bing AI Performance, with the upload date. Results only, never part of a score.
+const AI_FEATURES = { ai_overview: "AI Overviews", ai_mode: "AI Mode" };
+function AiSearchReports({ w }) {
+  const r = w?.results?.ai_search_reports;
+  if (!w) return <Empty title="No weekly report yet" why="AI report uploads are read with the weekly report." />;
+  if (r === undefined) return <Empty title="Not recorded in this report" why="This weekly report was worked out before AI report uploads were read. They appear from the next weekly report. Upload them in Setup, Bing Webmaster Tools, Details." />;
+  const num = (v) => (v == null ? "not in file" : Number(v).toLocaleString());
+  const rows = [["google_ai", "Search Console generative AI report"], ["bing_ai", "Bing AI Performance"]];
+  return (<>
+    <Table caption="AI report uploads" minWidth={560} head={["Report", "Uploaded", "Totals", "Rows"]} rows={rows.map(([k, label]) => {
+      const x = r?.[k];
+      return (
+        <tr key={k}>
+          <td className={td} style={{ fontWeight: 600 }}>{label}</td>
+          <td className={td}>{x?.uploaded_at ? date(x.uploaded_at) : grey("not used")}</td>
+          <td className={td} style={{ fontSize: 13 }}>{!x ? grey("no recent upload") : k === "google_ai"
+            ? <>{num(x.totals?.impressions)} impressions, {num(x.totals?.clicks)} clicks{x.by_feature ? <div className="dfs-caption">{Object.entries(x.by_feature).map(([f, v]) => `${AI_FEATURES[f] || f}: ${num(v?.impressions)} impressions, ${num(v?.clicks)} clicks`).join("; ")}</div> : null}</>
+            : <>{num(x.totals?.citations)} citations{x.totals?.impressions != null ? `, ${num(x.totals.impressions)} impressions` : ""}{x.totals?.clicks != null ? `, ${num(x.totals.clicks)} clicks` : ""}</>}</td>
+          <td className={td}>{x ? (x.rows_count ?? grey("not recorded")) : ""}{x?.kind ? <div className="dfs-caption">{x.kind}</div> : null}</td>
+        </tr>
+      );
+    })} />
+    {r?.note ? <div className="dfs-caption" style={{ marginTop: 4 }}>{r.note}</div> : null}
+  </>);
+}
+
+// Auto feedback (PDF-05): admin switch for applying last month's shortlist suggestion at the start of the month
+// even without a decision (ve_site_settings.auto_feedback, read by the engine's measure_feedback).
+function AutoFeedbackToggle({ on, siteId, act, reload }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const flip = async () => {
+    const next = !on;
+    if (!window.confirm(next ? "Switch auto feedback on? Each month's shortlist suggestion is then applied at the start of the next month even if nobody accepts it." : "Switch auto feedback off? Suggestions then wait for a decision.")) return;
+    setBusy(true); setErr("");
+    try { await act({ action: "feedback_auto", site_id: siteId, on: next }); reload(); } catch (e) { setErr(e.message); }
+    setBusy(false);
+  };
+  return (
+    <div className="flex items-center gap-3 flex-wrap" style={{ marginTop: 8 }}>
+      <button type="button" role="switch" aria-checked={!!on} onClick={flip} disabled={busy} style={btn(!on, "sm")}>{busy ? "Saving..." : on ? "Switch auto feedback off" : "Switch auto feedback on"}</button>
+      <span className="dfs-caption">Admin only. Auto feedback is {on ? "on" : "off"} for this website. The change is written to the activity log.</span>
+      {err && <span role="alert" style={{ fontSize: 13, color: "var(--dfs-bad-fg)" }}>{err}</span>}
+    </div>
+  );
+}
+
 // 05 Measure: trend (chart + week by week), what changed, CTR by position, per target, timeline, verdicts, suggestions.
 const hasSuggestion = (d) => !!d.measure?.stage07?.suggestions?.some((x) => x.status === "suggested" && ((x.add_keywords || []).length || (x.drop_prompts || []).length));
-function MeasureTab({ d, siteId, act, reload }) {
+function MeasureTab({ d, siteId, act, reload, isAdmin }) {
   const m = d.measure?.stage07 || null;
   const canEdit = d.key_state === "active";
   return (
@@ -1763,6 +2093,12 @@ function MeasureTab({ d, siteId, act, reload }) {
         <H id="measure-target">Per target</H>
         <TargetMetricsTable rows={m.target_metrics} note={m.target_metrics_note} />
 
+        <H id="measure-locations">Rankings by location</H>
+        <RankingsByLocation w={d.measure.weeks[0] || null} />
+
+        <H id="measure-aireports">AI report uploads</H>
+        <AiSearchReports w={d.measure.weeks[0] || null} />
+
         <H id="measure-timeline">Timeline</H>
         {m.timeline?.length ? <TimelineList events={m.timeline} /> : <Empty title="No timeline yet" why="Weekly reports, AI passes, applied changes and baselines appear here as they happen." />}
 
@@ -1771,6 +2107,7 @@ function MeasureTab({ d, siteId, act, reload }) {
 
         <H id="measure-suggestions">Shortlist suggestions</H>
         <div className="dfs-muted dfs-prose">From a full month of AI runs (prompts no engine answered with a brand or source) and Search Console (queries with real impressions not in the keyword set). Nothing changes until you accept. Auto feedback is {m.auto_feedback ? "on: suggestions are applied at the start of next month even without a decision" : "off"}.</div>
+        {isAdmin && <AutoFeedbackToggle on={!!m.auto_feedback} siteId={siteId} act={act} reload={reload} />}
         {!m.suggestions?.length ? <div className="mt-2"><Empty title="No suggestions yet" why="They are written with the weekly report." /></div>
           : m.suggestions.map((s) => <SuggestionCard key={s.id} s={s} siteId={siteId} act={act} reload={reload} canEdit={canEdit} applyAt={m.suggestions_apply_at} autoFeedback={m.auto_feedback} />)}
       </>}
@@ -1986,6 +2323,16 @@ function AnalysisTab({ d, busy, onRun, canRun, onGo, onSetup, pages }) {
               : <Empty title="No issues found" why="Every page passed the checks in this ruleset." />}
           </>
         )}
+      </div>
+
+      <div>
+        <H id="analyze-scoremap">Checks behind the scores</H>
+        <ScoreMap w={d.measure?.weeks?.[0] || null} />
+      </div>
+
+      <div>
+        <H id="analyze-aibots">AI crawlers in robots.txt</H>
+        <AiCrawlers w={d.measure?.weeks?.[0] || null} />
       </div>
 
       <div>
@@ -2371,6 +2718,9 @@ function NeedsYou({ d, goTo }) {
   if (gtm === "choose_container") items.push([Link2, "Setup", "Tag Manager is allowed. Choose this website's container.", "Choose", () => goTo("setup", "setup-gtm")]);
   if (hasSuggestion(d)) items.push([Clock3, "05 Measure", "A shortlist suggestion is waiting for your decision.", "Decide", () => goTo("measure", "measure-suggestions")]);
   if (toIndex) items.push([Clock3, "04 Recommend", `${toIndex} ${toIndex === 1 ? "page" : "pages"} to request indexing for in Search Console.`, "Open", () => goTo("recommend", "rec-after")]);
+  if (d.plugin_update?.update_required) items.push([AlertTriangle, "Plugin", d.plugin_update.note, null, null]);
+  if (d.limits?.claude?.capped) items.push([AlertTriangle, "Monthly spend", d.limits.claude.note || "This month's Claude limit is reached.", "Open", () => goTo("setup", "setup-spend")]);
+  if (d.limits?.capped) items.push([AlertTriangle, "Monthly spend", d.limits.note || "This month's DataForSEO limit is reached.", "Open", () => goTo("setup", "setup-spend")]);
   if (left != null && left >= 0 && left <= ACCESS_SOON_DAYS) items.push([AlertTriangle, "Access", `Access for this website ends on ${date(d.key.expires_at)}.`, null, null]);
   return (
     <Card variant="flush">
@@ -2410,16 +2760,16 @@ function OverviewSection({ d, goTo }) {
     <div className="dfs-stack">
       <div className="dfs-kpis">
         <KpiTile icon={Gauge} label="SEO score" value={w?.seo_score ?? (isPartial(w, "seo") ? "Partial" : null)} unit={w?.seo_score != null ? " / 100" : undefined}
-          caption={w ? (isPartial(w, "seo") ? `${w.seo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`) : d.measure.note || "Worked out after the first analysis."}
+          caption={w ? `${isPartial(w, "seo") ? `${w.seo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`}.${provNote(w, "seo")} Checks you can fix, not rankings.` : d.measure.note || "Worked out after the first analysis."}
           spark={<Sparkline points={sameMethod.map((x) => x.seo_score)} color="#1F2121" />} />
         <KpiTile icon={Sparkles} label="GEO score" value={w?.geo_score ?? (isPartial(w, "geo") ? "Partial" : null)} unit={w?.geo_score != null ? " / 100" : undefined}
-          caption={w ? (isPartial(w, "geo") ? `${w.geo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`) : d.measure.note || "Worked out after the first analysis."}
+          caption={w ? `${isPartial(w, "geo") ? `${w.geo_score_partial_label || "partial"}, week of ${date(w.week_start)}` : `Week of ${date(w.week_start)}`}.${provNote(w, "geo")} Checks you can fix, not AI citations.` : d.measure.note || "Worked out after the first analysis."}
           spark={<Sparkline points={sameMethod.map((x) => x.geo_score)} />} />
         <KpiTile icon={Clock3} label="Waiting for approval" value={d.recommend.items.length ? proposed : null}
           caption={d.recommend.items.length ? `${d.recommend.items.length} recommendations in total` : d.recommend.note || "No recommendations yet."}
           onClick={() => goTo("recommend", "rec-list")} ariaLabel={`Waiting for approval: ${d.recommend.items.length ? proposed : "no data"}. Open recommendations.`} />
         <KpiTile icon={Bot} label="Cited by AI" value={runs ? `${cited} of ${runs}` : null}
-          caption={runs ? `Answers that linked the site. ${apLabel || ""}` : "AI answer checks start after the shortlist."} />
+          caption={runs ? `Answers that linked the site. ${apLabel ? `${apLabel}. ` : ""}A result, not part of the GEO score.` : "AI answer checks start after the shortlist."} />
         <KpiTile icon={Search} label="Search Console clicks" value={gsc?.totals?.clicks ?? null}
           caption={gsc ? gsc.window : gConnected ? "No Search Console pull yet." : "Not connected. Connect in Setup."}
           onClick={gsc ? undefined : () => goTo("setup", "setup-google")} ariaLabel={gsc ? undefined : "Search Console clicks: not connected. Open Setup to connect Google."} />
@@ -2432,7 +2782,7 @@ function OverviewSection({ d, goTo }) {
 
       <div>
         <H id="ov-scores">Score breakdown</H>
-        <ScoreBreakdown d={d} />
+        <ScoreBreakdown d={d} goTo={goTo} />
       </div>
 
       {w ? <div><H id="ov-summary">Written summary</H><SummaryBlock d={d} /></div> : null}
@@ -2472,20 +2822,48 @@ function EngineBaseline({ d }) {
 
 const REC_STATUS = { proposed: ["warn", "Waiting"], approved: ["ok", "Approved"], applied: ["ok", "Applied"], verified: ["ok", "Applied and verified"],
   applied_not_fixed: ["warn", "Applied, still failing"], rejected: ["idle", "Rejected"], not_applicable: ["idle", "Not applicable"] };
-// Score points one fix of this rec gains (QA G17), from the latest weekly report's blockers.
+// Every check row of the latest weekly report by rule id ({...row, score, part}); cached per report.
+const _checkIdx = new WeakMap();
+function checkIndex(w) {
+  if (!w) return new Map();
+  if (_checkIdx.has(w)) return _checkIdx.get(w);
+  const m = new Map();
+  for (const k of ["seo", "geo"]) for (const [part, det] of Object.entries(w[`${k}_checks`] || {})) for (const c of det?.checks || []) m.set(c.rule_id, { ...c, score: k, part });
+  _checkIdx.set(w, m);
+  return m;
+}
+const hasChecks = (w) => checkIndex(w).size > 0;
+// Score points one fix of this rec gains (QA G17, GOAL-13): the check's points shared over its failing pages,
+// else the latest weekly report's blockers (older reports).
 function recPoints(r, w) {
   if (!w || !r?.rule_id) return null;
+  const c = checkIndex(w).get(r.rule_id);
+  if (c && c.checked && c.points > 0) return { score: c.score.toUpperCase(), part: c.part, points: Math.round((c.points / Math.max(1, c.failing || 1)) * 100) / 100 };
   for (const k of ["seo", "geo"]) {
     const b = (w[`${k}_blockers`] || []).find((x) => x.rule_id === r.rule_id);
-    if (b) return { score: k.toUpperCase(), points: b.points_per_fix };
+    if (b) return { score: k.toUpperCase(), part: b.part, points: b.points_per_fix };
   }
   return null;
 }
+// Why a rec moves no score (GOAL-13): its rule is not scored, or no check of the latest report counts it. null when it
+// does count, or when the report holds no check list (older reports: nothing is claimed).
+function recNoScore(r, w) {
+  if (!r?.rule_id || !hasChecks(w)) return null;
+  const c = checkIndex(w).get(r.rule_id);
+  if (c) return null;
+  const why = (w.not_scored || {})[r.family] || (w.not_scored || {})[r.rule_family];
+  return why || "No check of the SEO or GEO score counts this rule.";
+}
+// Who fixes a rec: the check row's fix_by (theme, plugin, by hand), else what the rec itself carries.
+const recFixBy = (r, w) => checkIndex(w).get(r?.rule_id)?.fix_by || r?.fix_by || null;
 function RecRow({ r, d, busy, decide }) {
   const x = recRefs(r);
   const [tone, word] = REC_STATUS[r.status] || ["idle", r.status];
-  const pts = recPoints(r, d.measure?.weeks?.[0]);
-  const applyMode = d.capabilities?.apply === false ? "Fixed by hand" : r.apply ? "The plugin applies it after approval" : "Fixed by hand";
+  const lw = d.measure?.weeks?.[0];
+  const pts = recPoints(r, lw);
+  const noScore = recNoScore(r, lw);
+  const theme = recFixBy(r, lw) === "theme";
+  const applyMode = theme ? "Theme fix" : d.capabilities?.apply === false ? "Fixed by hand" : r.apply ? "The plugin applies it after approval" : "Fixed by hand";
   const canDecide = (r.status === "proposed" || r.status === "applied_not_fixed") && d.live && d.key_state === "active" && d.capabilities?.apply !== false;
   const metrics = r.evidence?.metrics ? Object.entries(r.evidence.metrics).filter(([, v]) => v != null && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${evVal(v)}`).join(", ") : "";
   const lbl = { fontSize: 12, fontWeight: 600, color: "var(--dfs-text-muted)", marginBottom: 2 };
@@ -2498,6 +2876,8 @@ function RecRow({ r, d, busy, decide }) {
           <div className="dfs-muted flex items-center gap-2 flex-wrap" style={{ marginTop: 4, wordBreak: "break-all" }}>
             {r.url ? <a href={r.url} target="_blank" rel="noopener noreferrer" className="dfs-ext">{r.url}</a> : <span style={{ color: "var(--dfs-warn-fg)" }}>No page yet: create one</span>}
             {r.citation_gap && <Pill tone="warn">Citation gap</Pill>}
+            {theme && <Pill tone="warn">Theme fix</Pill>}
+            {noScore && <Pill tone="idle">Does not change a score</Pill>}
           </div>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
@@ -2509,7 +2889,8 @@ function RecRow({ r, d, busy, decide }) {
           </>}
         </div>
       </div>
-      <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>{pts ? `+${pts.points} ${pts.score} points when fixed. ` : ""}{applyMode}.</div>
+      <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>{pts ? `+${pts.points} ${pts.score} points when fixed${pts.part ? ` (${PART_NAMES[pts.part] || pts.part})` : ""}. ` : ""}{noScore ? `Does not change a score: ${noScore} ` : ""}{applyMode}.</div>
+      {theme && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{THEME_FIX_NOTE}</div>}
       {r.decided_by && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>Decided by {String(r.decided_by).replace(/^(app|wordpress):/, "")}{r.exception?.reason ? `. Reason: ${r.exception.reason} (left out of the score while the evidence stays the same)` : ""}</div>}
       {r.reraised_note && (r.status === "proposed" || r.status === "applied_not_fixed") && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{r.reraised_note}</div>}
       <div style={{ marginTop: 8, paddingLeft: 40 }}>
@@ -2632,6 +3013,25 @@ function RefreshDataButton({ rf, siteId, act, reload, canRun, onError }) {
   );
 }
 
+// Monthly spend against the limits (admin only; limits is not sent to clients): DataForSEO and Claude (ENG-07).
+// Spent is the sum of real charges in the cost ledger this month, never an estimate.
+function SpendLimits({ l }) {
+  if (!l) return null;
+  const c = l.claude;
+  const money2 = (n) => (n == null ? null : money(n));
+  return (<>
+    <div className="dfs-kpis">
+      <KpiTile icon={Search} label="DataForSEO this month" value={l.cost_cap_usd != null && l.spent_usd != null ? `${money2(l.spent_usd)} of ${money2(l.cost_cap_usd)}` : null}
+        caption={l.capped ? "Limit reached: paid keyword, ranking and AI answer checks are paused until next month." : `Limit for this website${l.cap_is_default ? " (default)" : ""}${l.month ? `, ${monthLabel(l.month)}` : ""}.`} />
+      <KpiTile icon={Sparkles} label="Claude this month" value={c ? `${money2(c.spent_usd)} of ${money2(c.cap_usd)}` : null}
+        caption={!c ? "The Claude spend could not be read from the cost ledger."
+          : `${c.capped ? "Limit reached: suggested text and written summaries are paused until next month. " : `Limit for this website${c.cap_is_default ? " (default)" : ""}. `}${c.global ? `All websites together: ${money2(c.global.spent_usd)} of ${money2(c.global.cap_usd)}${c.global.cap_is_default ? " (default)" : ""}${c.global.capped ? ", reached" : ""}.` : "The total of all websites could not be read."}`} />
+    </div>
+    {l.note && <Notice tone="warn" icon={AlertTriangle} className="mt-3">{l.note}</Notice>}
+    {c?.note && <Notice tone="warn" icon={AlertTriangle} className="mt-3">{c.note}</Notice>}
+  </>);
+}
+
 // Admin control: the allowance, what each option costs, the limits, last and next refresh, and the history.
 function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
   const [saving, setSaving] = useState(null);
@@ -2697,6 +3097,7 @@ function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
       <dl className="flex flex-wrap gap-x-8 gap-y-3" style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--dfs-border)" }}>
         <div><dt className="dfs-caption">DataForSEO this month</dt><dd className="dfs-num" style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{b.dataforseo ? `${money(b.dataforseo.spent)} of ${money(b.dataforseo.cap)}` : "No data"}</dd></div>
         <div><dt className="dfs-caption">Claude this month</dt><dd className="dfs-num" style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{b.anthropic ? `${money(b.anthropic.spent)} of ${money(b.anthropic.cap)}` : "No data"}</dd></div>
+        <div><dt className="dfs-caption">Claude, all websites together</dt><dd className="dfs-num" style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{b.anthropic_global ? `${money(b.anthropic_global.spent)} of ${money(b.anthropic_global.cap)}` : "No data"}</dd></div>
         <div><dt className="dfs-caption">Data from</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{rf.data_from ? date(rf.data_from) : "not pulled yet"}</dd></div>
         <div><dt className="dfs-caption">Last refresh</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{rf.last_refresh_at ? `${when(rf.last_refresh_at)}${rf.last_refresh_role ? `, by the ${rf.last_refresh_role}` : ""}` : "none yet"}</dd></div>
         <div><dt className="dfs-caption">Next automatic refresh</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{date(rf.next_auto_at)}</dd></div>
@@ -2888,12 +3289,12 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
   ));
 
   const subnav = {
-    analyze: [["analyze-run", "Run analysis"], ["analyze-crawl", "What the crawl found"], ["analyze-google", "Search Console and GA4"], ...(d.analyze.index_status?.length || d.analyze.index_summary ? [["analyze-index", "Index status"]] : []), ...(d.analyze.sitemaps ? [["analyze-sitemaps", "Sitemaps"]] : []), ["analyze-keywords", "Ranked keywords"], ["analyze-clarity", "Visitor behaviour"], ...(byUrl ? [] : [["analyze-pages", `Pages${inv.total != null ? ` (${inv.total})` : ""}`]])],
+    analyze: [["analyze-run", "Run analysis"], ["analyze-crawl", "What the crawl found"], ["analyze-scoremap", "Checks behind the scores"], ["analyze-aibots", "AI crawlers"], ["analyze-google", "Search Console and GA4"], ...(d.analyze.index_status?.length || d.analyze.index_summary ? [["analyze-index", "Index status"]] : []), ...(d.analyze.sitemaps ? [["analyze-sitemaps", "Sitemaps"]] : []), ["analyze-keywords", "Ranked keywords"], ["analyze-clarity", "Visitor behaviour"], ...(byUrl ? [] : [["analyze-pages", `Pages${inv.total != null ? ` (${inv.total})` : ""}`]])],
     shortlist: [["shortlist-keywords", `Keyword shortlist${d.shortlist.keyword_set ? ` (${kwCount(d.shortlist.keyword_set)})` : ""}`], ["shortlist-weights", "Scoring weights"], ["shortlist-prompts", `Prompt set (${d.shortlist.prompts.length})`]],
     target: [["target-baseline", "Baseline"], ["target-pages", `Target pages${d.target.map?.length ? ` (${d.target.map.length})` : ""}`], ...(d.target.ranks?.length || d.target.ranks_note ? [["target-ranks", "Rank checker"]] : []), ["target-ai", "AI answers"], ["target-sov", "Share of voice"], ["target-engines", "Engines"], ["target-spot", "Spot checks"], ["target-log", "Answer log"]],
     recommend: [["rec-list", `Recommendations (${d.recommend.items.length})`], ["rec-pages", "Page summaries"], ...(d.after_apply && (d.after_apply.indexing?.length || d.after_apply.sitemap) ? [["rec-after", "After apply"]] : []), ["rec-changes", `Change log (${d.changes.length})`]],
-    measure: d.measure?.stage07 ? [["measure-trend", "Trend"], ["measure-changed", "What changed"], ["measure-ctr", "CTR by position"], ["measure-target", "Per target"], ["measure-timeline", "Timeline"], ["measure-verdicts", "Did it work"], ["measure-suggestions", "Suggestions"]] : [],
-    setup: [["setup-sources", "Data sources"], ...(isAdmin && d.refresh?.cost ? [["setup-refresh", "Data refresh"]] : []), ["setup-connections", "Connections"], ["setup-profile", "Business profile"], ...(isAdmin ? [] : [["setup-website", "Website"]])],
+    measure: d.measure?.stage07 ? [["measure-trend", "Trend"], ["measure-changed", "What changed"], ["measure-ctr", "CTR by position"], ["measure-target", "Per target"], ["measure-locations", "By location"], ["measure-aireports", "AI reports"], ["measure-timeline", "Timeline"], ["measure-verdicts", "Did it work"], ["measure-suggestions", "Suggestions"]] : [],
+    setup: [["setup-sources", "Data sources"], ...(isAdmin && d.limits ? [["setup-spend", "Monthly spend"]] : []), ...(isAdmin && d.refresh?.cost ? [["setup-refresh", "Data refresh"]] : []), ["setup-connections", "Connections"], ["setup-profile", "Business profile"], ...(isAdmin ? [] : [["setup-website", "Website"]])],
   }[tab];
 
   return (
@@ -2918,15 +3319,17 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
             {!isAdmin && <button onClick={unlink} disabled={busy} style={ghostBtn(true)}>Remove</button>}
           </div>
         </div>
-        <dl className="flex flex-wrap gap-x-8 gap-y-3" style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--dfs-border)" }}>
+        <dl className="flex flex-wrap gap-x-8 gap-y-3" style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--dfs-border)" }} aria-describedby={!byUrl && d.plugin_update?.note && (d.plugin_update.update_required || d.plugin_update.update_available) ? `${idBase}-plugin-note` : undefined}>
           <div><dt className="dfs-caption">{byUrl ? "Ownership" : "Plugin"}</dt><dd style={{ marginTop: 4 }}>{byUrl
             ? <Pill tone={d.live ? "ok" : "bad"} dot>{d.live ? `Verified ${date(d.site.verified_at)}` : OFFLINE_LABEL[d.offline_reason] || "Not verified"}</Pill>
-            : <Pill tone={d.live ? "ok" : "bad"} dot>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill>}</dd></div>
+            : <span className="flex items-center gap-2 flex-wrap"><Pill tone={d.live ? "ok" : "bad"} dot>{d.live ? "Connected" : OFFLINE_LABEL[d.offline_reason] || "Disconnected"}</Pill>
+              {d.plugin_update?.update_required ? <Pill tone="bad">Update required</Pill> : d.plugin_update?.update_available ? <Pill tone="warn">Update to {d.plugin_update.latest}</Pill> : null}</span>}</dd></div>
           {!byUrl && <div><dt className="dfs-caption">Last seen</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{when(d.site.last_seen_at)}</dd></div>}
           {!byUrl && <div><dt className="dfs-caption">Pages</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}><span className="dfs-num">{inv.total == null ? "not synced yet" : inv.total}</span>{inv.synced_at ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}>, synced {when(inv.synced_at)}</span> : ""}</dd></div>}
           <div><dt className="dfs-caption">Data</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{d.refresh?.label || d.data_stamp?.label || "No data pulled yet."}{d.refresh && !isAdmin ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}> Refresh allowance: {allowanceLabel(d.refresh, d.refresh.allowance)}.</span> : null}</dd></div>
           {d.key?.expires_at && <div><dt className="dfs-caption">Access until</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{soon ? <Pill tone="warn" dot>Access ends {date(d.key.expires_at)}</Pill> : date(d.key.expires_at)}</dd></div>}
         </dl>
+        {!byUrl && d.plugin_update?.note && (d.plugin_update.update_required || d.plugin_update.update_available) ? <div id={`${idBase}-plugin-note`} className="dfs-caption" style={{ marginTop: 8, color: d.plugin_update.update_required ? "var(--dfs-bad-fg)" : undefined }}>{d.plugin_update.note} This website runs plugin {d.plugin_update.current}.</div> : null}
       </Card>
 
       <PipelineNav d={d} tab={tab} onSelect={setTab} idBase={idBase} />
@@ -3001,7 +3404,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
             </div>
           )}
 
-          {tab === "measure" && <MeasureTab d={d} siteId={siteId} act={act} reload={reloadQuiet} />}
+          {tab === "measure" && <MeasureTab d={d} siteId={siteId} act={act} reload={reloadQuiet} isAdmin={isAdmin} />}
 
           {tab === "setup" && (
             <div>
@@ -3020,6 +3423,11 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                   </tr>
                 );
               })} />
+
+              {isAdmin && d.limits && <>
+                <H id="setup-spend">Monthly spend</H>
+                <SpendLimits l={d.limits} />
+              </>}
 
               {isAdmin && d.refresh?.cost && <>
                 <H id="setup-refresh">Data refresh</H>

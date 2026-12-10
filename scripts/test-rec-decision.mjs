@@ -46,3 +46,20 @@ test("applied_not_fixed recs can be decided again", async () => {
   const { DECIDABLE } = await import("../src/lib/plugin/recDecision.js");
   assert.deepEqual(DECIDABLE, ["proposed", "applied_not_fixed"]);
 });
+
+// QA G05: a merged rec (one rec for every rule on the page and field with the same text) is decided once for all its
+// rules; the exception keeps every rule's evidence so the engine reopens it when any of them changes.
+test("a decision on a merged rec covers every rule it carries", () => {
+  const members = [
+    { rule_id: "title.too_short", key: ["title.too_short", "https://s.com/a/", null, null, null], evidence: { metrics: { length: 4 } } },
+    { rule_id: "title.duplicate", key: ["title.duplicate", "https://s.com/a/", null, null, null], evidence: { metrics: { urls: 2 } } },
+  ];
+  const merged = { evidence: members[0].evidence, rule_ids: ["title.too_short", "title.duplicate"], members };
+  const d = decisionUpdate({ decision: "not_applicable", reason: "Brand title kept on purpose", by: "app:a@b.c", rec: merged, now });
+  assert.equal(d.set.status, "not_applicable");
+  assert.deepEqual(d.set.exception.rule_ids, ["title.too_short", "title.duplicate"]);
+  assert.deepEqual(d.set.exception.member_evidence, members.map((m) => ({ rule_id: m.rule_id, key: m.key, evidence: m.evidence })));
+  assert.equal(decisionUpdate({ decision: "approved", by: "x", rec: merged, now }).set.exception, null);
+  // A plain rec stores exactly what it did before.
+  assert.equal("member_evidence" in decisionUpdate({ decision: "not_applicable", reason: "Brand title kept on purpose", by: "x", rec, now }).set.exception, false);
+});

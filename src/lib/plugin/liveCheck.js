@@ -31,15 +31,35 @@ function attr(tag, name) {
   return m ? (m[2] ?? m[3] ?? m[4] ?? "") : null;
 }
 
-// The first <title> outside <svg>, and the first <meta name="description">.
+// The first <title> outside <svg>, and the first <meta name="description">, plus how many
+// of each the page prints (plan M18: a second SEO plugin or a theme printing the same tag
+// shows as a count above 1).
 export function readHead(html) {
   const src = String(html || "").replace(/<svg[\s\S]*?<\/svg>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
+  const titles = src.match(/<title[^>]*>[\s\S]*?<\/title>/gi) || [];
   const t = src.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   let description = null;
+  let descriptions = 0;
+  let robots = 0;
   for (const tag of src.match(/<meta\b[^>]*>/gi) || []) {
-    if (String(attr(tag, "name") || "").toLowerCase() === "description") { description = attr(tag, "content"); break; }
+    const name = String(attr(tag, "name") || "").toLowerCase();
+    if (name === "description") {
+      descriptions++;
+      if (description == null) description = attr(tag, "content");
+    } else if (name === "robots") robots++;
   }
-  return { title: t ? normText(t[1]) : null, description: description == null ? null : normText(description) };
+  const canonical = (src.match(/<link\b[^>]*>/gi) || []).filter((tag) => String(attr(tag, "rel") || "").toLowerCase().split(/\s+/).includes("canonical")).length;
+  return {
+    title: t ? normText(t[1]) : null,
+    description: description == null ? null : normText(description),
+    counts: { title: titles.length, description: descriptions, canonical, robots },
+  };
+}
+
+// The duplicate tags on the page: [{ tag, count }] for every head tag printed more than once.
+export function duplicateTags(head) {
+  const c = head?.counts || {};
+  return ["title", "description", "canonical", "robots"].filter((k) => (c[k] || 0) > 1).map((k) => ({ tag: k, count: c[k] }));
 }
 
 // The crawl rules the engine runs on the served title and description (QA G06): the same
@@ -80,7 +100,11 @@ export function classify({ field, expected, previous, head, keyword = null }) {
   const seen = field === "seo_title" ? head?.title ?? null : head?.description ?? null;
   const exp = normText(expected), prev = normText(previous), got = seen == null ? "" : normText(seen);
   const issues = ruleIssues({ field, text: seen, keyword });
-  const rules = { rule_issues: issues, passes_rules: seen == null ? null : issues.length === 0 };
+  // The changed field printed twice (another SEO plugin or the theme): the page fails.
+  const tag = field === "seo_title" ? "title" : "description";
+  const count = head?.counts ? head.counts[tag] || 0 : null;
+  if (count > 1) issues.push({ rule: "head.duplicate_tag", note: `The page prints ${count} ${tag === "title" ? "title tags" : "meta descriptions"}. Only one should be printed.` });
+  const rules = { rule_issues: issues, passes_rules: seen == null ? null : issues.length === 0, tag_count: count, duplicate_tags: duplicateTags(head) };
   // A title template may add the site name around the SEO title, so containing it counts.
   const has = (x) => (field === "seo_title" ? got === x || (x.length >= 8 && got.includes(x)) : got === x);
   if (has(exp)) return { status: "live", seen_value: seen, ...rules };

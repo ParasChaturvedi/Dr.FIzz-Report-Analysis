@@ -2,7 +2,7 @@
 // After-apply live check (src/lib/plugin/liveCheck.js) with a mocked fetch: no network.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readHead, classify, checkChangeLive, sameSite, bustUrl, inspectLink, normText } from "../src/lib/plugin/liveCheck.js";
+import { readHead, classify, checkChangeLive, sameSite, bustUrl, inspectLink, normText, duplicateTags } from "../src/lib/plugin/liveCheck.js";
 
 const page = (title, desc) => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>
 <meta content="${desc}" name="description"><meta property="og:description" content="og text"></head><body><svg><title>icon</title></svg></body></html>`;
@@ -17,7 +17,27 @@ test("readHead decodes entities and finds the description in any attribute order
   const h = readHead(page("Widgets &amp; Tools &#8211; Acme", "Hand made   widgets &quot;built&quot; to last"));
   assert.equal(h.title, "Widgets & Tools - Acme");
   assert.equal(h.description, 'Hand made widgets "built" to last');
-  assert.deepEqual(readHead("<html><head></head></html>"), { title: null, description: null });
+  assert.deepEqual(readHead("<html><head></head></html>"), { title: null, description: null, counts: { title: 0, description: 0, canonical: 0, robots: 0 } });
+});
+
+test("duplicate head tags are counted and fail the check (plan M18)", () => {
+  const html = '<html><head><title>A title</title><meta name="description" content="One"><link rel="canonical" href="https://a.test/x/"><meta name="robots" content="index"><!-- <title>commented</title> --><svg><title>icon</title></svg>' +
+    '<meta content="Two" name="description"><link href="https://a.test/x/" rel="canonical"></head></html>';
+  const head = readHead(html);
+  assert.deepEqual(head.counts, { title: 1, description: 2, canonical: 2, robots: 1 });
+  assert.equal(head.description, "One");
+  assert.deepEqual(duplicateTags(head), [{ tag: "description", count: 2 }, { tag: "canonical", count: 2 }]);
+  const d = classify({ field: "seo_description", expected: "One", previous: "Old", head });
+  assert.equal(d.status, "live");
+  assert.equal(d.tag_count, 2);
+  assert.equal(d.passes_rules, false);
+  assert.ok(d.rule_issues.some((x) => x.rule === "head.duplicate_tag"));
+  assert.ok(!d.rule_issues.some((x) => /[\u2013\u2014]/.test(x.note)));
+  const t = classify({ field: "seo_title", expected: "A title", previous: "Old", head });
+  assert.equal(t.tag_count, 1);
+  assert.ok(!t.rule_issues.some((x) => x.rule === "head.duplicate_tag"));
+  // Heads built by hand (no counts) keep the old behaviour.
+  assert.equal(classify({ field: "seo_title", expected: "x", previous: "y", head: { title: "x" } }).tag_count, null);
 });
 
 test("normText matches the changes route normalisation", () => {

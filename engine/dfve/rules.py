@@ -183,6 +183,33 @@ def evaluate(crawl: dict, keywords: list[dict] | None = None) -> list[dict]:
     return out
 
 
+def _measured(v) -> bool:
+    """A measured value: anything but None (0, False, "" and [] are real results of a check)."""
+    return v is not None
+
+
+def has_evidence(f: dict) -> bool:
+    """B9-05: may this finding be saved and turned into a recommendation? True when f["evidence"] is a dict holding
+    at least one of:
+      1. metrics: a dict with at least one key whose value is measured (not None; 0, False, "" and [] count,
+         because "0 words" or "no schema types" is what the check measured);
+      2. a selector or a snippet: a non-empty string pointing at the element or quoting the page;
+      3. a URL plus a measured value: evidence.url (else the finding's url) and evidence.value not None.
+    Anything else (no evidence dict, an empty dict, metrics that are all None with no selector) has no evidence
+    and is not saved."""
+    ev = (f or {}).get("evidence")
+    if not isinstance(ev, dict) or not ev:
+        return False
+    m = ev.get("metrics")
+    if isinstance(m, dict) and any(_measured(v) for v in m.values()):
+        return True
+    for k in ("selector", "snippet"):
+        if isinstance(ev.get(k), str) and ev[k].strip():
+            return True
+    url = ev.get("url") or (f or {}).get("url")
+    return bool(url) and _measured(ev.get("value"))
+
+
 def stable_key(f: dict) -> str:
     return hashlib.sha1(json.dumps([f["rule_id"], f["url"]]).encode()).hexdigest()
 

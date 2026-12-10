@@ -9,7 +9,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
-  ALLOWANCES, DEFAULT_ALLOWANCE, PER_PROMPT, PRICES, AUDIT, SETTINGS, capCheck, dataStampLabel, estimateCosts,
+  ALLOWANCES, DEFAULT_ALLOWANCE, PER_PROMPT, PRICES, AUDIT, SETTINGS, budgetsFor, capCheck, dataStampLabel, estimateCosts,
   maxClientRefreshes, nextAutoAt, refreshWindow, refreshState, requestRefresh, setAllowance,
 } from "../src/lib/plugin/refreshCore.js";
 
@@ -102,6 +102,37 @@ test("a refresh over a monthly limit is refused whole and names the parts that w
   assert.deepEqual(c.skipped.map((s) => s.key), ["claude"]);
 });
 
+test("REF-03: the Claude limit of all websites together is checked too and named in the refusal", async () => {
+  const est = estimateCosts({ prompts: 10, mention_targets: 3, bing_keywords: 10, claude_cycle_usd: 0.5 }).refresh;
+  const now = new Date("2026-12-10T00:00:00Z");
+  // the site's own Claude limit has room, the global one does not
+  const g = capCheck(est, { dataforseo: { cap: 10, spent: 0 }, anthropic: { cap: 10, spent: 0 }, anthropic_global: { cap: 300, spent: 299.8 } }, { host: "a.com", now });
+  assert.equal(g.ok, false);
+  assert.deepEqual(g.skipped.map((s) => s.key), ["claude"]);
+  assert.match(g.message, /\$0\.20 is left of this month's \$300\.00 limit for all websites together/);
+  assert.doesNotMatch(g.message, /limit for a\.com/);
+  assert.ok(!DASH.test(g.message));
+  // both Claude limits short: one line each, the skipped part listed once
+  const both = capCheck(est, { anthropic: { cap: 1, spent: 0.9 }, anthropic_global: { cap: 300, spent: 300 } }, { host: "a.com", now });
+  assert.equal(both.skipped.length, 1);
+  assert.match(both.message, /limit for a\.com\..*limit for all websites together/);
+  // a client is told the limit of all websites together has no room, without the spend of every website
+  const cl = capCheck(est, { anthropic_global: { cap: 300, spent: 299.8 } }, { host: "a.com", now, showGlobal: false });
+  assert.equal(cl.ok, false);
+  assert.deepEqual(cl.skipped.map((s) => s.key), ["claude"]);
+  assert.match(cl.message, /monthly Claude limit for all websites together has no room/);
+  assert.doesNotMatch(cl.message, /\$300|\$0\.20/);
+  assert.ok(!DASH.test(cl.message));
+  // room everywhere: ok
+  assert.equal(capCheck(est, { anthropic_global: { cap: 300, spent: 10 } }, { host: "a.com" }).ok, true);
+  // budgetsFor reads the global budget when the deps offer it, and leaves it out when they do not
+  const site = async (h, p) => ({ cost_cap_usd: 10, spent_usd: p === "anthropic" ? 1 : 2 });
+  const withG = await budgetsFor({ getBudget: site, getGlobalBudget: async (p) => (p === "anthropic" ? { cost_cap_usd: 300, spent_usd: 42.5 } : null) }, "a.com");
+  assert.deepEqual(withG, { dataforseo: { cap: 10, spent: 2 }, anthropic: { cap: 10, spent: 1 }, anthropic_global: { cap: 300, spent: 42.5 } });
+  assert.equal((await budgetsFor({ getBudget: site }, "a.com")).anthropic_global, null);
+  assert.equal((await budgetsFor({ getBudget: site, getGlobalBudget: async () => null }, "a.com")).anthropic_global, null);
+});
+
 test("data date label", () => {
   const now = new Date("2026-12-10T00:00:00Z");
   // without the last analysis date: the first week of next month (weekly schedule), never a made up exact day
@@ -180,6 +211,8 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     assert.equal(enqueued.at(-1).payload.refresh, true);
     assert.equal(enqueued.at(-1).payload.reuse_prompt_set, true);
     assert.equal(enqueued.at(-1).payload.prompt_set_version, 2);
+    // REF-01: no re-pull unless the app flag (DFVE_REFRESH_REPULL=1, deps.engineRepull) is on
+    assert.equal(enqueued.at(-1).payload.repull, false);
     // a job is open: refused, even for the admin
     assert.equal((await requestRefresh(col, deps, { site, isAdmin: true, by: "app:admin@x.com", now })).status, 409);
     await finishJobs();
@@ -225,7 +258,18 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     assert.ok(!DASH.test(r4.error));
     assert.equal(enqueued.length, before);
     spent = 0;
-    assert.equal((await requestRefresh(col, deps, { site, isAdmin: false, by: "app:client@x.com", now: t2 })).ok, true);
+    // REF-03: the global Claude limit (all websites together) refuses the refresh whole, for the admin too
+    const globalFull = { ...deps, getGlobalBudget: async () => ({ cost_cap_usd: 300, spent_usd: 300 }) };
+    await db.collection("ve_cost_ledger").insertOne({ host: "refresh-test.example", site_id: sid, provider: "anthropic", usd: 0.4, at: new Date("2026-11-15T00:00:00Z") });
+    const rg = await requestRefresh(col, globalFull, { site, isAdmin: true, by: "app:admin@x.com", now: t2 });
+    assert.equal(rg.status, 402);
+    assert.match(rg.error, /for all websites together/);
+    assert.deepEqual(rg.skipped.map((s) => s.key), ["claude"]);
+    assert.equal(enqueued.length, before);
+    // REF-01: with the app flag on the payload asks the engine to re-pull
+    const r5 = await requestRefresh(col, { ...deps, engineRepull: true }, { site, isAdmin: false, by: "app:client@x.com", now: t2 });
+    assert.equal(r5.ok, true, r5.error);
+    assert.equal(enqueued.at(-1).payload.repull, true);
 
     const events = await db.collection(AUDIT).find({ site_id: sid }).sort({ at: 1 }).toArray();
     const kinds = events.map((e) => e.event);

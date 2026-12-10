@@ -142,7 +142,7 @@ def evaluate(crawl: dict, gsc: dict | None, ga4: dict | None, inventory: list[di
     if blocks["warn"] and base:
         out.append(F("geo.google_extended_blocked", base, {"blocked": blocks["warn"]}))
     if disc.get("llms_txt") == "missing" and base:
-        out.append(F("geo.llms_txt_missing", base, {}))
+        out.append(F("geo.llms_txt_missing", base, {"llms_txt": "missing", "checked": "/llms.txt"}))  # B9-05: the measured result is the evidence
     ok_pages = [p for p in pages if p.get("status") == 200 and "word_count" in p]
     types = {x for p in ok_pages for x in (p.get("schema_types") or [])}
     if ok_pages and base and not {schema_type_name(x) for x in types} & set(t["org_schema_types"]):

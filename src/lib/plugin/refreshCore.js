@@ -149,24 +149,30 @@ export function refreshWindow({ allowance, isAdmin, lastRefreshAt, lastPaidAt, n
     reason: `Data was refreshed on ${dayDate(last)}. Your plan allows a refresh ${a.key === "daily" ? "once a day" : `every ${a.days} days`}, so the next one is possible from ${new Date(next).toUTCString().slice(5, 22)} UTC.` };
 }
 
-// Would this refresh pass a monthly limit? budgets: { dataforseo: {cap, spent}, anthropic: {cap, spent} }.
+// Would this refresh pass a monthly limit? budgets: { dataforseo: {cap, spent}, anthropic: {cap, spent},
+// anthropic_global: {cap, spent} } (anthropic_global = the Claude limit of all websites together, REF-03).
 // Parts are checked in engine order; the ones that would not fit are listed. Never partial: ok false refuses all.
-export function capCheck(estimate, budgets, { host, now = new Date() } = {}) {
+// showGlobal false (a client): the limit of all websites together is named without its amounts, which are the
+// spend of every DoctorFizz website and for the admin only.
+export function capCheck(estimate, budgets, { host, now = new Date(), showGlobal = true } = {}) {
   const lines = [];
   const skipped = [];
-  for (const provider of ["dataforseo", "anthropic"]) {
-    const b = budgets?.[provider];
+  for (const key of ["dataforseo", "anthropic", "anthropic_global"]) {
+    const b = budgets?.[key];
     if (!b || b.cap == null) continue;
+    const provider = key === "dataforseo" ? "dataforseo" : "anthropic";
     const left = round4(Number(b.cap) - Number(b.spent || 0));
     const need = provider === "dataforseo" ? estimate.dataforseo : estimate.anthropic;
     if (need <= left) continue;
     let room = left;
     for (const p of estimate.parts.filter((x) => x.provider === provider && x.usd != null)) {
       if (p.usd <= room) { room = round4(room - p.usd); continue; }
-      skipped.push({ key: p.key, label: p.label, provider, usd: p.usd });
+      if (!skipped.some((x) => x.key === p.key)) skipped.push({ key: p.key, label: p.label, provider, usd: p.usd });
     }
     const name = provider === "anthropic" ? "Claude" : "DataForSEO";
-    lines.push(`It needs about ${usd(need)} of ${name} spend and ${usd(Math.max(left, 0))} is left of this month's ${usd(b.cap)} limit${host ? ` for ${host}` : ""}.`);
+    const whose = key === "anthropic_global" ? " for all websites together" : host ? ` for ${host}` : "";
+    if (key === "anthropic_global" && !showGlobal) { lines.push("DoctorFizz's monthly Claude limit for all websites together has no room for it."); continue; }
+    lines.push(`It needs about ${usd(need)} of ${name} spend and ${usd(Math.max(left, 0))} is left of this month's ${usd(b.cap)} limit${whose}.`);
   }
   if (!lines.length) return { ok: true, skipped: [], message: null };
   const list = skipped.map((s) => `${s.label} (about ${usd(s.usd)})`).join(", ");
@@ -177,7 +183,9 @@ export function capCheck(estimate, budgets, { host, now = new Date() } = {}) {
 }
 
 /* ------------------------------ database ------------------------------ */
-// col(name) → Promise<Collection | null>. deps: { getBudget(host, provider) → {cost_cap_usd, spent_usd}, enqueue(site, opts) → {ok, job_id, already} | {error} }
+// col(name) → Promise<Collection | null>. deps: { getBudget(host, provider) → {cost_cap_usd, spent_usd},
+//   getGlobalBudget?(provider) → {cost_cap_usd, spent_usd} | null (all websites together),
+//   enqueue(site, opts) → {ok, job_id, already} | {error}, engineRepull: boolean }
 
 const OPEN = ["queued", "running"];
 const LOCK_MS = 60000; // the claim lock lasts at most a minute if a request dies between claim and queue
@@ -231,11 +239,14 @@ export async function costInputs(col, site, now = new Date()) {
   return { prompts, prompt_set_version: set?.version ?? null, mention_targets, bing_keywords, claude_cycle_usd, claude_month };
 }
 
-async function budgetsFor(deps, host) {
-  const [d, a] = await Promise.all([deps.getBudget(host, "dataforseo"), deps.getBudget(host, "anthropic")]);
+export async function budgetsFor(deps, host) {
+  const [d, a, g] = await Promise.all([deps.getBudget(host, "dataforseo"), deps.getBudget(host, "anthropic"),
+    typeof deps.getGlobalBudget === "function" ? deps.getGlobalBudget("anthropic") : null]);
   return {
     dataforseo: d ? { cap: d.cost_cap_usd, spent: d.spent_usd } : null,
     anthropic: a ? { cap: a.cost_cap_usd, spent: a.spent_usd } : null,
+    // The Claude limit of all websites together (REF-03); null when it could not be read.
+    anthropic_global: g ? { cap: g.cost_cap_usd, spent: g.spent_usd } : null,
   };
 }
 
@@ -355,7 +366,7 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
   const inputs = await costInputs(col, site, now);
   const est = estimateCosts(inputs).refresh;
   const estimate = { total: est.total, dataforseo: est.dataforseo, anthropic: est.anthropic, incomplete: est.incomplete };
-  const cap = capCheck(est, await budgetsFor(deps, site.host), { host, now });
+  const cap = capCheck(est, await budgetsFor(deps, site.host), { host, now, showGlobal: !!isAdmin });
   if (!cap.ok) return refuse(402, cap.message, { estimate, skipped: cap.skipped });
 
   // Atomic claim. Everyone (admin too) takes a short lock, so two tabs or a double click cannot both reach the
@@ -382,7 +393,10 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
   try {
     r = await deps.enqueue(site, {
       by, reason: `refresh by ${role}`, location_name,
-      payload: { refresh: true, refresh_role: role, reuse_prompt_set: true, prompt_set_version: inputs.prompt_set_version, estimate_usd: estimate },
+      // repull (REF-01): the engine pulls the paid data again only when this is true (Vercel DFVE_REFRESH_REPULL=1)
+      // and its own flag is on too; otherwise the refresh reruns on this month's cached paid data.
+      payload: { refresh: true, refresh_role: role, reuse_prompt_set: true, prompt_set_version: inputs.prompt_set_version, estimate_usd: estimate,
+        repull: deps.engineRepull === true },
     });
   } catch (e) { await restore(); throw e; }
   if (!r?.ok || r.already) {
@@ -393,4 +407,21 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
   const next = isAdmin ? null : (allowance.days ? new Date(now.getTime() + allowance.days * DAY) : nextMonthStart(now));
   await audit({ event: "refresh_queued", job_id: r.job_id, estimate, next_allowed_at: next });
   return { ok: true, job_id: r.job_id, next_allowed_at: iso(next), estimate };
+}
+
+/* --------------------- shortlist auto feedback (PDF-05) --------------------- */
+// ve_site_settings { site_id, host, auto_feedback, auto_feedback_by, auto_feedback_at }. When auto_feedback is true
+// the engine (measure_feedback.auto_feedback) applies last month's shortlist suggestion at the start of the month
+// even without a decision. Default off. Admin only (the caller checks the role); the route writes the activity log.
+export const SITE_SETTINGS = "ve_site_settings";
+export async function setAutoFeedback(col, { site, on, by, now = new Date() }) {
+  if (typeof on !== "boolean") return { error: "Send on: true or false." };
+  const c = await col(SITE_SETTINGS);
+  if (!c) return { error: "DB unavailable" };
+  const before = docOf(await c.findOneAndUpdate(
+    { site_id: site.site_id },
+    { $set: { auto_feedback: on, host: bare(site.host), auto_feedback_by: by || null, auto_feedback_at: now }, $setOnInsert: { site_id: site.site_id } },
+    { upsert: true, returnDocument: "before" },
+  ));
+  return { ok: true, auto_feedback: on, previous: !!before?.auto_feedback };
 }

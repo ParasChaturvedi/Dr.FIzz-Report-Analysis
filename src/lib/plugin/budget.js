@@ -12,6 +12,11 @@ import { bareHost } from "@/lib/plugin/apiKeys";
 
 export const DEFAULT_CAP_USD = 10; // Paras, 2026-12-07
 export const MAX_CAP_USD = 1000;
+// Claude (provider "anthropic") also has one monthly limit across every website (ENG-07): the ve_cost_caps doc
+// with host "*", else this default. Mirrors engine/dfve/config.py CLAUDE_GLOBAL_CAP_USD (and its
+// DFVE_CLAUDE_GLOBAL_CAP_USD default); scripts/test-claude-budget.mjs fails when they drift.
+export const CLAUDE_GLOBAL_CAP_USD = 300;
+export const GLOBAL_HOST = "*";
 
 const capsCol = () => getCollection("ve_cost_caps");     // { host, provider, cost_cap_usd, updated_by, updated_at }
 const ledgerCol = () => getCollection("ve_cost_ledger"); // { host, site_id, provider, usd, endpoint, job_id, at } (engine writes)
@@ -62,6 +67,25 @@ export async function getBudgets(hosts, provider = "dataforseo") {
 
 export async function getBudget(host, provider = "dataforseo") {
   return (await getBudgets([host], provider)).get(bareHost(host || "")) || null;
+}
+
+// This month's spend across every website for the provider, against the global limit (engine budget.get_global_budget).
+// cc, lc: the ve_cost_caps and ve_cost_ledger collections (passed in so the test can use drfizz_paritytest).
+export async function globalBudgetOf(cc, lc, provider = "anthropic", now = new Date()) {
+  const c = cc ? await cc.findOne({ host: GLOBAL_HOST, provider }) : null;
+  const rows = lc ? await lc.aggregate([
+    { $match: { provider, at: { $gte: monthStart(now) } } },
+    { $group: { _id: null, usd: { $sum: "$usd" } } },
+  ]).toArray() : [];
+  const cap = c ? Number(c.cost_cap_usd) : CLAUDE_GLOBAL_CAP_USD;
+  const spent = Math.round((rows[0]?.usd || 0) * 100) / 100;
+  return { host: GLOBAL_HOST, provider, month: monthKey(now), cost_cap_usd: cap, is_default: !c, spent_usd: spent, capped: spent >= cap };
+}
+
+export async function getGlobalBudget(provider = "anthropic") {
+  const [cc, lc] = await Promise.all([capsCol(), ledgerCol()]);
+  if (!lc) return null;
+  return globalBudgetOf(cc, lc, provider);
 }
 
 // Admin sets a website's cap. { ok } | { error }.

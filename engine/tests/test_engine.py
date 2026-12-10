@@ -134,7 +134,9 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
         crawl_doc = col("ve_crawls").find_one({"site_id": sid})
         assert crawl_doc["issues"] and crawl_doc["page_count"] == r["pages"]
         assert (tmp_path / "crawls" / sid / f"{crawl_doc['_id']}.jsonl").is_file()
-        recs = list(col("ve_recommendations").find({"site_id": sid}))
+        # G05: recs on one URL and field with the same text are merged; the merged-away docs keep status "merged".
+        recs = list(col("ve_recommendations").find({"site_id": sid, "status": {"$ne": "merged"}}))
+        total = col("ve_recommendations").count_documents({"site_id": sid})
         assert all(x["status"] == "proposed" and x["evidence"] and x["fix"] for x in recs)
         applyable = [x for x in recs if x["apply"]]
         # apply only when there is text AND the page is a WordPress post we can write to
@@ -144,7 +146,7 @@ def test_analyze_end_to_end(fake_site, monkeypatch, tmp_path):
         # second run: nothing duplicated
         r2 = analyze.run({**job, "_id": __import__("bson").ObjectId()}, FakeLease())
         assert r2["new_recommendations"] == 0
-        assert col("ve_recommendations").count_documents({"site_id": sid}) == len(recs)
+        assert col("ve_recommendations").count_documents({"site_id": sid}) == total
         # a fixed problem resolves its open recommendation
         col("ve_recommendations").insert_one({"site_id": sid, "rule_id": "h1.missing", "url": fake_site + "/a/", "status": "proposed"})
         r3 = analyze.run({**job, "_id": __import__("bson").ObjectId()}, FakeLease())

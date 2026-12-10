@@ -6,9 +6,11 @@
 // in DoctorFizz and types the 6 digit "account link code" shown on that site's
 // WordPress > DoctorFizz screen. The code is derived from the site's HMAC
 // secret (known only to that WordPress server and DoctorFizz) and changes
-// every 30 seconds, like an authenticator app. The current, previous and next
-// code are accepted (typing delay, clock drift), each code works once, and
-// 5 wrong tries per account (10 per website) lock linking for 10 minutes.
+// every 30 seconds, like an authenticator app. Only the current and the
+// previous code are accepted (typing delay; QA CONN-15), each code works once.
+// 5 wrong tries per account lock that account for 10 minutes. Per website the
+// lock escalates: 10 wrong codes lock linking the website for 1 hour, the next
+// 10 for 24 hours (a day with no wrong code starts the count again).
 //
 // Rules (Paras, 2026-12-07):
 //   one website  → at most one account
@@ -26,10 +28,16 @@ import { isOtherSite, PENDING, platformOf } from "@/lib/plugin/siteVerify";
 
 export const LINK_STEP_SECONDS = 30;
 const MAX_TRIES = 5;        // wrong codes per account per LOCK_MINUTES
-const MAX_SITE_TRIES = 10;  // wrong codes per website (all accounts) per LOCK_MINUTES
 const LOCK_MINUTES = 10;
+// Per website, all accounts together (QA CONN-15): every MAX_SITE_TRIES wrong codes lock the website,
+// first for 1 hour, then for 24 hours. The count and the level start again after a day with no wrong code.
+export const MAX_SITE_TRIES = 10;
+export const SITE_LOCKS_MS = [3600000, 86400000];
+export const SITE_RESET_MS = 86400000;
 
 const attemptsCol = () => getCollection("plugin_link_attempts");
+// { _id: site_id, wrong, level, locked_until, last_wrong_at }
+const locksCol = () => getCollection("plugin_link_locks");
 const usedCol = () => getCollection("plugin_link_used");
 export const renewalsCol = () => getCollection("plugin_renewal_requests");
 
@@ -215,6 +223,21 @@ export async function checkWebsite(user, website) {
   return { state: "code_needed", host: bare, site_id: site.site_id, message: `Open WordPress on ${bare}, go to DoctorFizz, and type the 6 digit account link code shown there. It changes every 30 seconds.` };
 }
 
+// Pure helpers for the website lock (node --test: scripts/test-connector-app.mjs).
+export const siteLockMs = (level) => SITE_LOCKS_MS[Math.min(Math.max(level, 1), SITE_LOCKS_MS.length) - 1];
+export function lockWait(until, now = Date.now()) {
+  const ms = new Date(until).getTime() - now;
+  if (ms <= 0) return "now";
+  const min = Math.ceil(ms / 60000);
+  if (min < 60) return `${min} minute${min === 1 ? "" : "s"}`;
+  const h = Math.ceil(min / 60);
+  return `${h} hour${h === 1 ? "" : "s"}`;
+}
+export const siteLockedMessage = (until, now = Date.now()) =>
+  `Too many wrong codes were typed for this website, so linking it is locked. Try again in ${lockWait(until, now)}.`;
+// Steps whose code is accepted: the current one and the one just before it (typing delay). Never a future one.
+export const acceptedSteps = (now = Date.now()) => { const c = currentStep(now); return [c, c - 1]; };
+
 export async function linkWebsite(user, website, code) {
   await ensureIndexes();
   const a = await attemptsCol();
@@ -231,37 +254,86 @@ export async function linkWebsite(user, website, code) {
   const clean = String(code || "").replace(/\D/g, "");
   if (clean.length !== 6) return { ok: false, status: 400, error: "Enter the 6 digit code from WordPress." };
 
-  // Reserve the attempt first, then count: parallel requests cannot all slip
-  // under the cap. Limits apply per account AND per website, so many accounts
-  // cannot take turns guessing one site's code.
+  // Website lock (escalating, all accounts together). The guess is reserved on
+  // the lock document first, only while the website is not locked, so parallel
+  // requests cannot all slip under the cap; a right code gives it back.
+  const lc = await locksCol();
+  if (!lc) return { ok: false, status: 503, error: "DoctorFizz is busy. Try again in a minute." };
+  const nowMs = Date.now();
+  // A day with no wrong code and no lock starts the count and the level again.
+  const dayAgo = new Date(nowMs - SITE_RESET_MS);
+  await lc.updateOne(
+    { _id: check.site_id, last_wrong_at: { $lt: dayAgo }, $or: [{ locked_until: null }, { locked_until: { $lte: dayAgo } }] },
+    { $set: { wrong: 0, level: 0, locked_until: null } }
+  );
+  let reserved = null;
+  // Two tries: a duplicate key error means the document exists and did not match, which is a lock, or two
+  // first guesses for this website racing to create it (then the second try finds it unlocked).
+  for (let i = 0; i < 2 && !reserved; i++) {
+    try {
+      const r = await lc.findOneAndUpdate(
+        { _id: check.site_id, $or: [{ locked_until: null }, { locked_until: { $exists: false } }, { locked_until: { $lte: new Date(nowMs) } }] },
+        { $inc: { wrong: 1 }, $setOnInsert: { level: 0, locked_until: null } },
+        { upsert: true, returnDocument: "after" }
+      );
+      reserved = r && "value" in r && !("_id" in r) ? r.value : r; // driver v5+ returns the doc, v4 { value }
+    } catch (e) {
+      if (e?.code !== 11000) throw e;
+      const cur = await lc.findOne({ _id: check.site_id }, { projection: { locked_until: 1 } });
+      if (cur?.locked_until && new Date(cur.locked_until).getTime() > nowMs) break; // really locked
+    }
+  }
+  if (!reserved) {
+    const lock = await lc.findOne({ _id: check.site_id });
+    if (!lock?.locked_until || new Date(lock.locked_until).getTime() <= nowMs) return { ok: false, status: 503, error: "DoctorFizz is busy. Try again in a minute." };
+    return { ok: false, status: 429, error: siteLockedMessage(lock.locked_until, nowMs), locked_until: lock.locked_until };
+  }
+  const giveBack = () => lc.updateOne({ _id: check.site_id, wrong: { $gt: 0 } }, { $inc: { wrong: -1 } });
+  if (reserved.wrong > MAX_SITE_TRIES) {
+    await giveBack(); // a refused try is not a guess
+    return { ok: false, status: 429, error: `Too many wrong codes were typed for this website. Try again in ${lockWait(nowMs + siteLockMs((reserved.level || 0) + 1), nowMs)}.` };
+  }
+
+  // Account limit: reserve the attempt first, then count.
   const attempt = await a.insertOne({ user_id: uid(user), site_id: check.site_id, at: new Date() });
-  const [userTries, siteTries] = await Promise.all([
-    a.countDocuments({ user_id: uid(user), at: { $gte: since } }),
-    a.countDocuments({ site_id: check.site_id, at: { $gte: since } }),
-  ]);
-  if (userTries > MAX_TRIES || siteTries > MAX_SITE_TRIES) {
-    await a.deleteOne({ _id: attempt.insertedId }); // a refused try is not a guess
-    return { ok: false, status: 429, error: siteTries > MAX_SITE_TRIES ? `Too many wrong codes for this website. Try again in ${LOCK_MINUTES} minutes.` : `Too many wrong codes. Try again in ${LOCK_MINUTES} minutes.` };
+  const userTries = await a.countDocuments({ user_id: uid(user), at: { $gte: since } });
+  if (userTries > MAX_TRIES) {
+    await a.deleteOne({ _id: attempt.insertedId });
+    await giveBack();
+    return { ok: false, status: 429, error: `Too many wrong codes from your account. Try again in ${LOCK_MINUTES} minutes.` };
   }
 
   const sc = await sitesCol();
   const site = await sc.findOne({ site_id: check.site_id });
   let secret;
-  try { secret = decryptJson(site.secret_enc).secret; } catch { return { ok: false, status: 500, error: "Site credential error. Reconnect the plugin." }; }
+  try { secret = decryptJson(site.secret_enc).secret; } catch {
+    await a.deleteOne({ _id: attempt.insertedId });
+    await giveBack();
+    return { ok: false, status: 500, error: "Site credential error. Reconnect the plugin." };
+  }
 
-  const now = currentStep();
   let matched = null;
-  // Current, previous and next step: a WordPress clock a few seconds off
-  // still works near a 30 second boundary.
-  for (const step of [now, now - 1, now + 1]) {
+  // Current and previous step only (QA CONN-15): a code typed a few seconds
+  // after it changed still works, a future code never does.
+  for (const step of acceptedSteps(nowMs)) {
     const want = Buffer.from(linkCode(secret, step));
     const got = Buffer.from(clean);
     if (want.length === got.length && timingSafeEqual(want, got)) { matched = step; break; }
   }
   if (matched == null) {
-    const left = MAX_TRIES - userTries;
-    return { ok: false, status: 400, error: left > 0 ? `That code is not right or has expired. ${left} tr${left === 1 ? "y" : "ies"} left.` : `Too many wrong codes. Try again in ${LOCK_MINUTES} minutes.` };
+    await lc.updateOne({ _id: check.site_id }, { $set: { last_wrong_at: new Date() } });
+    if (reserved.wrong >= MAX_SITE_TRIES) {
+      // This guess filled the website's allowance: lock it, longer each time.
+      const level = Math.min((reserved.level || 0) + 1, SITE_LOCKS_MS.length);
+      const until = new Date(Date.now() + siteLockMs(level));
+      await lc.updateOne({ _id: check.site_id }, { $set: { wrong: 0, level, locked_until: until } });
+      return { ok: false, status: 429, error: `That code is not right. ${siteLockedMessage(until)}`, locked_until: until };
+    }
+    const left = Math.min(MAX_TRIES - userTries, MAX_SITE_TRIES - reserved.wrong);
+    if (left <= 0) return { ok: false, status: 429, error: `That code is not right. Too many wrong codes from your account. Try again in ${LOCK_MINUTES} minutes.` };
+    return { ok: false, status: 400, error: `That code is not right or has expired. Type the code shown now on the DoctorFizz screen in WordPress (it changes every 30 seconds). ${left} tr${left === 1 ? "y" : "ies"} left.` };
   }
+  await giveBack(); // a right code is not a wrong guess
   try {
     await a.deleteOne({ _id: attempt.insertedId }); // a right code is not a wrong try
     await (await usedCol()).insertOne({ site_id: site.site_id, step: matched, at: new Date() });
@@ -275,6 +347,7 @@ export async function linkWebsite(user, website, code) {
   );
   if (!r.modifiedCount) return { ok: false, status: 409, error: "This website was just linked to another account." };
   await a.deleteMany({ $or: [{ user_id: uid(user) }, { _id: attempt.insertedId }] });
+  await lc.deleteOne({ _id: site.site_id }); // linked: the website's wrong code count starts again
   return { ok: true, site_id: site.site_id };
 }
 

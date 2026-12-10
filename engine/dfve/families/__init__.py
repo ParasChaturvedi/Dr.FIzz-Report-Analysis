@@ -109,7 +109,8 @@ def _latest_targets(site_id: str) -> tuple[list, object]:
     last = col("ve_targets").find_one({"site_id": site_id}, {"run_id": 1}, sort=[("created_at", -1)])
     if not last:
         return [], None
-    return list(col("ve_targets").find({"site_id": site_id, "run_id": last["run_id"]})), last["run_id"]
+    # Sorted by _id (insertion order): MongoDB does not promise an order without a sort (PDF-16, repeat-run determinism).
+    return list(col("ve_targets").find({"site_id": site_id, "run_id": last["run_id"]}).sort("_id", 1)), last["run_id"]
 
 
 def _latest_runs(site_id: str, prompt_set_version) -> tuple[list, object]:
@@ -125,7 +126,8 @@ def _latest_runs(site_id: str, prompt_set_version) -> tuple[list, object]:
     month = llm_runs.run_month(last) if last else None
     if month is None:
         return [], None
-    return list(col("ve_platform_runs").find({**q, **llm_runs.month_query(month)}).sort("captured_at", -1)), month
+    # _id breaks ties between runs captured at the same time, so the order never depends on the storage engine (PDF-16).
+    return list(col("ve_platform_runs").find({**q, **llm_runs.month_query(month)}).sort([("captured_at", -1), ("_id", 1)])), month
 
 
 def _gtm_snapshot(site_id: str) -> dict | None:
@@ -173,7 +175,7 @@ def build_ctx(site: dict, crawl: dict, *, crawl_id=None, keywords=None, gsc=_UNS
     prof = profile_mod.latest(site_id) if profile is _UNSET else profile
     kw_set = col("ve_keyword_sets").find_one({"site_id": site_id}, sort=[("version", -1)])
     ps = col("ve_prompt_sets").find_one({"site_id": site_id, "status": "active"}, sort=[("version", -1)])
-    prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}).sort("code", 1)) if ps else []
+    prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": ps["version"]}).sort([("code", 1), ("_id", 1)])) if ps else []
     targets, targets_run_id = _latest_targets(site_id)
     runs, runs_month = _latest_runs(site_id, ps["version"] if ps else None)
     gsc = _latest_snapshot("ve_gsc_snapshots", site_id) if gsc is _UNSET else gsc

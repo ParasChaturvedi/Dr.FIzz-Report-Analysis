@@ -666,7 +666,12 @@ def coverage(site_id: str, ms: datetime, plan: dict, eplan: dict) -> dict:
     return out
 
 
-def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
+def run(site: dict, prompt_set_version: int, job_id, progress=None, refresh_job_id=None) -> dict:
+    """One weekly pass (see the module doc). With refresh_job_id (REF-01, a re-pull refresh) it runs instead ONE extra
+    pass outside RUNS_PER_MONTH over the month plan's prompts and engines: run_number is the next number after every
+    run stored this month (never below RUNS_PER_MONTH + 1, so it never takes a weekly pass's number), and every run
+    doc carries refresh_pass True and refresh_job_id. Refresh runs never count as weekly passes here (G2: measure
+    counts passes_done without them). A retried refresh job fills only the rows its own pass is still missing."""
     site_id, host = site["site_id"], budget.bare_host(site.get("host") or "")
     prompts = list(col("ve_prompts").find({"site_id": site_id, "prompt_set_version": prompt_set_version}).sort("code", 1))
     if not prompts:
@@ -700,9 +705,18 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     done: dict = {}
     started: dict = {}
     last_seen = None
+    max_run, refresh_k, refresh_done = 0, None, {}
     for r in col("ve_platform_runs").find({"site_id": site_id, "engine": {"$in": list(ALL_ENGINES)}, **month_query(ms)},
-                                          {"prompt": 1, "engine": 1, "run_number": 1, "captured_at": 1, "status": 1}):
+                                          {"prompt": 1, "engine": 1, "run_number": 1, "captured_at": 1, "status": 1,
+                                           "refresh_pass": 1, "refresh_job_id": 1}):
         t = (r.get("prompt") or "").lower()
+        max_run = max(max_run, int(r.get("run_number") or 1))
+        if r.get("refresh_pass"):  # a refresh pass is not a weekly pass: it never moves the weekly schedule
+            if refresh_job_id is not None and str(r.get("refresh_job_id")) == str(refresh_job_id):
+                refresh_k = int(r.get("run_number") or 0) or refresh_k
+                if r.get("status") != "failed":
+                    refresh_done.setdefault((t, r["engine"]), set()).add(r.get("run_number"))
+            continue
         started.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
         if r.get("status") != "failed":
             done.setdefault((t, r["engine"]), set()).add(r.get("run_number") or 1)
@@ -724,9 +738,18 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     if not n or not runs_planned:
         return {"status": "ok", "runs": 0, "prompts": 0, "runs_per_prompt": runs_planned, "cached": False, **period,
                 "note": note or "No prompts fit this month's AI run budget."}
-    todo = [(p, e, k) for p in planned for e in engines
-            if p["_id"] in eprompts[e] and k <= eruns[e] and k not in done.get((p["prompt"].lower(), e), set())] if k >= 1 else []
-    if k > runs_planned or (not todo and k == runs_planned):
+    if refresh_job_id is not None:
+        k = refresh_k or max(RUNS_PER_MONTH, max_run) + 1
+        period.update(refresh_pass=True, refresh_job_id=str(refresh_job_id), refresh_run_number=k)
+        todo = [(p, e, k) for p in planned for e in engines
+                if p["_id"] in eprompts[e] and eruns[e] and k not in refresh_done.get((p["prompt"].lower(), e), set())]
+        if not todo:
+            return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": True,
+                    "run_number": k, **period, "note": f"The refresh pass (run {k}) is already done for this refresh; no AI engine was asked again."}
+    else:
+        todo = [(p, e, k) for p in planned for e in engines
+                if p["_id"] in eprompts[e] and k <= eruns[e] and k not in done.get((p["prompt"].lower(), e), set())] if k >= 1 else []
+    if refresh_job_id is None and (k > runs_planned or (not todo and k == runs_planned)):
         log.info("site %s: month's %s runs done, using cached data", site_id, runs_planned)
         return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": True, **period,
                 "note": f"This month's {runs_planned} run{'s' if runs_planned != 1 else ''} per prompt are done, so no AI engine was asked again; "
@@ -744,13 +767,17 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
         note = " ".join(x for x in [note, fit_note] if x)
     if not dfs_todo and not vps_todo:
         return {"status": "ok", "runs": 0, "prompts": n, "prompts_total": len(prompts), "runs_per_prompt": runs_planned, "cached": False, **period, "note": note}
-    if not same_week:
+    if refresh_job_id is not None:
+        if not refresh_k:
+            col(MONTH_PLANS).update_one({"_id": plan["_id"]}, {"$push": {"refresh_passes": {
+                "run_number": k, "started_at": now, "refresh_job_id": str(refresh_job_id)}}})
+    elif not same_week:
         col(MONTH_PLANS).update_one({"_id": plan["_id"]}, {"$push": {"passes": {"run_number": k, "started_at": now}}})
     brand_re = brand_regex(match_terms(site))
     comp_res = competitor_patterns(site)
     errors, full_answers, saved, failed = [], {}, [], []
     ctx = {"site_id": site_id, "host": host, "prompt_set_version": prompt_set_version, "runs_planned": runs_planned,
-           "week_start": ws, "month_start": ms, "tloc": tloc}
+           "week_start": ws, "month_start": ms, "tloc": tloc, "refresh_job_id": refresh_job_id}
 
     def one(pe):
         p, e, k = pe
@@ -796,7 +823,8 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None) -> dict:
     # Brands are read afterwards, for this pass and for any answer a crashed or capped job left pending.
     fill = fill_brands(site_id, ms, brand_re, full_answers)
     docs = list(col("ve_platform_runs").find({"_id": {"$in": [d["_id"] for d in saved]}}, {"cited": 1, "mentioned": 1}))
-    period["passes_done"] = max(passes_done, k if (docs or failed) else 0)
+    if refresh_job_id is None:
+        period["passes_done"] = max(passes_done, k if (docs or failed) else 0)
     cov = coverage(site_id, ms, plan, eplan)
     # Said whenever it is not the plain case (every planned prompt measured on DataForSEO, nothing failed).
     partial = any(c["measured"] < c["planned"] or c["failed"] or c["via"] == "vps" for c in cov.values())
@@ -818,6 +846,12 @@ def run_key(site_id: str, prompt_set_version, month_start_: datetime, prompt_id,
     """The unique identity of one stored AI run (ENG-06, unique index in db.ensure_indexes)."""
     return {"site_id": site_id, "prompt_set_version": prompt_set_version, "month_start": month_start_, "prompt_id": prompt_id,
             "engine": engine, "run_number": run_number}
+
+
+def _refresh_fields(ctx: dict) -> dict:
+    """refresh_pass and refresh_job_id on every run of a refresh pass (REF-01; G2's measure leaves them out of passes_done)."""
+    rj = ctx.get("refresh_job_id")
+    return {"refresh_pass": True, "refresh_job_id": str(rj)} if rj is not None else {}
 
 
 def save_run(ctx: dict, p: dict, k: int, r: dict, brand_re, comp_res) -> dict:
@@ -844,6 +878,7 @@ def save_run(ctx: dict, p: dict, k: int, r: dict, brand_re, comp_res) -> dict:
         "source": r.get("source") or ("dataforseo_serp" if r["engine"] in SERP_ENGINES else "dataforseo_llm_responses"),
         "via": r.get("via") or "dataforseo", "status": "ok", "error": None, "error_code": None,
         "proxy": r.get("proxy"), "parse_confidence": r.get("parse_confidence"),
+        **_refresh_fields(ctx),
     }
     got = col("ve_platform_runs").find_one_and_update(key, {"$set": doc}, upsert=True, return_document=True, projection={"_id": 1})
     doc["_id"] = got["_id"]
@@ -869,6 +904,7 @@ def save_failed(ctx: dict, p: dict, k: int, engine: str, code: str, reason: str,
         "answer": "", "answer_chars": 0, "answer_truncated": False, "fan_out_queries": [], "cost_usd": None,
         "source": "vps_anthropic_api" if (via == "vps" and engine == "claude") else ("vps_browser" if via == "vps" else "dataforseo"),
         "via": via, "status": "failed", "error": str(reason)[:500], "error_code": code,
+        **_refresh_fields(ctx),
     }
     got = col("ve_platform_runs").find_one_and_update(key, {"$set": doc}, upsert=True, return_document=True, projection={"_id": 1})
     doc["_id"] = got["_id"]

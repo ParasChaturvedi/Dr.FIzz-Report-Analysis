@@ -25,6 +25,10 @@
 //   { action: "profile_get", site_id }                                     → business profile (or a draft from the site) + history
 //   { action: "profile_save", site_id, profile: {...} }                    → new business profile version
 //   { action: "bing_connect", site_id, api_key } | { action: "bing_pull" | "bing_disconnect", site_id }
+//                                        bing_pull and google_pull queue an engine job (B9-01): HTTP 202
+//                                        { ok, queued: true, job_id, already }; poll job_status for the result
+//   { action: "job_status", site_id, job_id } → one engine job of this website: { ok, job: {id, type, status, result, error, ...} }
+//   { action: "feedback_auto", site_id, on: true|false } → admin only: Stage 07 auto feedback (ve_site_settings.auto_feedback)
 //   { action: "bing_submit", site_id, urls: [url] }                       → submit URLs to Bing within the daily quota
 //   { action: "csv_import", site_id, engine: "google"|"bing"|"google_ai"|"bing_ai", csv }
 //                                        → Search Console or Bing export, Search Console generative AI
@@ -46,7 +50,7 @@ import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
-import { ANALYZE_COUNTRIES, enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { ANALYZE_COUNTRIES, enqueueAnalyze, enqueuePull, jobStatus } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBingUrls } from "@/lib/plugin/bingSite";
 import { connectClarity, disconnectClarity, getClarityConn, pullClarity } from "@/lib/plugin/claritySite";
 import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
@@ -57,6 +61,7 @@ import { markRequested } from "@/lib/plugin/applyFollowup";
 import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
 import { DECIDABLE, DECISIONS, decisionUpdate } from "@/lib/plugin/recDecision";
 import { ALLOWANCES, refreshState, requestRefresh, setRefreshAllowance } from "@/lib/plugin/refreshPolicy";
+import { setAutoFeedback } from "@/lib/plugin/refreshCore";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -68,11 +73,12 @@ const json = (d, status = 200) => NextResponse.json(d, { status, headers: noStor
 const LOGGED = { check: "checked a website", link: "linked a website", add_url: "added a website by URL", verify: "verified a website", unlink: "unlinked a website", renew: "asked for a key renewal",
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
   keyword_edit: "renamed a shortlist keyword", prompt_edit: "changed a prompt", weights_save: "saved the scoring weights",
-  bing_connect: "connected Bing Webmaster", bing_pull: "pulled Bing data", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
-  google_select: "chose Google properties", google_pull: "pulled Google data", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
+  bing_connect: "connected Bing Webmaster", bing_pull: "queued a Bing data pull", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
+  google_select: "chose Google properties", google_pull: "queued a Google data pull", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
   indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
   clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity",
-  shortlist_suggestion: "decided a shortlist suggestion", refresh: "asked for a data refresh", refresh_allowance: "set the data refresh allowance" };
+  shortlist_suggestion: "decided a shortlist suggestion", refresh: "asked for a data refresh", refresh_allowance: "set the data refresh allowance",
+  feedback_auto: "set shortlist auto feedback" };
 
 export async function POST(req) {
   const user = await sessionUser(req);
@@ -89,6 +95,7 @@ export async function POST(req) {
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
       : body.action === "shortlist_suggestion" ? ` ${body.decision === "accept" ? "accepted" : body.decision === "dismiss" ? "dismissed" : String(body.decision || "").slice(0, 20)}${body.decision === "accept" && (Array.isArray(body.keywords) || Array.isArray(body.prompt_ids)) ? ` (${Array.isArray(body.keywords) ? body.keywords.length : "all"} keywords, ${Array.isArray(body.prompt_ids) ? body.prompt_ids.length : "all"} prompts)` : ""}`
       : body.action === "refresh_allowance" ? ` (${String(body.allowance || "").slice(0, 20)})`
+      : body.action === "feedback_auto" ? ` (${body.on === true ? "on" : body.on === false ? "off" : "invalid"})`
       : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
       : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
     await logActivity({ userId: user._id, email: user.email, type: "website", path: "/my-website",
@@ -146,7 +153,7 @@ async function handle(req, user, body) {
     let _id;
     try { _id = new ObjectId(String(body.id)); } catch { return json({ error: "Recommendation not found." }, 404); }
     const col = await veCol(VE.recommendations);
-    const rec = await col.findOne({ _id, site_id: found.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1 } });
+    const rec = await col.findOne({ _id, site_id: found.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1, rule_ids: 1, members: 1 } });
     const d = decisionUpdate({ decision, reason: body.reason, by: `app:${String(user.email || "").toLowerCase()}`, rec });
     if (d.error) return json({ error: d.error }, 400);
     if (!rec) return json({ error: "Recommendation not found or already decided." }, 404);
@@ -169,6 +176,20 @@ async function handle(req, user, body) {
     }
     const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
+  }
+  if (action === "job_status") {
+    // getVisibleSite: a client only reaches jobs of the websites linked to their own account.
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    const job = await jobStatus(found.site.site_id, body.job_id);
+    return job ? json({ ok: true, job }) : json({ error: "Job not found." }, 404);
+  }
+  if (action === "feedback_auto") {
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (!isKeyAdmin(user)) return json({ error: "Only the DoctorFizz admin can switch auto feedback." }, 403);
+    const r = await setAutoFeedback(veCol, { site: found.site, on: body.on, by: `app:${String(user.email || "").toLowerCase()}` });
+    return r.ok ? json(r) : json({ error: r.error }, 400);
   }
   if (action === "refresh_state" || action === "refresh" || action === "refresh_allowance") {
     // getVisibleSite: a client only reaches the websites linked to their own account (404 otherwise).
@@ -212,7 +233,8 @@ async function handle(req, user, body) {
     if (action === "bing_pull") {
       const conn = await getBingConn(sid);
       if (!conn) return json({ error: "Connect Bing Webmaster first." }, 409);
-      return json({ ok: true, pull: await pullBing(found.site, conn) });
+      const r = await enqueuePull(found.site, "bing_pull", { by });
+      return r.ok ? json({ ok: true, queued: true, job_id: r.job_id, already: r.already }, 202) : json({ error: r.error }, 503);
     }
     if (action === "bing_submit") {
       if (!(await getBingConn(sid))) return json({ error: "Connect Bing Webmaster first." }, 409);
@@ -350,9 +372,9 @@ async function handle(req, user, body) {
       }
       if (action === "google_pull") {
         if (conn.status !== "connected") return json({ error: "Choose the Search Console and GA4 properties first." }, 409);
-        const pull = await pullGoogle(found.site, conn);
-        if (gtmState(conn) === "connected") pull.gtm = await pullGtm(found.site, conn);
-        return json({ ok: true, pull });
+        // Search Console, GA4 and (with a chosen container) Tag Manager, pulled by the engine job (B9-01).
+        const r = await enqueuePull(found.site, "google_pull", { by: `app:${String(user.email || "").toLowerCase()}` });
+        return r.ok ? json({ ok: true, queued: true, job_id: r.job_id, already: r.already }, 202) : json({ error: r.error }, 503);
       }
     } catch (e) {
       return json({ error: `Google: ${String(e?.message || e).slice(0, 200)}` }, 502);

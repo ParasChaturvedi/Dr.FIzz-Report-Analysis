@@ -351,13 +351,22 @@ def write_recs(site_id: str, crawl_id, targets: list[dict], run_id) -> dict:
         if r["status"] == "proposed" and key not in fired:
             rc.update_one({"_id": r["_id"], "status": "proposed"}, {"$set": {"status": "resolved", "resolved_at": t, "resolved_by_target_run": str(run_id)}})
             resolved += 1
-    new = [d for d in docs if (d["rule_id"], d["cluster_key"]) not in open_]
+    # B9-05: a rec or finding without evidence (rules.has_evidence) is not saved; it still counts as fired above,
+    # so an open rec is never resolved because this run's evidence was missing.
+    from . import rules
+    dropped: dict = {}
+    for d in docs + findings:
+        if not rules.has_evidence(d):
+            dropped[d["rule_id"]] = dropped.get(d["rule_id"], 0) + 1
+    new = [d for d in docs if (d["rule_id"], d["cluster_key"]) not in open_ and rules.has_evidence(d)]
+    findings = [f for f in findings if rules.has_evidence(f)]
     if new:
         rc.insert_many(new)
     if findings:
         col("ve_findings").delete_many({"site_id": site_id, "crawl_id": crawl_id, "rule_id": CANNIBAL_RULE})
         col("ve_findings").insert_many(findings)
-    return {"new": len(new), "resolved": resolved, "create_topics": len(groups), "cannibal_groups": len(cann)}
+    return {"new": len(new), "resolved": resolved, "create_topics": len(groups), "cannibal_groups": len(cann),
+            "dropped_no_evidence": dropped}
 
 
 def run(site: dict, run_id=None) -> dict:

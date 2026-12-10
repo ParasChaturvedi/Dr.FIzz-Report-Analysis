@@ -1,10 +1,11 @@
 // POST /api/plugin/inventory   (signed by the plugin)
 // Receives the site's content inventory (published posts/pages + their SEO meta)
 // in batches. Each batch is stored immutably under its sync_id; when every batch
-// of a sync has arrived, the site's last_inventory pointer moves to it.
+// of a sync has arrived, the site's last_inventory pointer moves to it and older
+// syncs of the site are pruned (the 2 newest sync_ids stay).
 // Body: { sync_id, batch, total_batches, total_items, items: [...] }
 import { NextResponse } from "next/server";
-import { ensurePluginIndexes, inventoryCol, touchSite, verifySignedRequest } from "@/lib/plugin/sites";
+import { authErrorBody, ensurePluginIndexes, inventoryCol, pruneInventory, touchSite, verifySignedRequest } from "@/lib/plugin/sites";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,7 +41,7 @@ function cleanItem(it = {}) {
 
 export async function POST(req) {
   const v = await verifySignedRequest(req);
-  if (v.error) return NextResponse.json({ ok: false, error: v.error, code: v.code || null }, { status: v.status });
+  if (v.error) return NextResponse.json(authErrorBody(v), { status: v.status });
   const { site, body } = v;
 
   const syncId = s(body.sync_id, 64);
@@ -81,5 +82,8 @@ export async function POST(req) {
     set.last_inventory = { sync_id: syncId, items: agg[0]?.n || 0, batches: totalBatches, completed_at: new Date() };
   }
   await touchSite(site.site_id, set);
+  // Retention (QA CONN-09): once the pointer is on the completed sync, keep it and the newest other
+  // sync of this site; older batches of this site only are deleted. Never fails the upload.
+  if (complete) { try { await pruneInventory(site.site_id, syncId, col); } catch { /* retried at the next completed sync */ } }
   return NextResponse.json({ ok: true, received, total_batches: totalBatches, complete });
 }

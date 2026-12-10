@@ -190,3 +190,22 @@ Batches are grouped so that no two batches in the same wave edit the same file. 
 | Batch | IDs | Files |
 |---|---|---|
 | R1 Signed release and version gating | CONN-03, CONN-18, G02 | includes/class-dfve-updater.php, release build script, public/downloads/doctorfizz-visibility.json and versioned zips, app version checks, SitesPanel update badge. Ship 0.5.1 only after P1 to P2, C1 and the PHP suite plus the Rank Math/Yoast staging test pass. |
+
+## Status 2026-12-10 (wave after e7df847, reviewed READY, uncommitted, not deployed)
+
+The full line per ID is in MASTER-PENDING.md. "Fixed, pending deploy" means the code and tests are done in ~/dev/drfizz and ship with the next engine (VPS) and app (Vercel) deploy.
+
+| ID | Status |
+|---|---|
+| ENG-02 | Fixed, pending deploy (engine). Production backfill (llm_runs.rescore_runs) is for the owner |
+| ENG-07 | Fixed, pending deploy (engine caps already deployed; Claude spend in SitesPanel, admin only) |
+| ENG-09 | Fixed, pending deploy (both sides of the deltas on the shared baseline prompts) |
+| ENG-16 | Engine deployed; SitesPanel, PDF and admin console display fixed, pending deploy. Open: plugin dashboard |
+| G10 | Engine deployed; SitesPanel and PDF display fixed, pending deploy. Open: Bots.php + plugin UI (P4) |
+| CONN-08 | Fixed, pending deploy |
+| CONN-09 | App part fixed, pending deploy. Open: plugin part (C3) |
+| CONN-13 | App part fixed, pending deploy. Open: plugin part |
+| CONN-15 | App part fixed, pending deploy (escalating lock). Open: 8 character code in the plugin |
+| CONN-16 | App part fixed, pending deploy (code clock + server_time). Open: plugin offset (C1) |
+| CONN-18 | App part fixed, pending deploy. Open: G02 release (0.5.1, PARAS-15) |
+| CONN-21 | Fixed, pending deploy |

@@ -396,6 +396,7 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
     html_el = soup.find("html")
     scripts = len(soup.find_all("script"))
     entity = extract_entity_text(soup)  # JSON-LD names, tables and footer text for the brand and facts families
+    data_refs = extract_data_refs(soup, final_url, host)  # before _text_words removes the inline scripts
     words = _text_words(soup)
     main = extract_main_content(soup, final_url, host)  # opening text and paragraphs for the answer first and evidence families
     clarity_found, clarity_id = clarity_tag(html)
@@ -413,6 +414,7 @@ def parse_page(url: str, final_url: str, html: str, host: str) -> dict:
         "clarity_tag": clarity_found, "clarity_project_id": clarity_id,
         **main,
         **entity,
+        "data_refs": data_refs,
         **tag_ids,
     }
 
@@ -459,6 +461,143 @@ def extract_entity_text(soup: BeautifulSoup) -> dict:
     foot = soup.find("footer")
     footer = re.sub(r"\s+", " ", foot.get_text(" ", strip=True)).strip()[:ENTITY_FOOTER_CHARS] if foot else None
     return {"schema_names": names, "tables": tables, "footer_text": footer or None}
+
+
+# ── data files referenced by pages (PDF-08, brand family) ──
+# CSV and JSON files that pages load outside their HTML (download links, script src,
+# data-src, fetch() calls with a literal URL in inline scripts). Same host only; a
+# bounded number is fetched after the page crawl; the rest are listed with the reason.
+DATA_FILE_EXT = re.compile(r"\.(csv|json)$", re.I)
+DATA_FILES_MAX = 20
+DATA_FILE_MAX_BYTES = 1_000_000
+DATA_REFS_PER_PAGE = 50
+DATA_FILES_LISTED = 200
+_FETCH_URL = re.compile(r"""\bfetch\(\s*(['"`])([^'"`$\s{}]+)\1\s*[,)]""")
+
+
+def _data_path(u: str) -> bool:
+    return bool(DATA_FILE_EXT.search(urlparse(u).path or ""))
+
+
+def extract_data_refs(soup: BeautifulSoup, final_url: str, host: str) -> list[dict]:
+    """[{url, via}] for same host CSV and JSON files the page references: a href or any src
+    ending .csv or .json, data-src ending .csv or .json, and fetch() calls with a literal URL in
+    inline scripts (any path: whether it really is a data file is decided by its content type
+    when it is fetched). In page order, no repeats, capped."""
+    out, seen = [], set()
+
+    def add(raw, via, need_ext=True):
+        raw = (raw or "").strip()
+        if not raw or raw.startswith(("data:", "javascript:", "mailto:", "#")):
+            return
+        try:
+            u = urljoin(final_url, raw)
+            if urlparse(u).scheme not in ("http", "https") or not same_site(u, host) or (need_ext and not _data_path(u)):
+                return
+            u = norm_url(u)
+        except ValueError:  # a malformed URL (e.g. a broken IPv6 host) is not a data file reference
+            return
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in u):  # control characters: httpx refuses the URL
+            return
+        if u not in seen and len(out) < DATA_REFS_PER_PAGE:
+            seen.add(u)
+            out.append({"url": u, "via": via})
+
+    for el in soup.find_all(True):
+        if el.name == "a" and el.get("href"):
+            add(el["href"], "a href")
+        if el.get("src"):
+            add(el["src"], f"{el.name} src")
+        if el.name == "object" and el.get("data"):
+            add(el["data"], "object data")
+        if el.get("data-src"):
+            add(el["data-src"], "data-src")
+        if el.name == "script" and not el.get("src") and el.string:
+            for m in _FETCH_URL.finditer(el.string):
+                add(m.group(2), "fetch()", need_ext=False)
+    return out
+
+
+def _data_type(ctype: str) -> bool:
+    ctype = (ctype or "").lower()
+    return ctype in DATA_TYPES or ctype.endswith("+json")
+
+
+def fetch_data_files(c: httpx.Client, pages: list[dict], host: str, allowed=None, max_files: int = DATA_FILES_MAX,
+                     max_bytes: int = DATA_FILE_MAX_BYTES) -> tuple[list[dict], dict]:
+    """Fetch up to max_files same host data files referenced by the crawled pages (data_refs),
+    one at a time, each read up to max_bytes. Files already fetched as crawl pages are not fetched
+    again (their text is on the page record). Returns (files, summary): files are
+    [{url, final_url, status, content_type, bytes, referenced_by, via, text}] for files whose text
+    was read; summary lists every referenced file that was not read, with the reason."""
+    crawled = {p.get("url") for p in pages} | {p.get("final_url") for p in pages if p.get("final_url")}
+    refs: dict[str, dict] = {}
+    for p in pages:
+        for r in p.get("data_refs") or []:
+            e = refs.setdefault(r["url"], {"referenced_by": [], "via": []})
+            if p["url"] not in e["referenced_by"] and len(e["referenced_by"]) < 5:
+                e["referenced_by"].append(p["url"])
+            if r["via"] not in e["via"]:
+                e["via"].append(r["via"])
+    files, fetched, not_fetched, already = [], [], [], []
+    tried = 0
+    for u, e in refs.items():
+        if u in crawled:
+            already.append(u)
+            continue
+        if allowed is not None and not allowed(u):
+            not_fetched.append({"url": u, "reason": "blocked by robots.txt"})
+            continue
+        if tried >= max_files:
+            not_fetched.append({"url": u, "reason": f"over the cap of {max_files} data files per crawl"})
+            continue
+        tried += 1
+        try:
+            with c.stream("GET", u) as r:
+                ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
+                final = norm_url(str(r.url))
+                size = r.headers.get("content-length")
+                if r.status_code != 200:
+                    not_fetched.append({"url": u, "reason": f"HTTP {r.status_code}"})
+                    continue
+                if not same_site(final, host):
+                    not_fetched.append({"url": u, "reason": f"redirected off the site to {final}"})
+                    continue
+                if not _data_type(ctype) and not (_data_path(final) and "html" not in ctype):
+                    not_fetched.append({"url": u, "reason": f"not a data file (content type {ctype or 'missing'})"})
+                    continue
+                if size and size.isdigit() and int(size) > max_bytes:
+                    not_fetched.append({"url": u, "reason": f"larger than {max_bytes} bytes ({size} bytes)"})
+                    continue
+                buf = bytearray()
+                for chunk in r.iter_bytes():
+                    buf += chunk
+                    if len(buf) > max_bytes:
+                        break
+                if len(buf) > max_bytes:
+                    not_fetched.append({"url": u, "reason": f"larger than {max_bytes} bytes"})
+                    continue
+                text = bytes(buf).decode(r.encoding or "utf-8", errors="replace")
+        except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError, ValueError) as ex:
+            not_fetched.append({"url": u, "reason": f"request failed ({type(ex).__name__})"})
+            continue
+        rec = {"url": u, "final_url": final, "status": 200, "content_type": ctype, "bytes": len(buf),
+               "referenced_by": e["referenced_by"], "via": e["via"]}
+        fetched.append(rec)
+        files.append({**rec, "text": text})
+    summary = {"referenced": len(refs), "max_files": max_files, "max_bytes": max_bytes, "fetched": fetched,
+               "already_crawled": already[:DATA_FILES_LISTED], "not_fetched": not_fetched[:DATA_FILES_LISTED],
+               "not_fetched_count": len(not_fetched), "not_fetched_reasons": _reason_counts(not_fetched)}
+    return files, summary
+
+
+def _reason_counts(not_fetched: list[dict]) -> dict:
+    """{reason without its detail: count} over every file not read (the listed ones are capped)."""
+    why = {}
+    for x in not_fetched:
+        k = x["reason"].split(" (")[0].split(" to http")[0]
+        why[k] = why.get(k, 0) + 1
+    return why
 
 
 def fetch_page(c: httpx.Client, url: str, host: str) -> dict:
@@ -813,9 +952,17 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
             if p.get("status") is not None:
                 link_status.setdefault(p["url"], p["status"])
 
+        # CSV and JSON files the pages load outside their HTML (brand family): a bounded number, same host, robots.txt respected.
+        data_files, disc["data_files"] = fetch_data_files(c, pages, host, allowed=lambda u: rp.can_fetch(config.USER_AGENT, u))
+        if disc["data_files"]["not_fetched_count"]:
+            why = disc["data_files"]["not_fetched_reasons"]
+            disc["notes"].append(f'{disc["data_files"]["not_fetched_count"]} data files referenced by pages were not read: '
+                                 + "; ".join(f"{n} {k}" for k, n in why.items()) + ".")
+
     disc["blocked_by_robots"] = blocked_by_robots[:200]
     blog_inventory = build_blog_inventory(disc, pag_posts, pages)
     return {"status": "ok", "error": None, "pages": pages, "discovery": disc, "link_status": link_status, "blog_inventory": blog_inventory,
             "llms_txt_text": llms_text,
+            "data_files": data_files,  # [{url, ..., text}]: read by the brand family, not stored (the summary is in discovery)
             "link_redirects": link_redirect_map(pages, link_checked),
             "host": host, "base": base, "started_at": started, "finished_at": datetime.now(timezone.utc)}

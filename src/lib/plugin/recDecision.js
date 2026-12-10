@@ -22,8 +22,13 @@ export function decisionUpdate({ decision, reason, by, rec, now = new Date() }) 
   if (decision === "rejected" && why && why.length < REASON_MIN) {
     return { error: `A reason needs at least ${REASON_MIN} characters, or leave it empty.` };
   }
+  // A merged rec (QA G05: one rec for every rule on the page and field with the same text) is decided once for all
+  // its rules: the exception also keeps each rule's evidence, so the engine reopens it when any of them changes.
+  const merged = Array.isArray(rec?.members) && rec.members.length
+    ? { rule_ids: rec.rule_ids || rec.members.map((m) => m.rule_id), member_evidence: rec.members.map((m) => ({ rule_id: m.rule_id, key: m.key, evidence: m.evidence ?? null })) }
+    : {};
   const exception = decision !== "approved" && why
-    ? { reason: why, decided_at: now, by, evidence: rec?.evidence ?? null }
+    ? { reason: why, decided_at: now, by, evidence: rec?.evidence ?? null, ...merged }
     : null;
   return { set: { status: decision, decided_at: now, decided_by: by, exception } };
 }

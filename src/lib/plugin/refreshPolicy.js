@@ -1,13 +1,13 @@
 // src/lib/plugin/refreshPolicy.js
 // App wiring for the data refresh allowance (logic and storage rules in refreshCore.js).
 import { getCollection } from "@/lib/cache/mongo";
-import { getBudget } from "@/lib/plugin/budget";
+import { getBudget, getGlobalBudget } from "@/lib/plugin/budget";
 import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import * as core from "@/lib/plugin/refreshCore";
 
 const col = (name) => getCollection(name);
 // Set DFVE_REFRESH_REPULL=1 once the engine re-pulls paid data for refresh jobs (payload.refresh, see follow ups).
-const deps = () => ({ getBudget, enqueue: enqueueAnalyze, engineRepull: process.env.DFVE_REFRESH_REPULL === "1" });
+const deps = () => ({ getBudget, getGlobalBudget, enqueue: enqueueAnalyze, engineRepull: process.env.DFVE_REFRESH_REPULL === "1" });
 
 export const ALLOWANCES = core.ALLOWANCES;
 export const refreshState = (site, isAdmin) => core.refreshState(col, deps(), { site, isAdmin });

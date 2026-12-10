@@ -23,7 +23,23 @@ coverage   = share of the rule weight that was checked this run. A rule whose
 Accepted exceptions (a finding marked not applicable, or rejected with a reason)
 leave numerator and denominator while the evidence is the same; when the evidence
 changes they count again.
-points (per failing rule) = score points the site gains when that rule passes."""
+points (per failing rule) = score points the site gains when that rule passes.
+
+Each check row and each blocker also carries (GOAL-12, GOAL-04):
+  evidence  {finding_count, urls (up to 5 failing URLs), queries (up to 5 queries
+            or prompts named in the findings' evidence)}: the findings behind it.
+  fix_by    who fixes it: "theme" (the rule says so in v1.yaml: the theme or the
+            site owner changes it, the plugin cannot), "plugin_auto" (only for rules
+            v1.yaml marks so), "approve_apply" (an open recommendation of the rule
+            carries an apply payload the owner can approve), else "manual".
+  open_recs open recommendations of the rule (when measure passes them).
+Theme fixes (site.lang_missing, site.viewport_missing, page.needs_js,
+clarity.js_errors) stay inside the scores and count exactly as before: the site
+owner can fix them, so 100 is still reachable. fix_by only says who does the fix.
+
+plan_to_100 (GOAL-11): every failing checked rule ordered by points, with the
+score expected after each step (cumulative; 100 only when every check ran, the
+same 99 rule as the score), and the checks that did not run with the reason."""
 from __future__ import annotations
 
 import hashlib
@@ -33,6 +49,9 @@ import re
 from . import ruleset
 
 PAGE_COUNT_FETCHED = {"page.unreachable", "page.http_error", "page.sitemap_redirect"}
+OPEN_REC_STATUSES = ("proposed", "approved", "applied_not_fixed")
+FIX_BY_RULESET = ("theme", "plugin_auto")
+EVIDENCE_MAX = 5
 
 
 def cfg() -> dict:
@@ -67,10 +86,54 @@ def exception_hash(rec: dict) -> str | None:
     return ex.get("evidence_hash") or evidence_hash(ex.get("evidence") if ex.get("evidence") is not None else rec.get("evidence")) or "none"
 
 
+def member_hash(rec: dict, m: dict) -> str | None:
+    """The evidence hash a merged rec's own exception (dfve/rec_merge.py) was decided on, for one member (rule):
+    the member's evidence the decision stored (exception.member_evidence, written by the app), else the rec's
+    exception hash for the primary rule, else the member's evidence (frozen while the rec is an exception)."""
+    ex = rec.get("exception") if isinstance(rec.get("exception"), dict) else {}
+    for me in ex.get("member_evidence") or []:
+        if isinstance(me, dict) and list(me.get("key") or []) == list(m.get("key") or []):
+            return evidence_hash(me.get("evidence")) or "none"
+    if m.get("rule_id") == rec.get("rule_id"):
+        return exception_hash(rec)
+    return evidence_hash(m.get("evidence")) or "none"
+
+
+def member_exceptions(rec: dict) -> list[tuple]:
+    """[(rule_id, {status, reason, evidence_hash, decided_at})] of a merged rec (QA G05): every member when the rec
+    as a whole is an accepted exception, else the members that keep their own exception."""
+    out = []
+    rec_h = exception_hash(rec)
+    for m in rec.get("members") or []:
+        mex = m.get("exception") if isinstance(m.get("exception"), dict) else None
+        if mex and str(mex.get("reason") or "").strip():
+            out.append((m.get("rule_id"), {"status": mex.get("status") or rec.get("status"), "reason": str(mex["reason"]).strip(),
+                                           "evidence_hash": mex.get("evidence_hash") or evidence_hash(m.get("evidence")) or "none",
+                                           "decided_at": mex.get("decided_at")}))
+        elif rec_h:
+            out.append((m.get("rule_id"), {"status": rec["status"], "reason": str(rec["exception"]["reason"]).strip(),
+                                           "evidence_hash": member_hash(rec, m), "decided_at": rec.get("decided_at")}))
+    return out
+
+
+# Recs that may carry an accepted exception: a rec marked as one, or a merged rec whose members keep their own.
+EXCEPTION_PROJECTION = {"rule_id": 1, "url": 1, "status": 1, "exception": 1, "evidence": 1, "decided_at": 1, "members": 1}
+
+
+def exception_filter(site_id: str) -> dict:
+    return {"site_id": site_id, "$or": [{"status": {"$in": list(EXCEPTION_STATUSES)}, "exception": {"$ne": None}},
+                                        {"status": {"$in": list(OPEN_REC_STATUSES) + ["applied", *EXCEPTION_STATUSES]}, "members.exception": {"$type": "object"}}]}
+
+
 def exceptions_of(recs) -> dict:
-    """{(rule_id, norm_url): {status, reason, evidence_hash, decided_at}} for the accepted exceptions among recs."""
+    """{(rule_id, norm_url): {status, reason, evidence_hash, decided_at}} for the accepted exceptions among recs.
+    A merged rec (members, QA G05) gives one entry per rule it covers."""
     out = {}
     for r in recs:
+        if r.get("members"):
+            for rid, ex in member_exceptions(r):
+                out[(rid, norm_url(r.get("url")))] = ex
+            continue
         h = exception_hash(r)
         if h:
             out[(r.get("rule_id"), norm_url(r.get("url")))] = {"status": r["status"], "reason": str(r["exception"]["reason"]).strip(),
@@ -85,12 +148,67 @@ def all_rules() -> dict:
     for sec in ("crawl", "signals"):
         for rid, r in ((data.get(sec) or {}).get("rules") or {}).items():
             if isinstance(r, dict) and r.get("family"):
-                out[rid] = {"family": r["family"], "priority": r.get("priority") or 3, "name": r.get("name") or rid, "rule_family": None}
+                out[rid] = {"family": r["family"], "priority": r.get("priority") or 3, "name": r.get("name") or rid, "rule_family": None,
+                            "fix_by": r.get("fix_by")}
     for fname, fam in (data.get("families") or {}).items():
         for rid, r in ((fam or {}).get("rules") or {}).items():
             if isinstance(r, dict) and r.get("family"):
-                out[rid] = {"family": r["family"], "priority": r.get("priority") or 3, "name": r.get("name") or rid, "rule_family": fname}
+                out[rid] = {"family": r["family"], "priority": r.get("priority") or 3, "name": r.get("name") or rid, "rule_family": fname,
+                            "fix_by": r.get("fix_by")}
     return out
+
+
+def fix_by(rule_id: str, has_apply: bool = False, rules: dict | None = None) -> str:
+    """Who fixes a rule: "theme" or "plugin_auto" when v1.yaml marks the rule so, "approve_apply" when an open
+    recommendation of the rule carries an apply payload, else "manual"."""
+    marked = ((rules if rules is not None else all_rules()).get(rule_id) or {}).get("fix_by")
+    if marked in FIX_BY_RULESET:
+        return marked
+    return "approve_apply" if has_apply else "manual"
+
+
+def _open_rule_ids(r: dict) -> list:
+    """The rules an open rec is open for: a merged rec's members, less those that keep their own accepted exception."""
+    if r.get("members"):
+        return list(dict.fromkeys(m.get("rule_id") for m in r["members"]
+                                  if not str(((m.get("exception") or {}) if isinstance(m.get("exception"), dict) else {}).get("reason") or "").strip()))
+    return list(r.get("rule_ids") or [r["rule_id"]])
+
+
+def open_recs_by_rule(recs) -> dict:
+    """{rule_id: {"open": n, "apply": bool}} over open recommendations (statuses OPEN_REC_STATUSES); a merged rec
+    counts once for each rule it covers (members that keep their own exception left out)."""
+    out: dict = {}
+    for r in recs:
+        if r.get("status") not in OPEN_REC_STATUSES or not r.get("rule_id"):
+            continue
+        for rid in _open_rule_ids(r):  # a merged rec (QA G05) is open for every rule it covers
+            x = out.setdefault(rid, {"open": 0, "apply": False})
+            x["open"] += 1
+            x["apply"] = x["apply"] or bool(r.get("apply"))
+    return out
+
+
+_Q_ONE = ("query", "keyword", "prompt")
+_Q_MANY = ("queries", "keywords", "prompts")
+
+
+def evidence_of(findings: list[dict]) -> dict:
+    """{finding_count, urls, queries}: up to EVIDENCE_MAX failing URLs and queries or prompts from the findings' evidence."""
+    urls, queries = [], []
+    for f in findings:
+        u = f.get("url")
+        if u and u not in urls and len(urls) < EVIDENCE_MAX:
+            urls.append(u)
+        if len(queries) >= EVIDENCE_MAX:
+            continue
+        ev = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        for src in (ev, ev.get("metrics") if isinstance(ev.get("metrics"), dict) else {}):
+            vals = [src.get(k) for k in _Q_ONE] + [x for k in _Q_MANY if isinstance(src.get(k), list) for x in src[k]]
+            for v in vals:
+                if isinstance(v, str) and v.strip() and v.strip() not in queries and len(queries) < EVIDENCE_MAX:
+                    queries.append(v.strip()[:200])
+    return {"finding_count": len(findings), "urls": urls, "queries": queries}
 
 
 def _lookup(table: dict, rule_id: str):
@@ -166,16 +284,18 @@ SOURCE_NAMES = {"gsc": "Search Console", "bing": "Bing Webmaster", "ga4": "GA4",
 
 
 def compute(crawl: dict | None, findings: list[dict], *, exceptions: dict | None = None, fresh: set | None = None,
-            crawled_urls: set | None = None) -> dict:
+            crawled_urls: set | None = None, recs: dict | None = None) -> dict:
     """Both scores from one crawl. exceptions: {(rule_id, norm_url): {status, reason, evidence_hash, decided_at}};
     fresh: data sources with a snapshot inside their freshness window ({"gsc", "bing", "ga4"});
-    crawled_urls: normalised URLs the crawl fetched (empty or None: no filter)."""
+    crawled_urls: normalised URLs the crawl fetched (empty or None: no filter);
+    recs: open recommendations per rule (open_recs_by_rule), for fix_by and open_recs on each row."""
     c = cfg()
     fresh = fresh or set()
     exceptions = exceptions or {}
     rules = all_rules()
     site_rules = set(c.get("site_rules") or [])
     outside = c.get("outside_urls") or []
+    recs = recs or {}
     out = {"method": method_version(), "seo": None, "geo": None, "accepted_exceptions": [], "reraised": [], "unmapped_rules": []}
     if not crawl:
         for s in ("seo", "geo"):
@@ -198,7 +318,9 @@ def compute(crawl: dict | None, findings: list[dict], *, exceptions: dict | None
         score, pname = part.split(".", 1)
         w = _prio_weight(spec["priority"])
         row = {"rule_id": rid, "name": spec["name"], "weight": w, "scope": "site" if rid in site_rules else ("count" if rid in (c.get("denominators") or {}) else "page"),
-               "checked": False, "reason": None, "failing": 0, "denominator": None, "pass_share": None, "excepted": 0, "points": 0.0}
+               "checked": False, "reason": None, "failing": 0, "denominator": None, "pass_share": None, "excepted": 0, "points": 0.0,
+               "fix_by": fix_by(rid, bool((recs.get(rid) or {}).get("apply")), rules), "open_recs": (recs.get(rid) or {}).get("open", 0),
+               "evidence": evidence_of(by_rule.get(rid) or [])}
         ok, why = _checked(rid, spec, crawl, by_rule, fresh)
         if not ok:
             row["reason"] = why
@@ -219,6 +341,7 @@ def compute(crawl: dict | None, findings: list[dict], *, exceptions: dict | None
                     continue
             live.append(f)
         row["excepted"] = excepted
+        row["evidence"] = evidence_of(live)
         if row["scope"] == "site":
             if fs and not live:
                 row.update(checked=False, reason="marked not applicable: " + (exceptions.get((rid, norm_url(fs[0].get("url")))) or {}).get("reason", ""))
@@ -257,6 +380,8 @@ def compute(crawl: dict | None, findings: list[dict], *, exceptions: dict | None
                 continue
             n = min(len(urls), den)
             row.update(checked=True, failing=n, denominator=den, pass_share=round(1 - n / den, 4))
+            if crawled_urls and not is_outside:  # only the URLs that counted
+                row["evidence"] = evidence_of([f for f in live if norm_url(f.get("url")) in crawled_urls])
         parts.setdefault(score, {}).setdefault(pname, []).append(row)
     for s in ("seo", "geo"):
         out[s] = _combine(s, parts.get(s) or {})
@@ -302,7 +427,8 @@ def _combine(score: str, parts: dict) -> dict:
                 r["points"] = round(100 * (weights[pname] / hw) * r["weight"] * (1 - r["pass_share"]) / d["checked_weight"], 2)
                 blockers.append({"part": pname, "rule_id": r["rule_id"], "name": r["name"], "points": r["points"],
                                  "failing": r["failing"], "denominator": r["denominator"], "scope": r["scope"],
-                                 "points_per_fix": round(r["points"] / r["failing"], 2) if r["failing"] else r["points"]})
+                                 "points_per_fix": round(r["points"] / r["failing"], 2) if r["failing"] else r["points"],
+                                 "fix_by": r.get("fix_by"), "open_recs": r.get("open_recs", 0), "evidence": r.get("evidence")})
     blockers.sort(key=lambda b: -b["points"])
     coverage = round(cov_sum / total_w, 4)
     publish = coverage >= float(c.get("min_coverage_to_publish") or 0.7)
@@ -325,6 +451,54 @@ def _round(v):
     if v is None:
         return None
     return 99 if 99 < v < 100 else round(v)
+
+
+def _shown(v: float, complete: bool):
+    """The score as it would be shown: the _round rule, and 100 only when every check ran."""
+    x = _round(min(100.0, round(v, 6)))
+    return 99 if x == 100 and not complete else x
+
+
+def plan_to_100(sc: dict) -> dict:
+    """{seo: {...}, geo: {...}, note}: per score {current, reachable, complete, coverage, steps, not_checked}.
+    steps: every failing checked rule, most points first: {part, rule_id, name, points, failing, denominator, scope,
+    fix_by, open_recs, expected_score} where expected_score is the score after this step and every step before it.
+    reachable: 100 when every check ran, else 99 (a check that did not run is never a pass); None without a score.
+    not_checked: the checks that did not run, with the reason (they lower coverage, never count as a pass)."""
+    out = {"note": "Steps are every failing check, most points first; expected_score is the score once this step and the ones "
+                   "above it pass. 100 needs every check to run; checks that did not run are listed in not_checked."}
+    for s in ("seo", "geo"):
+        r = (sc or {}).get(s) or {}
+        det = r.get("detail") or {}
+        weights = r.get("weights") or {}
+        have = {p: d for p, d in det.items() if d and d.get("checked_weight") and p in weights}
+        hw = sum(weights[p] for p in have)
+        complete = bool(r.get("complete"))
+        steps, not_checked, value = [], [], None
+        if have and hw:
+            value = sum(weights[p] * 100 * sum(x["weight"] * x["pass_share"] for x in d["checks"] if x["checked"]) / d["checked_weight"]
+                        for p, d in have.items()) / hw
+            for p, d in have.items():
+                for x in d["checks"]:
+                    if x["checked"] and x["pass_share"] is not None and x["pass_share"] < 1:
+                        raw = 100 * (weights[p] / hw) * x["weight"] * (1 - x["pass_share"]) / d["checked_weight"]
+                        steps.append((raw, {"part": p, "rule_id": x["rule_id"], "name": x["name"], "points": x.get("points") or round(raw, 2),
+                                            "failing": x["failing"], "denominator": x["denominator"], "scope": x["scope"],
+                                            "fix_by": x.get("fix_by"), "open_recs": x.get("open_recs", 0)}))
+        steps.sort(key=lambda t: (-t[0], t[1]["rule_id"]))
+        cum, rows = value, []
+        for raw, row in steps:
+            cum += raw
+            rows.append({**row, "expected_score": _shown(cum, complete)})
+        for p, d in det.items():
+            for x in (d or {}).get("checks") or []:
+                if not x["checked"] and not x.get("not_applicable") and not x.get("accepted"):
+                    not_checked.append({"part": p, "rule_id": x["rule_id"], "name": x["name"], "reason": x.get("reason"),
+                                        "fix_by": x.get("fix_by")})
+        out[s] = {"current": r.get("value"), "reachable": (100 if complete else 99) if value is not None else None,
+                  "complete": complete, "coverage": r.get("coverage"), "status": r.get("status"), "steps": rows,
+                  "not_checked": not_checked, "reason": None if value is not None else (r.get("reason") or "no check of this score could run")}
+    return out
 
 
 def mapping_report() -> dict:

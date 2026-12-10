@@ -2,7 +2,9 @@
 (spec Stage 04/05, TODO 5.14). Claude writes the words only; every number in the
 narrative must already be in the facts passed in, or the narrative is rejected.
 
-  weekly: what changed since last week, why (from the stored data), and the top 3
+  weekly: where the scores stand against 100 and what is left (the stored
+          plan_to_100: top steps, reachable score, checks that did not run), what
+          moved since last week and why (from the stored data), and the top 3
           actions (taken from the open recommendations, highest priority first).
           Stored on ve_weekly_reports.narrative.
   pages:  2 to 3 sentences per page with open recommendations. Stored in
@@ -33,8 +35,11 @@ PAGE_BATCH = 10
 PAGE_SENTENCES = (2, 3)
 RECS_PER_PAGE = 6
 TOP_ACTIONS = 3
+PLAN_STEPS = 5  # plan to 100 steps passed to the model per score
+PLAN_NOT_CHECKED = 8
 OPEN = ["proposed", "approved", "applied_not_fixed"]
-WEEKLY_FIELDS = ("seo_score", "geo_score", "citation_rate", "mention_rate", "share_of_voice", "runs", "avg_rank", "keywords_ranked",
+WEEKLY_FIELDS = ("seo_score", "geo_score", "citation_rate", "mention_rate", "share_of_voice", "runs", "runs_checked", "runs_no_answer",
+                 "avg_rank", "keywords_ranked",
                  "keywords_total", "gsc_clicks", "gsc_impressions", "bing_clicks", "bing_impressions", "ga4_sessions", "ai_referral_sessions")
 RATES = {"citation_rate", "mention_rate", "share_of_voice"}
 SYSTEM = (
@@ -79,6 +84,38 @@ def _sentences(text: str) -> list[str]:
 
 # ---------------- facts (code, not the model) ----------------
 
+def plan_facts(doc: dict, prev: dict | None) -> dict | None:
+    """The plan to 100 (GOAL-11) cut for the narrative: per score where it stands (current), what is reachable,
+    how many steps are left with the first PLAN_STEPS, the checks that did not run, and what moved since last
+    week (checks that failed last week and pass now, new failing checks). None when the report has no plan."""
+    plan = doc.get("plan_to_100")
+    if not plan:
+        return None
+    pplan = (prev or {}).get("plan_to_100") or {}
+    out = {}
+    for s in ("seo", "geo"):
+        p = plan.get(s) or {}
+        steps = p.get("steps") or []
+        ids = {x["rule_id"] for x in steps}
+        prev_steps = (pplan.get(s) or {}).get("steps")
+        moved = None
+        if prev_steps is not None:
+            pids = {x["rule_id"]: x for x in prev_steps}
+            # Fixed only when this week's check ran and passes: a check that did not run, was marked not applicable,
+            # or whose score had no crawl this week is not fixed.
+            passing = {x.get("rule_id") for d in (doc.get(f"{s}_checks") or {}).values() for x in (d or {}).get("checks") or []
+                       if x.get("checked") and x.get("pass_share") == 1 and not x.get("accepted") and not x.get("not_applicable")}
+            moved = {"fixed_since_last_week": [pids[r]["name"] for r in pids if r not in ids and r in passing][:PLAN_STEPS],
+                     "new_failing_checks": [x["name"] for x in steps if x["rule_id"] not in pids][:PLAN_STEPS]}
+        out[s] = {"current": p.get("current"), "reachable": p.get("reachable"), "all_checks_ran": p.get("complete"),
+                  "steps_left": len(steps),
+                  "top_steps": [{k: x.get(k) for k in ("name", "points", "failing", "denominator", "expected_score", "fix_by", "open_recs")}
+                                for x in steps[:PLAN_STEPS]],
+                  "not_checked": [{"name": x.get("name"), "reason": x.get("reason")} for x in (p.get("not_checked") or [])[:PLAN_NOT_CHECKED]],
+                  "not_checked_count": len(p.get("not_checked") or []), "moved": moved, "reason_if_no_score": p.get("reason")}
+    return out
+
+
 def weekly_facts(site_id: str, doc: dict) -> dict:
     prev = col("ve_weekly_reports").find_one({"site_id": site_id, "week_start": {"$lt": doc["week_start"]}}, sort=[("week_start", -1)])
     this, last, change = {}, {}, {}
@@ -113,6 +150,10 @@ def weekly_facts(site_id: str, doc: dict) -> dict:
         "seo_score_status": doc.get("seo_score_status"), "geo_score_status": doc.get("geo_score_status"),
         "engines": {e: {k: v.get(k) for k in ("runs", "cited", "mentioned")} for e, v in (doc.get("engines") or {}).items()},
         "changes_applied_since_last_week": changes,
+        # Where the site stands against 100 and what is left (GOAL-14); None when there is no plan yet.
+        "plan_to_100": plan_facts(doc, prev),
+        "runs_note": ("runs counts answered AI runs; runs_checked also counts the runs_no_answer runs where no AI answer came back"
+                      if doc.get("runs_checked") is not None else None),
         "top_open_recommendations": [{"priority": r.get("priority"), "area": r.get("family"), "url": r.get("url"),
                                       "problem": r.get("problem"), "fix": r.get("fix")} for r in recs],
     }
@@ -138,20 +179,24 @@ def _call(cl, prompt: str, max_tokens: int) -> dict:
 
 def write_weekly(cl, facts: dict) -> tuple[dict | None, str | None]:
     prompt = ("Facts (JSON):\n" + json.dumps(facts, default=str, ensure_ascii=False) + "\n\n"
-              "Write: 'summary' (2 to 4 sentences: where the SEO and GEO scores stand), 'changed' (2 to 4 sentences: what changed since "
-              "last week and what the data shows about why; if there is no last week, say this is the first report), and 'actions' "
+              "Write: 'summary' (2 to 4 sentences: where the SEO and GEO scores stand against 100, from plan_to_100 current and reachable; "
+              "if plan_to_100 is null say the plan to 100 is not available yet because there is no recent site crawl), "
+              "'left' (1 to 3 sentences: what is left, from plan_to_100 top_steps with their expected_score, and the checks in "
+              "not_checked that did not run and why; if nothing is left say so), 'changed' (2 to 4 sentences: what moved since "
+              "last week, from change and plan_to_100 moved, and what the data shows about why; if there is no last week, say this is "
+              "the first report; if runs and runs_checked differ, say the difference is runs_no_answer runs with no AI answer), and 'actions' "
               f"(exactly {TOP_ACTIONS} short imperative sentences taken from top_open_recommendations, in that order; fewer if fewer exist).\n"
-              'Answer with one JSON object only: {"summary": "...", "changed": "...", "actions": ["...", "..."]}')
+              'Answer with one JSON object only: {"summary": "...", "left": "...", "changed": "...", "actions": ["...", "..."]}')
     data = _call(cl, prompt, 1500)
-    summary, changed = _clean(data.get("summary")), _clean(data.get("changed"))
+    summary, left, changed = _clean(data.get("summary")), _clean(data.get("left")), _clean(data.get("changed"))
     actions = [_clean(a) for a in (data.get("actions") or []) if isinstance(a, str) and a.strip()][:TOP_ACTIONS]
     if not summary:
         return None, "The weekly narrative came back empty."
-    text = summary + ("\n\n" + changed if changed else "") + ("\n\nTop actions:\n" + "\n".join(f"- {a}" for a in actions) if actions else "")
+    text = summary + ("\n\n" + left if left else "") + ("\n\n" + changed if changed else "") + ("\n\nTop actions:\n" + "\n".join(f"- {a}" for a in actions) if actions else "")
     bad = check_numbers(text, facts)
     if bad:
         return None, "The weekly narrative was rejected: it used numbers that are not in the report (" + ", ".join(sorted(bad)[:5]) + ")."
-    return {"text": text, "summary": summary, "changed": changed, "actions": actions}, None
+    return {"text": text, "summary": summary, "left": left, "changed": changed, "actions": actions}, None
 
 
 def write_pages(cl, pages: list[dict], paid: set | None = None) -> tuple[dict, list[str]]:

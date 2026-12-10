@@ -23,6 +23,12 @@ from . import config
 from .db import col
 
 OPEN = ["queued", "running"]
+# Search Console + GA4 (+ Tag Manager) and Bing Webmaster pulls a person queued from the app (B9-01). The app
+# (src/lib/plugin/engineJobs.js enqueuePull) inserts them with priority PRIORITY_HIGH, one open job per site and
+# type; the worker runs them through google_pull.google_job / bing_job, which call the app's engine routes.
+GOOGLE_PULL = "google_pull"
+BING_PULL = "bing_pull"
+PULL_TYPES = (GOOGLE_PULL, BING_PULL)
 RETRY_BACKOFF = timedelta(minutes=5)
 PRIORITY_HIGH = 10  # manual runs and the first analysis of a newly connected site
 PRIORITY_NORMAL = 0  # scheduled re-runs (weekly, daily, monthly) and follow ups

@@ -98,7 +98,10 @@ def parse(agg: dict | None) -> dict:
     }
 
 
-def run(site: dict, job_id) -> dict:
+def run(site: dict, job_id, refresh_since: datetime | None = None) -> dict:
+    """refresh_since (REF-01, a re-pull refresh started then): the month's done gate is bypassed once. Docs stored
+    before the refresh started do not count, so every target is asked again inside the limit and its month doc is
+    replaced; docs this refresh already wrote do count, so a retried job does not pay for them twice."""
     site_id, host = site["site_id"], budget.bare_host(site.get("host") or "")
     if not dataforseo.configured():
         return {"status": "skipped", "note": "LLM mentions skipped: DataForSEO is not set up on the engine."}
@@ -106,7 +109,11 @@ def run(site: dict, job_id) -> dict:
     # Once a month per target: only an ok or empty answer counts; docs stored before month_start existed count by created_at.
     month_q = {"site_id": site_id, "$or": [{"month_start": ms},
                                             {"month_start": {"$exists": False}, "created_at": {"$gte": ms, "$lt": next_month_start(ms)}}]}
-    stored = list(col("ve_llm_mentions").find(month_q, {"target": 1, "status": 1}))
+    stored = list(col("ve_llm_mentions").find(month_q, {"target": 1, "status": 1, "created_at": 1}))
+    if refresh_since is not None:
+        cut = refresh_since if refresh_since.tzinfo else refresh_since.replace(tzinfo=timezone.utc)
+        stored = [d for d in stored if d.get("created_at") and
+                  (d["created_at"] if d["created_at"].tzinfo else d["created_at"].replace(tzinfo=timezone.utc)) >= cut]
     done = {_tkey(d.get("target")) for d in stored if d.get("status") in ("ok", "empty")}
     if stored and all(d.get("status") in ("ok", "empty") for d in stored):
         return {"status": "ok", "written": 0, "cached": True, "note": None}

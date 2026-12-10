@@ -34,12 +34,26 @@ from .db import col
 log = logging.getLogger("dfve")
 COL = "ve_paid_cache"
 
-# USD per million tokens (Anthropic first-party list prices, model table cached 2026-11-03). Cache writes are
-# priced at 1.25x input and cache reads at 0.1x input for Haiku; Opus 5.5 cache reads are USD 0.20.
+# USD per million tokens (Anthropic first-party list prices, claude-api skill model table cached 2026-11-03, checked
+# 2026-12-10). Opus 5.5: $4 / $20, 5 minute cache writes $5 (1.25x input), cache reads $0.20 (0.05x input).
+# Haiku 5.5 has two rate cards chosen by prompt length: $0.10 / $0.50 for prompts of LONG_PROMPT_TOKENS or fewer,
+# $0.50 / $2.50 above; cache writes 1.25x and cache reads 0.1x the input rate of the card that applies.
+# The engine only writes 5 minute cache entries (cache_control ephemeral, no ttl), so cache_write is the 5 minute rate.
 CLAUDE_PRICES = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.20},
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01,
+                         "long": {"over_tokens": 100_000, "input": 0.50, "output": 2.50, "cache_write": 0.625, "cache_read": 0.05}},
 }
+# Server tools (CLAUDE-COST-SERVER-TOOLS), per the claude-api skill: web search is $10 per 1,000 searches on top of
+# tokens; web fetch is not metered (its fetched content is billed as input tokens only); code execution is free when
+# used with web search or web fetch. A server tool not listed here is priced at 0 with a warning.
+SERVER_TOOL_USD = {"web_search_requests": 0.01, "web_fetch_requests": 0.0, "code_execution_requests": 0.0}
+WEB_SEARCH_USD = SERVER_TOOL_USD["web_search_requests"]
+# Most searches a web_search tool with no max_uses is counted for in an estimate (the API sets no limit of its own).
+WEB_SEARCH_DEFAULT_MAX_USES = 10
+# Paid kinds a re-pull refresh fetches again (REF-01). Claude kinds (claude_copy, claude_copy_run, claude_prompt_set,
+# narrative) keep their monthly gate: a refresh never rewrites them.
+REFRESH_KINDS = frozenset({"dfs_keyword_ideas", "dfs_keyword_overview", "bing_serp"})
 
 
 def _now() -> datetime:
@@ -66,13 +80,40 @@ def _aware(d):
     return d.replace(tzinfo=timezone.utc) if isinstance(d, datetime) and d.tzinfo is None else d
 
 
+_refresh: contextvars.ContextVar = contextvars.ContextVar("dfve_refresh_scope", default=None)
+
+
+@contextmanager
+def refresh_scope(since: datetime, kinds=REFRESH_KINDS):
+    """REF-01: inside this block a stored result of one of `kinds` fetched before `since` (the refresh job's
+    created_at) counts as a miss, so get_or_fetch() pays for it again once and put() replaces the month's doc.
+    A result fetched at or after `since` (by this refresh) is a hit, so each key is re-pulled at most once."""
+    tok = _refresh.set({"since": _aware(since), "kinds": frozenset(kinds)})
+    try:
+        yield
+    finally:
+        _refresh.reset(tok)
+
+
+def refresh_since(kind: str | None = None) -> datetime | None:
+    """The refresh cut-off in force for `kind` (any kind when None), or None outside a refresh scope."""
+    r = _refresh.get()
+    if not r or (kind is not None and kind not in r["kinds"]):
+        return None
+    return r["since"]
+
+
 def get(site_id: str, kind: str, input_hash: str, now: datetime | None = None) -> dict | None:
-    """This month's stored result for the key, or None."""
+    """This month's stored result for the key, or None. Inside refresh_scope() a result of a refreshed kind that
+    was fetched before the refresh started is treated as missing (it is fetched again and replaced)."""
     doc = col(COL).find_one({"site_id": site_id, "month_start": month_start(now), "kind": kind, "input_hash": input_hash,
                              "status": {"$in": ["ok", "empty"]}})
     if doc:
         doc["fetched_at"] = _aware(doc.get("fetched_at"))
         doc["month_start"] = _aware(doc.get("month_start"))
+        since = refresh_since(kind)
+        if since is not None and (doc["fetched_at"] is None or doc["fetched_at"] < since):
+            return None
     return doc
 
 
@@ -152,19 +193,54 @@ def model_price(model: str) -> dict:
     return p
 
 
+def _usage_n(usage, k):
+    v = getattr(usage, k, None)
+    if v is None and isinstance(usage, dict):
+        v = usage.get(k)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def _card(p: dict, prompt_tokens: float) -> dict:
+    """The rate card that applies to a prompt of this many tokens (Haiku 5.5 has a long-prompt card)."""
+    long = p.get("long")
+    return long if long and prompt_tokens > long["over_tokens"] else p
+
+
+def server_tool_usd(usage) -> float:
+    """USD for usage.server_tool_use (dict or attribute form): web searches at WEB_SEARCH_USD each, web fetch 0."""
+    stu = getattr(usage, "server_tool_use", None)
+    if stu is None and isinstance(usage, dict):
+        stu = usage.get("server_tool_use")
+    if stu is None:
+        return 0.0
+    if isinstance(stu, dict):
+        fields = dict(stu)
+    else:
+        fields = {k: getattr(stu, k) for k in dir(stu) if k.endswith("_requests") and not k.startswith("_")}
+        extra = getattr(stu, "model_extra", None)
+        if isinstance(extra, dict):
+            fields.update({k: v for k, v in extra.items() if k.endswith("_requests")})
+    usd = 0.0
+    for k, v in fields.items():
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not v:
+            continue
+        if k not in SERVER_TOOL_USD:
+            log.warning("no price for Claude server tool %s: counted at 0", k)
+            continue
+        usd += v * SERVER_TOOL_USD[k]
+    return usd
+
+
 def claude_usd(model: str, usage) -> float | None:
+    """Real charge of one call: tokens at the model's rate card plus server tool charges (web search)."""
     if usage is None:
         return None
     p = model_price(model)
-
-    def n(k):
-        v = getattr(usage, k, None)
-        if v is None and isinstance(usage, dict):
-            v = usage.get(k)
-        return v if isinstance(v, (int, float)) else 0
-    usd = (n("input_tokens") * p["input"] + n("output_tokens") * p["output"]
-           + n("cache_creation_input_tokens") * p["cache_write"] + n("cache_read_input_tokens") * p["cache_read"]) / 1e6
-    return round(usd, 6)
+    inp, out = _usage_n(usage, "input_tokens"), _usage_n(usage, "output_tokens")
+    cw, cr = _usage_n(usage, "cache_creation_input_tokens"), _usage_n(usage, "cache_read_input_tokens")
+    c = _card(p, inp + cw + cr)
+    usd = (inp * c["input"] + out * c["output"] + cw * c["cache_write"] + cr * c["cache_read"]) / 1e6
+    return round(usd + server_tool_usd(usage), 6)
 
 
 def record_claude(msg, model: str, kind: str) -> None:
@@ -182,12 +258,37 @@ def record_claude(msg, model: str, kind: str) -> None:
         log.warning("claude cost not recorded: %s", type(e).__name__)
 
 
+def _chars(x) -> int:
+    if not x:
+        return 0
+    return len(x) if isinstance(x, str) else len(json.dumps(x, default=str, ensure_ascii=False))
+
+
 def claude_estimate(model: str, kw: dict) -> float:
-    """Most a call can cost: its input (about 3.5 characters a token, system included) plus max_tokens of output."""
+    """Most a call can cost: its input (about 3.5 characters a token) plus max_tokens of output, plus the most its
+    server tools can charge. Input counts the messages, the system prompt and the tool definitions; system blocks
+    that carry cache_control are priced at the cache write rate (the most they can cost: a write, never a read).
+    A web_search tool adds max_uses (else WEB_SEARCH_DEFAULT_MAX_USES) searches at WEB_SEARCH_USD."""
     p = model_price(model)
-    chars = len(json.dumps(kw.get("messages") or [], default=str, ensure_ascii=False)) + \
-        len(json.dumps(kw.get("system") or "", default=str, ensure_ascii=False))
-    return round((chars / 3.5 * p["input"] + int(kw.get("max_tokens") or 0) * p["output"]) / 1e6, 6)
+    plain = _chars(kw.get("messages") or []) + _chars(kw.get("tools") or [])
+    cached = 0
+    system = kw.get("system")
+    if isinstance(system, list):
+        for b in system:
+            if isinstance(b, dict) and b.get("cache_control"):
+                cached += _chars(b.get("text") if isinstance(b.get("text"), str) else b)
+            else:
+                plain += _chars(b.get("text") if isinstance(b, dict) and isinstance(b.get("text"), str) else b)
+    elif system:
+        plain += _chars(system)
+    if kw.get("cache_control"):  # top-level automatic caching: the whole prompt may be written to the cache
+        cached, plain = cached + plain, 0
+    c = _card(p, (plain + cached) / 3.5)
+    usd = (plain / 3.5 * c["input"] + cached / 3.5 * c["cache_write"] + int(kw.get("max_tokens") or 0) * c["output"]) / 1e6
+    for t in kw.get("tools") or []:
+        if isinstance(t, dict) and str(t.get("type") or "").startswith("web_search"):
+            usd += int(t.get("max_uses") or WEB_SEARCH_DEFAULT_MAX_USES) * WEB_SEARCH_USD
+    return round(usd, 6)
 
 
 def claude_create(client, kind: str, **kw):

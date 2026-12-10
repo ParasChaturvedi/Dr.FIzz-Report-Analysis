@@ -4,16 +4,19 @@
 // active, inside its access period and issued for this website, and the plugin
 // must prove it runs on that site (verify callback) before site_id + secret are
 // issued (returned only here).
+// A failed ownership callback answers 422 { ok: false, error, code, help }: code
+// says why (redirect, rest_blocked, timeout, dns, http_status, code_mismatch,
+// private, network) and help is the text to show the person connecting.
 import { NextResponse } from "next/server";
 import { bareHost, findKey, keyHosts, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
-import { hostOf, issueSiteCredentials, normalizeSiteUrl, verifyPluginHoldsCode } from "@/lib/plugin/sites";
+import { hostOf, issueSiteCredentials, normalizeSiteUrl, VERIFY_HELP, verifyPluginHoldsCode } from "@/lib/plugin/sites";
 import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import { logActivity } from "@/lib/auth/users";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const fail = (error, status = 400) => NextResponse.json({ ok: false, error }, { status, headers: { "cache-control": "no-store" } });
+const fail = (error, status = 400, extra = {}) => NextResponse.json({ ok: false, error, ...extra }, { status, headers: { "cache-control": "no-store" } });
 
 export async function POST(req) {
   const body = await req.json().catch(() => ({}));
@@ -40,7 +43,9 @@ export async function POST(req) {
 
   const verified = await verifyPluginHoldsCode(siteUrl, code);
   if (!verified.ok) {
-    return fail(`DoctorFizz could not confirm the plugin on ${host} (${verified.error}). Check that the site's REST API (/wp-json/) is not blocked by a security plugin or firewall, then try again.`, 422);
+    // code: redirect | rest_blocked | timeout | dns | http_status | code_mismatch | private | network (QA CONN-13).
+    const help = VERIFY_HELP[verified.code] || VERIFY_HELP.network;
+    return fail(`DoctorFizz could not confirm the plugin on ${host} (${verified.error}). ${help}`, 422, { code: verified.code || "network", help });
   }
 
   const { site_id, secret } = await issueSiteCredentials({ keyId: key.key_id, siteUrl, meta: body.meta || {} });

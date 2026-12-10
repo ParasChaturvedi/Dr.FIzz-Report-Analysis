@@ -75,17 +75,17 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 8.5 Verdict only after 4 weekly runs; "correlation, not cause" wording
 - [x] 8.6 Measure feeds back into the shortlist (dead prompts, new keywords)
 - [x] 8.7 Tests for measure
-- [ ] 8.x follow-ups: GA4 ai_landing_pages report (AI referral sessions per target), auto_feedback admin toggle, WP plugin dashboard shows Stage 07 fields
+- [~] 8.x follow-ups: GA4 ai_landing_pages report (AI referral sessions per target), auto_feedback admin toggle, WP plugin dashboard shows Stage 07 fields (FIXED 2026-12-10, pending deploy: ai_landing_pages (PDF-03) and the auto_feedback switch (PDF-05). Open: WP plugin dashboard Stage 07 (PDF-06))
 
 ## Block 9. Platform and security
-- [ ] 9.1 API returns 202 + jobId; move the GSC/GA4/Bing pulls into queued jobs
-- [ ] 9.2 Snapshots truly immutable (CSV import inserts a new snapshot, no same-day merge)
+- [ ] 9.1 API returns 202 + jobId; move the GSC/GA4/Bing pulls into queued jobs (FIXED 2026-12-10, pending deploy, B9-01)
+- [x] 9.2 Snapshots truly immutable (CSV import inserts a new snapshot, no same-day merge) (VERIFIED 2026-12-10: no update, replace or delete on any snapshot collection, B9-02)
 - [ ] 9.3 Encrypt `.geo-sessions`, remove the plaintext fallback
 - [ ] 9.4 Port 80 on the VPS: close it or keep it only for certificates (decide)
-- [ ] 9.5 Evidence check before a finding is saved (no evidence = not saved)
-- [ ] 9.6 Every score part links to the findings, URLs or queries behind it
+- [ ] 9.5 Evidence check before a finding is saved (no evidence = not saved) (FIXED 2026-12-10, pending deploy, B9-05)
+- [ ] 9.6 Every score part links to the findings, URLs or queries behind it (FIXED 2026-12-10, pending deploy, B9-06 with GOAL-12)
 - [ ] 9.7 VPS provider keys (DataForSEO, Anthropic) are plaintext .env with file permissions only: encrypt or record a decision
-- [ ] 9.8 AI Overviews / AI Mode runs drop out in weeks with no location: fixed by 1.4, then confirm
+- [ ] 9.8 AI Overviews / AI Mode runs drop out in weeks with no location: fixed by 1.4, then confirm (FIXED 2026-12-10, pending deploy: test_llm_runs proves the profile location always reaches the SERP engines, B9-08)
 
 ## Block 10. Acceptance runs from the PDF (final check)
 - [ ] 10.1 Phase 1: acenteus-cca.com run reproduces the pilot regex cuts + a 50-prompt set Faizan approves
@@ -128,41 +128,41 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 Items already open above (6.6, 6.7, 8.x, Block 9, Block 10, Needs Paras) are not repeated. Full evidence: PLUGIN-REQUIREMENTS-AUDIT.md section 10.
 - [ ] Copilot as a goal engine (PDF p.1, p.4): not measured. Only the Bing AI CSV path (no CSV uploaded yet) or the browser run, which is OFF.
 - [ ] Prompt coverage 30 to 50 prompts on every engine (PDF p.1, p.3): the $10 cap fits about 6 prompts x 3 runs, always the first N. The baseline is never complete. Needs a cap/rotation decision.
-- [ ] Brand consistency in tables and data files (PDF p.2, p.6): the brand family checks body, meta and schema only. CSV/JSON data files and tables loaded outside the HTML are not read.
+- [ ] (FIXED 2026-12-10, pending deploy, PDF-08) Brand consistency in tables and data files (PDF p.2, p.6): the brand family checks body, meta and schema only. CSV/JSON data files and tables loaded outside the HTML are not read.
 - [ ] Facts table for countries other than the UK (PDF p.2, p.6): only 11 GB facts are seeded. India (parasbuilds) and others have none.
-- [ ] crawl.jsonl pointer (PDF p.3, p.6, p.7): crawls are stored in Mongo (ve_crawls) with no stored crawl.jsonl file. Either write it or record an owner decision.
+- [x] (DONE, deployed e7df847: DATA_DIR/crawls/<site>/<crawl_id>.jsonl + ve_crawls.file, PDF-10) crawl.jsonl pointer (PDF p.3, p.6, p.7): crawls are stored in Mongo (ve_crawls) with no stored crawl.jsonl file. Either write it or record an owner decision.
 - [ ] Ready-to-paste copy for every rec (PDF p.3): the first parasbuilds run had suggested text on 14 of 45 recs. Check coverage on the next run and fill the gaps within the monthly Claude budget.
 - [ ] Measure input "approved changes with go-live dates" covers every change (PDF p.4, p.7): edits made in the plugin's SEO suite (editor panel, bulk edit, import, redirects) and manual body edits are not sent to DoctorFizz, so the timeline and annotations miss them (old E7b).
-- [ ] GA4 conversions per target page (PDF p.4, p.7): measure_targets has no conversions or key events per target (site-level only).
-- [ ] Gemini runs at the target location (PDF p.5): the DataForSEO Gemini endpoint has no location parameter. Find another way or state it on every run.
-- [ ] URL Inspection for EVERY target URL (PDF p.6): capped at 100 pages / 60 s per pull. Make sure all target URLs are inspected first.
-- [ ] Rank checks for 30 to 50 keywords PER LOCATION (PDF p.7): measure.py ranks only the main (first) location.
+- [ ] (FIXED 2026-12-10, pending deploy, PDF-04 key events per target) GA4 conversions per target page (PDF p.4, p.7): measure_targets has no conversions or key events per target (site-level only).
+- [x] (DONE, deployed e7df847: location note on every Gemini run, PDF-12) Gemini runs at the target location (PDF p.5): the DataForSEO Gemini endpoint has no location parameter. Find another way or state it on every run.
+- [ ] (FIXED 2026-12-10, pending deploy, PDF-13: targets first, rotated, cap up to 300) URL Inspection for EVERY target URL (PDF p.6): capped at 100 pages / 60 s per pull. Make sure all target URLs are inspected first.
+- [ ] (FIXED 2026-12-10, pending deploy, PDF-14: rankings by location) Rank checks for 30 to 50 keywords PER LOCATION (PDF p.7): measure.py ranks only the main (first) location.
 - [ ] Plugin applies approved meta on sites whose theme or custom code prints its own SEO (PDF p.6, Phase 4): v0.5.1 foreign-output detection (in progress). Then apply must refuse or offer take over. v0.4.1 today would print a second description after an apply.
 - [ ] IndexNow ping after apply runs synchronously inside the dashboard ajax_apply (PDF p.7): move it to the background queue.
 - [ ] Human approval for every site change (PDF p.9): the suite's automatic outputs (titles/meta on by default, auto alt, slug-change redirects) change sites without per-change approval. Paras approved the defaults. Record this as an owner decision against the PDF rule, or add an approval step.
 - [ ] Re-verify VPS hardening (PDF p.9): SSH keys only, fail2ban and unattended upgrades were not re-checked in the audit (port 80 is already 9.4).
-- [ ] Repeat-run determinism test (PDF p.9): run analyze twice on the same crawl and prove identical findings. Record the result.
+- [ ] (FIXED 2026-12-10, pending deploy, PDF-16: test_determinism_pdf16.py passes) Repeat-run determinism test (PDF p.9): run analyze twice on the same crawl and prove identical findings. Record the result.
 
 ## Pending: Rank Math parity (audit 2026-12-09)
 Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AUDIT.md section 11.
 
-### Phase A (P0) defects: v0.5.0 shipped without these
-- [ ] M01: wizard steps for noindex empty archives, sitemap, image SEO, 404 and redirects; per-module Simple/Advanced toggle; docs links in contextual help
-- [ ] M02: homepage OG title/description/image; per post type OG image, meta-box visibility and primary taxonomy; per taxonomy meta-box toggle and remove snippet data; author base slug; template variables to 60+
-- [ ] M03: "redirect this post" field (creates an M08 rule); social tab overlay/player/app fields; mount the M06 schema form in the schema tab; pillar filter in post lists
-- [ ] M04: PHP and JS filters for the analysis tests
-- [ ] M05: X player and app cards
-- [ ] M06: 18 core schema types with form editor (Book, Course, Event, JobPosting, Music, Recipe, Restaurant, Review, Service, SoftwareApplication, VideoObject and others); built-in validator + Rich Results/Schema.org test links; own FAQ block; per-type and per-piece developer filters
-- [ ] M07: background sitemap regeneration; GSC resubmit trigger from the plugin
-- [ ] M08: auto redirect on delete/trash with a prompt; redirect import from Redirection, AIOSEO, SEOPress and .htaccess
-- [ ] M13: cache the link rules filter (regex on every render today)
-- [ ] M15: GBP pre-fill of the single location when connected; full LocalBusiness subtype list (193 in Rank Math)
-- [ ] M16: remove parent slugs from product category links
-- [ ] M18: duplicate-tag count in the app live check (liveCheck.js)
-- [ ] M20: score/schema/links/traffic columns + filters; Rank Math import of llms.txt settings and Woo GTIN/brand; Yoast Local/Woo/News/Video add-on import; legacy rank-math/toc-block, rank-math/rich-snippet block, [rank_math_contact_info], [rank_math_local]
-- [ ] M22: recalculate scores and rebuild link index tools
-- [ ] M23: own Gutenberg block set (FAQ, HowTo, TOC)
-- [ ] Phase A acceptance checks 1, 2, 3, 5, 6, 7, 12, 13 with REAL Rank Math and Yoast installed
+### Phase A (P0) defects: v0.5.0 shipped without these (re-checked 2026-12-10 for v0.6.0, uncommitted, not released)
+- [x] M01: wizard steps for noindex empty archives, sitemap, image SEO, 404 and redirects; per-module Simple/Advanced toggle; docs links in contextual help (v0.6.0: "Search basics" step, visibleFields, dfve_docs_url filter; links show only once a real help URL is set)
+- [x] M02: homepage OG title/description/image; per post type OG image, meta-box visibility and primary taxonomy; per taxonomy meta-box toggle and remove snippet data; author base slug; template variables to 60+ (v0.6.0)
+- [x] M03: "redirect this post" field (creates an M08 rule); social tab player/app fields; M06 schema form editor; pillar filter in post lists (v0.6.0). Image overlay NOT built (needs server image processing; same item as Phase C M05 overlay icons)
+- [x] M04: PHP and JS filters for the analysis tests (dfve_analysis_tests, dfve_analysis_config, dfve.analysis.config, dfve.analysis.results)
+- [x] M05: X player and app cards
+- [x] M06: 22 schema types with form editor; built-in validator + Rich Results/Schema.org test links; own FAQ block; dfve_schema_types and per-node dfve_schema_node filters (v0.6.0)
+- [~] M07: background sitemap regeneration DONE (v0.6.0). GSC resubmit stays app-side (the app resubmits after an engine apply); no plugin trigger
+- [x] M08: auto redirect on delete/trash with a prompt; redirect import from Redirection, AIOSEO, SEOPress and .htaccess (v0.6.0)
+- [x] M13: cache the link rules filter (object cache keyed by content + rule signature)
+- [~] M15: full schema.org LocalBusiness subtype list DONE (147 types + Organization/LocalBusiness, searchable picker, v0.6.0). GBP pre-fill NOT built (app-side, needs the GBP connection)
+- [x] M16: remove parent slugs from product category links (wc_remove_category_parents + 301 from old paths)
+- [x] M18: duplicate-tag count in the app live check (liveCheck.js readHead counts + head.duplicate_tag rule, 2026-12-10, app side UNCOMMITTED and NOT deployed; ships with the next app deploy)
+- [~] M20: score, schema and links columns + score/schema/pillar filters; Rank Math llms.txt + Woo GTIN/brand import; Yoast Local + Woo import; legacy RM TOC block, Schema block, [rank_math_contact_info], [rank_math_local] all DONE (v0.6.0). Open: traffic column (needs GA4/GSC data from the app, Phase B M17); Yoast News (no news-sitemap module, mapped but skipped with a reason) and Yoast Video (no video module)
+- [~] M22: Recalculate SEO scores tool DONE (v0.6.0). Rebuild link index NOT built: the link index itself is Phase B M13
+- [x] M23: own Gutenberg block set (FAQ, HowTo, TOC)
+- [ ] Phase A acceptance checks 1, 2, 3, 5, 6, 7, 12, 13 with REAL Rank Math and Yoast installed (v0.6.0 QA used seeded Rank Math/Yoast data in Playground, not the real plugins)
 
 ### Phase B (P1), not built unless marked partial
 - [ ] M01: auto-configure wizard from crawl; Pro module wizard steps
@@ -222,23 +222,23 @@ Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AU
 ## Fix batch E5 worker and tests (2026-12-10, engine, uncommitted)
 - [ ] ENG-21 Clarity daily pull: recorded exception to the "free data weekly" rule, needs Paras to confirm. The Clarity Data Export API returns only the last 1 to 3 days (about 10 requests per project per day), so the worker keeps pulling daily (worker.schedule_clarity); a weekly pull would lose 4 to 6 days of every week. Switch to weekly only if that data loss is accepted.
 - [x] ENG-16 Provisional score: after the live check confirms an applied fix, the worker queues a "recheck" job (dfve/recheck.py) that re-fetches only the changed pages, re-runs the page rules and stores delta findings and a provisional SEO/GEO score in ve_delta_checks and on the weekly report row as "provisional" (label + weekly scores for comparison). seo_score/geo_score are unchanged until the next full crawl.
-- [ ] ENG-16 app side: show weekly_report.provisional (label, seo_score_value, geo_score_value) beside the scores in SitesPanel and the plugin dashboard.
+- [~] ENG-16 app side: show weekly_report.provisional (label, seo_score_value, geo_score_value) beside the scores in SitesPanel and the plugin dashboard. (FIXED 2026-12-10, pending deploy: SitesPanel, PDF and admin console. Open: plugin dashboard)
 - [x] ENG-22 Several workers: job priority (manual and first jobs first), scheduler and after-apply follow up under a Mongo lock (ve_locks), paid-call holds in Mongo (ve_budget_holds, 30 min expiry). More workers = more processes of python -m dfve.worker (mind MemoryMax in the service file).
 - [x] ENG-23 Tests run on their own database drfizz_paritytest_<pid>, dropped at the end of the session.
 
 ## Found in the parasbuilds.in live test of 0.5.1 (2026-12-09)
-- [ ] LIVE-01 (high) llms.txt module replaced a site's existing custom llms.txt (served by other code) with our thinner generated one. Foreign detection must cover llms.txt (and any existing /llms.txt route or file) and stay silent. Mitigation done on parasbuilds.in: our robots/llms module switched off, original restored byte for byte.
-- [ ] LIVE-02 (high) Sitemaps module listed non-public post types (elementor_library-sitemap.xml). Only public, indexable post types may be listed; exclude builder/template types.
-- [ ] LIVE-03 (medium) Sitemaps module silently replaced core wp-sitemap on a site whose Search Console has wp-sitemap.xml submitted. Decide: keep core sitemaps unless the owner switches (or show a clear notice + resubmit to GSC). Mitigation on parasbuilds.in: our sitemaps module switched off, core wp-sitemap.xml serves again.
+- [x] LIVE-01 (high) FIXED in 0.6.0 (Foreign.php: Auto stays silent for llms.txt until a real check succeeds; dedupe of sources). llms.txt module replaced a site's existing custom llms.txt (served by other code) with our thinner generated one. Foreign detection must cover llms.txt (and any existing /llms.txt route or file) and stay silent. Mitigation done on parasbuilds.in: our robots/llms module switched off, original restored byte for byte.
+- [x] LIVE-02 (high) FIXED in 0.6.0 (PostTypes::is_listable; wp_sitemaps_post_types filter; Llms.php skips template types). Sitemaps module listed non-public post types (elementor_library-sitemap.xml). Only public, indexable post types may be listed; exclude builder/template types.
+- [x] LIVE-03 (medium) FIXED in 0.6.0 (core sitemap kept unless the owner switches with a confirm; REST says which is served). Sitemaps module silently replaced core wp-sitemap on a site whose Search Console has wp-sitemap.xml submitted. Decide: keep core sitemaps unless the owner switches (or show a clear notice + resubmit to GSC). Mitigation on parasbuilds.in: our sitemaps module switched off, core wp-sitemap.xml serves again.
 - Live test result otherwise: head tags single and unchanged on home and post (title, description, canonical, robots, OG, X, JSON-LD); foreign detection correctly shows every head output as Silent with source.
 - [x] LIVE-04 (high) Plugin dashboard printed twice (submenu re-registered the top level render callback). Fixed in 0.5.2 (tag v0.5.2), uploaded to parasbuilds.in, verified single.
-- [ ] LIVE-05 (medium) Page sync sends elementor_library templates (3 on parasbuilds.in) as pages. Inventory must skip non-public / builder template post types (same root as LIVE-02).
+- [x] LIVE-05 (medium) FIXED in 0.6.0 (inventory uses PostTypes::is_listable). Page sync sends elementor_library templates (3 on parasbuilds.in) as pages. Inventory must skip non-public / builder template post types (same root as LIVE-02).
 
 ## Monthly cache + client refresh allowance (built 2026-12-10, app side, uncommitted)
-- [ ] REF-01 Engine: when job.payload.refresh, skip the month paid cache, pass refresh to the chained geo job, one extra AI pass outside RUNS_PER_MONTH, keep reuse_prompt_set; then set DFVE_REFRESH_REPULL=1 on Vercel. Do after engine + VPS GEO workflows finish (they own analyze.py, geo.py, llm_runs.py, paid_cache.py).
-- [ ] REF-02 Engine: re-check cost caps at run time, refuse whole refresh, write ve_refresh_audit.
-- [ ] REF-03 Global Claude cap ($300, host "*") check in the app refresh estimate.
-- [ ] REF-04 Plugin dashboard line + client refresh button in WordPress (needs admin.js change; owner OK).
+- [ ] (FIXED 2026-12-10, pending deploy: engine refresh.py + analyze/geo/llm_runs/llm_mentions/paid_cache; app sends repull only when the flag is on. After the engine deploy set DFVE_REFRESH_REPULL=1 on Vercel) REF-01 Engine: when job.payload.refresh, skip the month paid cache, pass refresh to the chained geo job, one extra AI pass outside RUNS_PER_MONTH, keep reuse_prompt_set; then set DFVE_REFRESH_REPULL=1 on Vercel. Do after engine + VPS GEO workflows finish (they own analyze.py, geo.py, llm_runs.py, paid_cache.py).
+- [ ] (FIXED 2026-12-10, pending deploy) REF-02 Engine: re-check cost caps at run time, refuse whole refresh, write ve_refresh_audit.
+- [ ] (FIXED 2026-12-10, pending deploy; client refusal text shows no cost figures) REF-03 Global Claude cap ($300, host "*") check in the app refresh estimate.
+- [ ] (app half FIXED 2026-12-10, pending deploy: signed /api/plugin/refresh + dashboard refresh state. Open: WordPress button and line in the plugin) REF-04 Plugin dashboard line + client refresh button in WordPress (needs admin.js change; owner OK).
 
 ## VPS runner live test (2026-12-10)
 - [x] Report side deployed: collector.js (lock + /sorry/ = blocked), engineLock.js, geo-run-one.mjs, dfve-geo-run.socket enabled, drfizz-geo restarted. Backup /opt/drfizz/.vps-route-bak/.
@@ -253,3 +253,15 @@ Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AU
 - VPS runner engine side (VPS-03): vps_runs.py, config.py, llm_runs.py, measure.py deployed; `python -m dfve.vps_runs capabilities` = google_aio, gemini; DFVE_VPS_CLAUDE not set (Claude stays off on the VPS). VPS-01 and VPS-02 still open.
 - App (Vercel prod dpl_CeeH1rw8hwZvfhawW4jbe4FwtL9T on app.doctorfizz.com): not_applicable decisions with reason (recDecision.js + decide routes), refresh allowance/state/refresh actions (refreshCore.js, refreshPolicy.js, SitesPanel), live-check crawl rules, PDF and shortlist edit fixes, first analysis waits for the plugin inventory. REF-01 to REF-04 remain open (engine refresh handling not built yet).
 - Not shipped here (owned by other work): src/lib/seo/geo/** (collector.js, engineLock.js, extractors.js), scripts/geo-run-one.mjs, scripts/test-geo-extractors.mjs, scripts/fixtures/geo-extractors.
+
+## Wave 2026-12-10 (after e7df847): reviewed READY, uncommitted, NOT deployed
+- Engine (VPS /opt/dfve-engine): REF-01, REF-02, CLAUDE-COST-SERVER-TOOLS, ENG-02 (production backfill by the owner), ENG-09, RUNS-COUNT-OFF-BY-ONE, UNMAPPED-RULES-NOT-SAVED, GOAL-04/05/11/12/13/14, B9-01, B9-05, B9-06, B9-08, PDF-04, PDF-08, PDF-14, PDF-16, PDF-18.
+- App (Vercel): ENG-07, REF-01 (app), REF-03, REF-04 (app), ENG-16/GOAL-15/G10 display, GOAL-02, GOAL-05 copy, B9-01, CONN-08, CONN-09/13/15/16 (app halves), CONN-18 (app), CONN-21, IMP-04, ADMIN-CONSOLE-SCORE-MARKER, PDF-03, PDF-05, PDF-13.
+- Deploy order: engine first (B9-01 pull jobs, REF-01 refresh handling), then the app, then DFVE_REFRESH_REPULL=1 on Vercel.
+- Gate 2026-12-10: engine full pytest 413 passed + 1 xfailed (the xfail was the llms_txt evidence gap, fixed in signals.py afterwards; 116 affected tests re-run green with it as a normal pass); node scripts/test-*.mjs (not test-geo-*) 57/57 pass; npx next build exit 0.
+
+
+## Owner decisions 2026-12-10
+- [x] ENG-21 Clarity pulls daily, automatically.
+- [ ] G05 Merge identical recommendations (same site + url + field + proposed text) into one rec. Being built (engine), pending deploy.
+- [ ] CANON-01 (plugin) Remove the duplicate canonical automatically: when WordPress core AND the theme/other code both print rel=canonical on a page, DoctorFizz removes core's extra one ONLY on pages where the duplicate check saw 2; never leave a page with zero canonicals; Owner map shows it as fixed; undo switch in settings. Start after plugin wave wf_56e5750f-1f1 finishes (file overlap risk).
