@@ -38,6 +38,18 @@ const ACTIVITY_MAP = [
   [/\/api\/auth\/google\/start|\/api\/google\/status/, "Connected Google data"],
 ];
 
+// Public footer on the splash and sign-in screens: the app name and the legal links
+// must be visible on the home page without signing in (Google OAuth branding check).
+function PublicFooter() {
+  return (
+    <footer className="fixed bottom-0 inset-x-0 z-[101] text-center" style={{ padding: "10px 16px", fontSize: 12.5, color: "rgba(15,15,19,0.6)", fontFamily: FONT }}>
+      <span style={{ fontWeight: 700 }}>DoctorFizz</span>: SEO and AI search visibility for your website ·{" "}
+      <a href="/privacy" style={{ color: "inherit", textDecoration: "underline" }}>Privacy policy</a> ·{" "}
+      <a href="/terms" style={{ color: "inherit", textDecoration: "underline" }}>Terms of service</a>
+    </footer>
+  );
+}
+
 function BrandSplash() {
   return (
     <div className="fixed inset-0 z-[100] grid place-items-center" style={{ background: C.cream, fontFamily: FONT }}>
@@ -158,15 +170,18 @@ export default function AuthGate({ children }) {
 
   // Public legal pages (needed by Google OAuth verification) are readable without signing in.
   if (PUBLIC_PAGES.has(pathname)) return children;
-  if (status === "loading") return <BrandSplash />;
+  if (status === "loading") return <><BrandSplash /><PublicFooter /></>;
   if (status === "out") {
     return (
-      <AuthScreens
-        initialView={resetToken ? "reset" : "get-started"}
-        resetToken={resetToken}
-        initialError={authError}
-        onAuthed={handleAuthed}
-      />
+      <>
+        <AuthScreens
+          initialView={resetToken ? "reset" : "get-started"}
+          resetToken={resetToken}
+          initialError={authError}
+          onAuthed={handleAuthed}
+        />
+        <PublicFooter />
+      </>
     );
   }
 
