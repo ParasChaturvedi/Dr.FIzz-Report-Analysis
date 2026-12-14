@@ -44,7 +44,7 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 5.5 Intent: query cluster vs page type
 - [x] 5.6 Answer-first: first 100 words answer the top query
 - [x] 5.7 Evidence: proof or a named source near claims
-- [x] 5.8 Internal links: money page and cluster links; flag links that go through redirects
+- [x] 5.8 Internal links: money page and cluster links; flag links that go through redirects. 2026-12-14: internal_links.cluster_post_isolated (cluster posts that link to none of their sibling posts)
 - [x] 5.9 Citation gap: which sources the engines cite per prompt and what fact or format won
 - [x] 5.10 Every rec carries the prompt or query and the winning competitor source
 - [x] 5.11 Wire the 5 skills for copy (serp-gap, citation-reverse-engineer, content-writer, linking, evaluator); copy beyond title/meta

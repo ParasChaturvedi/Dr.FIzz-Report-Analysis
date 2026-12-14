@@ -21,6 +21,11 @@ internal_links.missing_cluster_links  cluster pages that do not link to the mone
                                       under linked, which carry the same suggestions).
 internal_links.via_redirect           links on a page whose href answers with a
                                       redirect; the fix names the final URL for each.
+internal_links.cluster_post_isolated  a blog post in a money page's cluster (at least
+                                      min_cluster_posts posts) that links to none of the
+                                      other posts of that cluster. Raised on the post (the
+                                      links go out from it), one per post: the cluster with
+                                      the most posts, so the query is context, not identity.
 
 Suggested anchor text is the money page's keyword (or its own H1 when it has none)."""
 from __future__ import annotations
@@ -107,6 +112,17 @@ def evaluate(ctx: dict):
     min_in = int(th.get("min_inbound", 3))
     max_sugg = int(th.get("max_suggestions", 8))
     candidates = [p for p in ok if sh.indexable(p)]
+    kinds: dict = {}
+
+    def kind_of(pg):
+        k = norm_url(pg.get("final_url") or pg["url"])
+        if k not in kinds:
+            kinds[k] = sh.page_kind(ctx, pg, intent_conf, inv)[0]
+        return kinds[k]
+
+    page_by_key = {norm_url(c.get("final_url") or c["url"]): c for c in candidates}
+    isolated: dict = {}  # post key -> (cluster size, keyword, money url, sibling urls)
+    min_posts = int(th.get("min_cluster_posts", 3))
     for p in ok:
         url = p.get("final_url") or p["url"]
         key = norm_url(url)
@@ -130,6 +146,17 @@ def evaluate(ctx: dict):
                     cluster.append((hits, c.get("word_count") or 0, c.get("final_url") or c["url"], ck))
             cluster.sort(key=lambda x: (-x[0], -x[1], x[2]))
         missing = [c[2] for c in cluster if c[2] not in inb and c[3] not in {norm_url(i) for i in inb}]
+        posts = [c for c in cluster if kind_of(page_by_key[c[3]]) == "blog_post"]
+        if len(posts) >= min_posts:
+            post_keys = {c[3] for c in posts}
+            for c in posts:
+                out_keys = {final_key(l) for l in page_by_key[c[3]].get("internal_links") or []}
+                if out_keys & (post_keys - {c[3]}):
+                    continue
+                sib = [x[2] for x in posts if x[3] != c[3]]
+                prev = isolated.get(c[3])
+                if prev is None or (-len(posts), kw) < (-prev[0], prev[1]):  # the largest cluster, ties by keyword
+                    isolated[c[3]] = (len(posts), kw, url, sib)
         suggest = missing[:max_sugg]
         if home and key not in home_links and home_key:
             suggest = [home.get("final_url") or home["url"]] + suggest
@@ -150,6 +177,16 @@ def evaluate(ctx: dict):
         if home and kind in money_kinds and key not in home_links and key not in nav and inb:
             out.append(finding_from_spec(ctx, NAME, "internal_links.not_in_home_nav", url, query=kw, selector="nav a, a[href]",
                                          metrics=base_ev, anchor=anchor, kind=kind.replace("_", " ")))
+    max_sib = int(th.get("max_sibling_suggestions", 3))
+    for key in sorted(isolated):
+        n, kw, money_url, sib = isolated[key]
+        post = page_by_key[key]
+        f = finding_from_spec(ctx, NAME, "internal_links.cluster_post_isolated", post.get("final_url") or post["url"], query=kw,
+                              selector="a[href]", n=n, others=n - 1, keyword=kw, targets=", ".join(sib[:max_sib]),
+                              metrics={"keyword": kw, "cluster_posts": n, "money_page": money_url,
+                                       "sibling_posts": sib[:max_list], "suggested_targets": sib[:max_sib]})
+        f["key_ignores"] = ["query"]  # one rec per post, whichever cluster is the largest this run
+        out.append(f)
     checked = None
     if not home:
         notes.append("The home page was not in this crawl with status 200, so home and menu links were not checked.")

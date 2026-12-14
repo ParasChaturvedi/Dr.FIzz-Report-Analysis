@@ -285,6 +285,11 @@ def build(site: dict) -> dict:
     extra["verdict_note"] = measure_targets.CORRELATION_NOTE
     extra["measure_errors"] = errors
     col("ve_weekly_reports").update_one({"site_id": site_id, "week_start": ws}, {"$set": extra})
+    # GOAL-13: open recs carry the score part and the points from this report's check rows.
+    try:
+        scoring.stamp_recs(site_id, {"seo_checks": doc.get("seo_checks"), "geo_checks": doc.get("geo_checks"), "week_start": ws}, now=tnow)
+    except Exception:  # noqa: BLE001 - the weekly report is stored; rec points catch up on the next analysis
+        logging.getLogger("dfve").error("score impact stamp failed: %s", traceback.format_exc())
     # Written summary (5.14): words only, every number checked against these stored facts; skipped with a note without Claude.
     from . import narrative
     stored = col("ve_weekly_reports").find_one({"site_id": site_id, "week_start": ws}) or doc

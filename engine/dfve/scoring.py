@@ -507,3 +507,112 @@ def mapping_report() -> dict:
     for rid, spec in all_rules().items():
         out[rid] = part_of(rid, spec["family"])
     return out
+
+
+# ---------------- GOAL-13: what each recommendation does for the scores ----------------
+
+REC_IMPACT_STATUSES = ("proposed", "approved", "applied", "applied_not_fixed")
+
+
+def latest_report(site_id: str) -> dict | None:
+    """The newest weekly report of a site that holds check rows (seo_checks / geo_checks), or None."""
+    from .db import col
+    return col("ve_weekly_reports").find_one({"site_id": site_id, "$or": [{"seo_checks": {"$ne": None}}, {"geo_checks": {"$ne": None}}]},
+                                             {"seo_checks": 1, "geo_checks": 1, "week_start": 1}, sort=[("week_start", -1)])
+
+
+def _check_rows(report: dict | None) -> dict:
+    """{rule_id: (score, part, check row)} of a weekly report."""
+    out = {}
+    for score in ("seo", "geo"):
+        for part, det in ((report or {}).get(f"{score}_checks") or {}).items():
+            for row in (det or {}).get("checks") or []:
+                if row.get("rule_id"):
+                    out[row["rule_id"]] = (score, part, row)
+    return out
+
+
+def rule_impact(rule_id: str, family: str | None, rows: dict | None = None, week_start=None) -> dict:
+    """What passing one rule does for the scores (GOAL-13).
+
+    score / part       the score ("seo" or "geo") and part ("technical", "on_page", "readiness", "content") the rule feeds,
+                       from the ruleset mapping (scoring.families and scoring.rules); None when it feeds no score.
+    moves_score        False for a rule that is a result (not_scored) or is not mapped: such a rec is flagged, it never
+                       raises SEO or GEO by itself.
+    points_per_fix     score points one fixed page (or the site check) gains, from the newest weekly report's check row:
+                       the rule's points shared over its failing pages. None when no weekly report has checked the rule
+                       yet (points_note says why); never estimated.
+    points_total       the rule's points in that report (every failing page fixed)."""
+    names = cfg().get("part_names") or {}
+    part = part_of(rule_id, family)
+    if part is None:
+        return {"rule_id": rule_id, "score": None, "part": None, "part_name": None, "moves_score": False, "points_per_fix": None,
+                "points_total": None, "points_week": None,
+                "reason": "This rule is not mapped to a score part in the ruleset, so it does not change SEO or GEO."}
+    if part == "not_scored":
+        return {"rule_id": rule_id, "score": None, "part": None, "part_name": None, "moves_score": False, "points_per_fix": None,
+                "points_total": None, "points_week": None,
+                "reason": not_scored_reason(rule_id, family) or "This rule is a result, not a check inside SEO or GEO."}
+    score, pname = part.split(".", 1)
+    out = {"rule_id": rule_id, "score": score, "part": pname, "part_name": names.get(pname) or pname, "moves_score": True,
+           "points_per_fix": None, "points_total": None, "points_week": week_start, "reason": None}
+    hit = (rows or {}).get(rule_id)
+    if not hit:
+        out["points_note"] = "No weekly report has checked this rule yet; points appear after the next weekly report."
+        return out
+    _, _, row = hit
+    if not row.get("checked"):
+        out["points_note"] = row.get("reason") or "The newest weekly report could not check this rule."
+        return out
+    pts = float(row.get("points") or 0)
+    out["points_total"] = round(pts, 2)
+    out["points_per_fix"] = round(pts / max(1, int(row.get("failing") or 0) or 1), 2) if pts else 0.0
+    if not pts:
+        out["points_note"] = "The newest weekly report found this check passing; the rec fires on newer crawl data."
+    return out
+
+
+def rec_impact(rec: dict, rows: dict | None = None, week_start=None, rules: dict | None = None) -> dict:
+    """score_impact of one recommendation: rule_impact of its rule, or of every rule a merged rec (G05) covers,
+    summed. Fields: score, part, part_name (of the rule with the most points), parts [{score, part}], moves_score,
+    points_per_fix (sum over the rules that have points; None when none has), points_week, reason (when it moves
+    no score), rules [rule_impact per rule]."""
+    rules = rules if rules is not None else all_rules()
+    rids = list(dict.fromkeys(m.get("rule_id") for m in rec.get("members") or [] if m.get("rule_id"))) or [rec.get("rule_id")]
+    per = []
+    for rid in rids:
+        if not rid:
+            continue
+        fam = (rules.get(rid) or {}).get("family") or rec.get("family")
+        per.append(rule_impact(rid, fam, rows, week_start))
+    moving = [x for x in per if x["moves_score"]]
+    known = [x["points_per_fix"] for x in moving if x["points_per_fix"] is not None]
+    top = max(moving, key=lambda x: (x["points_per_fix"] or 0)) if moving else None
+    return {"score": top["score"] if top else None, "part": top["part"] if top else None, "part_name": top["part_name"] if top else None,
+            "parts": [{"score": x["score"], "part": x["part"]} for x in moving], "moves_score": bool(moving),
+            "points_per_fix": round(sum(known), 2) if known else None, "points_week": week_start if known else None,
+            "reason": None if moving else ("; ".join(dict.fromkeys(x["reason"] for x in per if x.get("reason"))) or None),
+            "rules": per}
+
+
+def stamp_recs(site_id: str, report: dict | None = None, now=None) -> dict:
+    """Write score_impact on every open recommendation of a site (GOAL-13), from the newest weekly report (or the one
+    given). Returns {"updated": n, "no_score": n}. Only changed values are written."""
+    from .db import col
+    rep = report if report is not None else latest_report(site_id)
+    rows, ws = _check_rows(rep), (rep or {}).get("week_start")
+    rules = all_rules()
+    rc = col("ve_recommendations")
+    updated = no_score = 0
+    for r in rc.find({"site_id": site_id, "status": {"$in": list(REC_IMPACT_STATUSES)}},
+                     {"rule_id": 1, "family": 1, "members": 1, "score_impact": 1, "status": 1}):
+        imp = rec_impact(r, rows, ws, rules)
+        if not imp["moves_score"]:
+            no_score += 1
+        if r.get("score_impact") != imp:
+            upd = {"score_impact": imp}
+            if now is not None:
+                upd["score_impact_at"] = now
+            rc.update_one({"_id": r["_id"], "status": r["status"]}, {"$set": upd})
+            updated += 1
+    return {"updated": updated, "no_score": no_score}

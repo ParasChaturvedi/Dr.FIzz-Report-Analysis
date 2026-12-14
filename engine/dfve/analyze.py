@@ -700,6 +700,14 @@ def run(job: dict, lease) -> dict:
         fired_ids = {k: {**f, "_finding_id": finding_ids.get(k)} for k, f in fired_ev.items()}
         m = rec_merge.merge_site(site_id, fired=fired_ids, now=t)
         merge = {"groups": m["groups"], "absorbed": m["absorbed"]}
+    # GOAL-13: every open rec carries the score part it feeds and the points one fix gains (newest weekly report);
+    # recs that move no score are flagged with the reason. A failure here never stops the analysis.
+    try:
+        impact_stamp = scoring.stamp_recs(site_id, now=t)
+    except Exception:  # noqa: BLE001
+        logging.getLogger("dfve").error("score impact stamp failed: %s", traceback.format_exc())
+        impact_stamp = None
+        notes.append("Score points on the recommendations could not be updated this run.")
 
     # GEO and the weekly measure run next as their own job (they take longer). Queued even when the
     # crawl failed (ENG-14): the AI runs and the weekly report do not need this week's crawl.
@@ -733,7 +741,7 @@ def run(job: dict, lease) -> dict:
                     refresh_info["geo_running_job_id"] = str(g_job["_id"])
 
     return cost_events.client_safe({"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
-            "findings": len(findings), "new_recommendations": len(docs), "merged": merge, "resolved": resolved, "reraised": reraised, "suggested_text": len(copy),
+            "findings": len(findings), "new_recommendations": len(docs), "merged": merge, "score_impact": impact_stamp, "resolved": resolved, "reraised": reraised, "suggested_text": len(copy),
             "verified": verified, "applied_not_fixed": not_fixed, "linked_to_inventory": linked,
             "copy": {**copy_info, "backfilled": backfilled, "month": ms_label},
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,

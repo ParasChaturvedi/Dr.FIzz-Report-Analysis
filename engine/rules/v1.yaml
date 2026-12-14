@@ -727,6 +727,8 @@ families:
       max_suggestions: 8
       max_listed: 20
       redirect_high: 5
+      min_cluster_posts: 3              # posts on one money page keyword before sibling links are expected
+      max_sibling_suggestions: 3
     money_kinds: ["service", "product", "software", "pricing"]
     rules:
       internal_links.orphan_money_page:
@@ -759,6 +761,12 @@ families:
         priority: 3
         problem: "{count} internal link(s) on this page point to a URL that redirects."
         fix: "Change each link to its final URL: {pairs}."
+      internal_links.cluster_post_isolated:
+        name: "Cluster post does not link to the other posts on its topic"
+        family: "Links"
+        priority: 3
+        problem: 'This post is one of {n} posts on "{keyword}", but it links to none of the other {others} posts in that cluster.'
+        fix: 'Link from this post to the closest posts on "{keyword}" with descriptive anchor text, for example {targets}.'
 
   # ---- clarity (dfve/families/clarity.py): Microsoft Clarity behaviour on money and target pages.
   # Rates are Clarity's "sessions with the event" percentages (0 to 100), weighted by sessions
