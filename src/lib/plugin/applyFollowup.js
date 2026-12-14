@@ -189,12 +189,12 @@ async function claimDue(now) {
 // ---------- entry points ----------
 
 // Called from /api/plugin/changes inside after(): never throws.
-export async function afterChange(site, doc, { fetchImpl } = {}) {
+export async function afterChange(site, doc, { fetchImpl, liveCheck = true } = {}) {
   const out = {};
   try { await ensureIndexes(); } catch {}
   try { out.indexing = await queueIndexing(site, doc); } catch (e) { out.indexing_error = String(e?.message || e).slice(0, 200); }
   try { out.sitemap = await sitemapAfterChange(site, doc._id ? String(doc._id) : null); } catch (e) { out.sitemap_error = String(e?.message || e).slice(0, 200); }
-  try {
+  if (liveCheck) try {
     const row = await scheduleLiveCheck(site, doc);
     if (row) {
       const now = new Date();

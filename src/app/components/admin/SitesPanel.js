@@ -15,6 +15,7 @@ import {
 import styles from "./SitesPanel.module.css";
 import ContentChangePanel from "./sites/ContentChangePanel";
 import { targetLine } from "@/lib/plugin/targetStage";
+import { isSuiteRecord, sourceLabel, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
 import {
   btn, ghostBtn, inputStyle, Pill, Dot, PriorityBadge, IconChip, Card, Empty, Notice, Disclosure, Skeleton, Loading,
   Table, SectionHeader, SubNav, H, Sparkline, KpiTile,
@@ -3011,13 +3012,17 @@ function RecRow({ r, d, busy, decide, siteId, reload }) {
   );
 }
 
+const CHANGE_FIELD_NAMES = { seo_title: "SEO title", seo_description: "Meta description", answer_first: "Answer first paragraph", redirect: "Redirect" };
+const changeFieldName = (f) => CHANGE_FIELD_NAMES[f] || (f ? String(f).replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase()) : "Field");
 function ChangeRow({ c }) {
+  const suite = isSuiteRecord(c);
   return (
     <div className="dfs-row">
       <div className="flex items-center gap-2 flex-wrap">
         <span className="dfs-caption">{date(c.at)}</span>
-        <Pill tone={c.action === "applied" ? "ok" : "idle"} dot>{c.action === "applied" ? "Applied" : "Rolled back"}</Pill>
-        <span style={{ fontSize: 14, fontWeight: 600 }}>{c.field === "seo_title" ? "SEO title" : "Meta description"}</span>
+        <Pill tone={c.action === "applied" ? "ok" : "idle"} dot>{c.action === "applied" ? (suite ? "Edited" : "Applied") : "Rolled back"}</Pill>
+        <span style={{ fontSize: 14, fontWeight: 600 }}>{changeFieldName(c.field)}</span>
+        <span className="dfs-caption">{sourceLabel(c)}</span>
         <a href={c.url} target="_blank" rel="noopener noreferrer" className="dfs-ext" style={{ fontSize: 13, wordBreak: "break-all" }}>{c.url}</a>
       </div>
       <div className="dfs-ba" style={{ marginTop: 10 }}>
@@ -3025,8 +3030,8 @@ function ChangeRow({ c }) {
         <div><div className="dfs-caption" style={{ marginBottom: 2 }}>After</div><div className="dfs-box" style={{ background: "var(--dfs-bg-accent-soft)" }}>{c.after || "(empty)"}</div></div>
       </div>
       <div className="flex gap-6 flex-wrap" style={{ marginTop: 10 }}>
-        <div><div className="dfs-caption" style={{ marginBottom: 2 }}>Live on the page</div><LiveCheckCell c={c} /></div>
-        <div className="dfs-caption" style={{ alignSelf: "flex-end" }}>{c.by ? `Applied by ${String(c.by).replace(/^wordpress:/, "")}` : ""}{c.approved_by ? `${c.by ? ", " : ""}approved by ${String(c.approved_by).replace(/^wordpress:/, "")}` : ""}</div>
+        {suite && !LIVE_CHECK_FIELDS.includes(c.field) ? null : <div><div className="dfs-caption" style={{ marginBottom: 2 }}>Live on the page</div><LiveCheckCell c={c} /></div>}
+        <div className="dfs-caption" style={{ alignSelf: "flex-end" }}>{c.by ? `${suite ? "Edited" : "Applied"} by ${String(c.by).replace(/^wordpress:/, "")}` : ""}{c.approved_by ? `${c.by ? ", " : ""}approved by ${String(c.approved_by).replace(/^wordpress:/, "")}` : ""}</div>
       </div>
     </div>
   );
@@ -3491,7 +3496,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
               <AfterApplyCard a={d.after_apply} siteId={siteId} act={act} reload={load} />
 
               <H id="rec-changes">Change log ({d.changes.length})</H>
-              {!d.changes.length ? <Empty title="No changes yet" why={byUrl ? d.capabilities?.plugin_note : "Changes applied from WordPress appear here with the before and after, who made them and when."} />
+              {!d.changes.length ? <Empty title="No changes yet" why={byUrl ? d.capabilities?.plugin_note : "Changes applied from WordPress and edits made in the plugin's SEO suite appear here with the before and after, who made them and when."} />
                 : <Card variant="flush"><div className="dfs-rows">{d.changes.map((c, i) => <ChangeRow key={c.id || i} c={c} />)}</div></Card>}
             </div>
           )}

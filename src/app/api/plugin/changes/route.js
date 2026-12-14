@@ -2,6 +2,8 @@
 // Records a change the plugin applied or rolled back on the site (before and
 // after, URL, who, when). Feeds Measure annotations. Insert-only.
 // Body: { action: "check" | "applied" | "rolled_back", recommendation_id, post_id, url, field, before, after, by, purge, indexnow }
+// Edits a person made in the plugin's SEO suite come as { source: "seo_suite", suite_source, change_id, ... }
+// with no recommendation: stored in the same log with the editing user, labelled with their source.
 // "check" validates an apply before the plugin writes anything (nothing stored).
 // Records carry event_id (unique per change) and event_at (when it happened on
 // the site), so a record the plugin re-sends after a network failure is stored
@@ -13,6 +15,7 @@ import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 import { afterChange } from "@/lib/plugin/applyFollowup";
 import { fieldAllowed, valueText } from "@/lib/plugin/applyFields";
+import { isSuiteRecord, validateSuiteRecord, suiteFields, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,7 +42,8 @@ export async function POST(req) {
   if (v.error) return NextResponse.json(authErrorBody(v), { status: v.status });
   const b = v.body || {};
   if (!["check", "applied", "rolled_back"].includes(b.action)) return NextResponse.json({ ok: false, error: "bad action" }, { status: 400 });
-  const fa = fieldAllowed(b.field, b.action, v.site.meta?.plugin_version || null);
+  const suite = isSuiteRecord(b);
+  const fa = suite ? validateSuiteRecord(b) : fieldAllowed(b.field, b.action, v.site.meta?.plugin_version || null);
   if (!fa.ok) return NextResponse.json({ ok: false, error: fa.error }, { status: fa.status });
   b.after = valueText(b.after);
   b.before = valueText(b.before);
@@ -59,7 +63,7 @@ export async function POST(req) {
   const eventAt = new Date(1000 * (Number.isFinite(evS) && evS > nowS - 30 * 86400 && evS < nowS + 300 ? evS : nowS));
   // An apply is only ever recorded against an approved recommendation, for
   // exactly the field and text that were approved (no free-form applies).
-  const applying = b.action === "applied" || b.action === "check";
+  const applying = !suite && (b.action === "applied" || b.action === "check");
   if (applying && !recId) return NextResponse.json({ ok: false, error: "Only approved recommendations can be applied." }, { status: 409 });
   let rec = null;
   if (recId) {
@@ -93,6 +97,7 @@ export async function POST(req) {
     before: s(b.before, 2000),
     after: s(b.after, 2000),
     by: `wordpress:${s(b.by, 120) || "unknown"}`,
+    ...(suite ? suiteFields(b) : { source: "doctorfizz" }),
     note: s(b.note, 300),
     purge: s(b.purge, 200),
     indexnow: s(b.indexnow, 200),
@@ -129,7 +134,9 @@ export async function POST(req) {
   // shows the new text (again at +10 min and +1 h, run by the engine worker).
   if (doc.url) {
     const site = v.site;
-    after(async () => { try { await afterChange(site, doc); } catch { /* never fails the change record */ } });
+    // A suite edit of a field the public page check cannot read (robots, focus keyword, redirect) gets no live check.
+    const liveCheck = !suite || LIVE_CHECK_FIELDS.includes(doc.field);
+    after(async () => { try { await afterChange(site, doc, { liveCheck }); } catch { /* never fails the change record */ } });
   }
   return NextResponse.json({ ok: true });
 }
