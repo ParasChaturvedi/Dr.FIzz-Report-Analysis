@@ -124,3 +124,14 @@ def test_write_new_kinds_and_skip_when_capped(monkeypatch):
     monkeypatch.setattr(paid_cache, "claude_create", capped)
     out, note = copywriter.write([it])
     assert out == {} and "could not be written" in note, "capped: skipped honestly, the rec ships without text"
+
+
+def test_schema_rejects_nested_claim_types():
+    from dfve import copywriter as cw
+    item = {"schema_types": ["Organization"], "allowed_urls": ["https://ex.com/"], "origin": "https://ex.com"}
+    src = "Acme Corp 5 stars"
+    ok, err = cw._check_schema(item, {"@context": "https://schema.org", "@type": "Organization", "name": "Acme Corp"}, src)
+    assert ok and not err
+    bad, err = cw._check_schema(item, {"@context": "https://schema.org", "@type": "Organization", "name": "Acme Corp",
+                                       "aggregateRating": {"@type": "AggregateRating", "ratingValue": 5}}, src)
+    assert bad is None and err

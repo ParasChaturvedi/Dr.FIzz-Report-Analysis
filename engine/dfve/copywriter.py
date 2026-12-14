@@ -360,6 +360,12 @@ def _norm_fact(v: str) -> str:
     return re.sub(r"\s+", " ", (v or "").lower()).strip()
 
 
+# Nested nodes may only describe the allowed ones; never ratings, reviews or offers (invented claims).
+_SCHEMA_NESTED_TYPES = {"PostalAddress", "ContactPoint", "ImageObject", "WebSite", "WebPage", "Organization"}
+_SCHEMA_CLAIM_KEYS = {"aggregateRating", "review", "reviews", "offers", "award", "awards", "ratingValue", "reviewCount",
+                      "priceRange", "numberOfEmployees", "foundingDate"}
+
+
 def _check_schema(item: dict, draft, src: str):
     """Valid JSON-LD with only the qualifying types; every value a fact from the page or the business profile."""
     if isinstance(draft, str):
@@ -393,8 +399,10 @@ def _check_schema(item: dict, draft, src: str):
                 elif k == "@context":
                     continue
                 elif k == "@type":
-                    if not (isinstance(x, str) and re.fullmatch(r"[A-Z][A-Za-z]+", x)):
+                    if not (isinstance(x, str) and (x in allowed or x in _SCHEMA_NESTED_TYPES)):
                         bad.append("bad @type")
+                elif k in _SCHEMA_CLAIM_KEYS:  # ratings, reviews, prices: claims a page fact can never back
+                    bad.append(f"{k}: not allowed")
                 elif k == "@id":
                     if not (isinstance(x, str) and origin and x.lower().startswith(origin)):
                         bad.append("@id outside the site")
