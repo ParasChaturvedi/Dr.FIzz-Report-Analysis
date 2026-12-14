@@ -39,7 +39,10 @@ owner can fix them, so 100 is still reachable. fix_by only says who does the fix
 
 plan_to_100 (GOAL-11): every failing checked rule ordered by points, with the
 score expected after each step (cumulative; 100 only when every check ran, the
-same 99 rule as the score), and the checks that did not run with the reason."""
+same 99 rule as the score), and the checks that did not run with the reason. Each step carries
+the evidence of its check (failing URLs, queries). by_fix_by sums the steps per fix_by with the
+score once only those steps pass; automatic_expected_score is the score once every plugin_auto
+and approve_apply step passes."""
 from __future__ import annotations
 
 import hashlib
@@ -52,6 +55,9 @@ PAGE_COUNT_FETCHED = {"page.unreachable", "page.http_error", "page.sitemap_redir
 OPEN_REC_STATUSES = ("proposed", "approved", "applied_not_fixed")
 FIX_BY_RULESET = ("theme", "plugin_auto")
 EVIDENCE_MAX = 5
+FIX_BY_LABELS = {"plugin_auto": "The plugin applies it", "approve_apply": "The plugin applies it after approval",
+                 "theme": "Theme fix", "manual": "By hand"}
+AUTOMATIC_FIX_BY = ("plugin_auto", "approve_apply")
 
 
 def cfg() -> dict:
@@ -484,12 +490,21 @@ def plan_to_100(sc: dict) -> dict:
                         raw = 100 * (weights[p] / hw) * x["weight"] * (1 - x["pass_share"]) / d["checked_weight"]
                         steps.append((raw, {"part": p, "rule_id": x["rule_id"], "name": x["name"], "points": x.get("points") or round(raw, 2),
                                             "failing": x["failing"], "denominator": x["denominator"], "scope": x["scope"],
-                                            "fix_by": x.get("fix_by"), "open_recs": x.get("open_recs", 0)}))
+                                            "fix_by": x.get("fix_by"), "open_recs": x.get("open_recs", 0),
+                                            "evidence": x.get("evidence")}))
         steps.sort(key=lambda t: (-t[0], t[1]["rule_id"]))
         cum, rows = value, []
+        groups: dict = {}
         for raw, row in steps:
             cum += raw
             rows.append({**row, "expected_score": _shown(cum, complete)})
+            g = groups.setdefault(row.get("fix_by") or "manual", {"steps": 0, "raw": 0.0})
+            g["steps"] += 1
+            g["raw"] += raw
+        # Who fixes how much: per fix_by the steps, their points and the score once only those steps pass.
+        by_fix_by = {f: {"label": FIX_BY_LABELS.get(f, f), "steps": g["steps"], "points": round(g["raw"], 2),
+                         "expected_score": _shown(value + g["raw"], complete)} for f, g in groups.items()} if value is not None else {}
+        auto_raw = sum(g["raw"] for f, g in groups.items() if f in AUTOMATIC_FIX_BY)
         for p, d in det.items():
             for x in (d or {}).get("checks") or []:
                 if not x["checked"] and not x.get("not_applicable") and not x.get("accepted"):
@@ -497,7 +512,11 @@ def plan_to_100(sc: dict) -> dict:
                                         "fix_by": x.get("fix_by")})
         out[s] = {"current": r.get("value"), "reachable": (100 if complete else 99) if value is not None else None,
                   "complete": complete, "coverage": r.get("coverage"), "status": r.get("status"), "steps": rows,
-                  "not_checked": not_checked, "reason": None if value is not None else (r.get("reason") or "no check of this score could run")}
+                  "not_checked": not_checked, "by_fix_by": by_fix_by,
+                  # The plugin's share of the plan (owner goal: automatic once the plugin connects): the score once every
+                  # step the plugin applies (on its own or after approval) passes.
+                  "automatic_expected_score": _shown(value + auto_raw, complete) if value is not None else None,
+                  "reason": None if value is not None else (r.get("reason") or "no check of this score could run")}
     return out
 
 
