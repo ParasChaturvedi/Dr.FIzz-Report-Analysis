@@ -55,7 +55,7 @@ import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBi
 import { connectClarity, disconnectClarity, getClarityConn, pullClarity } from "@/lib/plugin/claritySite";
 import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
-import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties } from "@/lib/plugin/googleSite";
+import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties, setGscWindow } from "@/lib/plugin/googleSite";
 import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContainer } from "@/lib/plugin/gtmSite";
 import { markRequested } from "@/lib/plugin/applyFollowup";
 import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
@@ -75,7 +75,7 @@ const LOGGED = { check: "checked a website", link: "linked a website", add_url: 
   decide: "decided a recommendation", analyze: "started an analysis", shortlist_edit: "edited the keyword shortlist", profile_save: "saved the business profile", prompts_edit: "edited the prompt set",
   keyword_edit: "renamed a shortlist keyword", prompt_edit: "changed a prompt", weights_save: "saved the scoring weights",
   bing_connect: "connected Bing Webmaster", bing_pull: "queued a Bing data pull", bing_disconnect: "disconnected Bing", csv_import: "uploaded a CSV export", bing_submit: "submitted URLs to Bing",
-  google_select: "chose Google properties", google_pull: "queued a Google data pull", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap",
+  google_select: "chose Google properties", google_pull: "queued a Google data pull", google_disconnect: "disconnected Google", google_sitemaps: "resubmitted the sitemap", google_window: "set the Search Console window",
   indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
   clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity",
   shortlist_suggestion: "decided a shortlist suggestion", refresh: "asked for a data refresh", refresh_allowance: "set the data refresh allowance",
@@ -373,6 +373,10 @@ async function handle(req, user, body) {
         const r = await selectGoogleProperties(sid, { gsc_property: gsc, ga4_property: ga4, ga4_name: ga?.name || null });
         if (r.error) return json({ error: r.error }, 400);
         return json({ ok: true, pull: await pullGoogle(found.site, await getGoogleConn(sid)) });
+      }
+      if (action === "google_window") {
+        const r = await setGscWindow(sid, body.days);
+        return r.error ? json({ error: r.error }, 400) : json(r);
       }
       if (action === "google_sitemaps") {
         if (!conn.gsc_property) return json({ error: "Choose the Search Console property first." }, 409);

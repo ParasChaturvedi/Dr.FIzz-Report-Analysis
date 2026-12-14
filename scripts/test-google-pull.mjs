@@ -20,7 +20,7 @@ const MOCKS = {
   "@/lib/cache/mongo": "export const getCollection = async (n) => globalThis.__gp.db.col(n); export const cacheConfigured = () => true;",
   "@/lib/googleOAuth": "export const getOAuthClient = () => ({ setCredentials() {} });",
   "@/lib/tokenStore": "export const encryptJson = (o) => JSON.stringify(o); export const decryptJson = (s) => JSON.parse(s || '{}');",
-  "@/lib/plugin/businessProfile": "export const getProfile = async () => null;",
+  "@/lib/plugin/businessProfile": "export const getProfile = async () => globalThis.__gp.profile ?? null;",
   "@/lib/auth/session": "export const getSessionUser = async () => null; export const readSessionCookie = () => null;",
 };
 registerHooks({
@@ -74,6 +74,9 @@ function makeGoogle({ inspectFail = new Set(), aiError = null, aiRows = [], call
   return {
     searchconsole: () => ({
       searchanalytics: { query: async ({ requestBody: rb }) => {
+        (calls.sa ||= []).push(rb);
+        if (rb.dimensions.join() === "date" && rb.dimensionFilterGroups?.[0]?.filters.some((f) => f.dimension === "query"))
+          return { data: { rows: [{ keys: ["2026-12-02"], clicks: 1, impressions: 9, position: 3.04 }, { keys: ["2026-12-01"], clicks: 0, impressions: 4, position: 5 }] } };
         if (rb.dimensions.join() === "query,page") return { data: { rows: [{ keys: ["best dentist", "https://ex.com/old-top"], clicks: 3, impressions: 40, position: 4 }] } };
         return { data: { rows: [] } };
       } },
@@ -104,8 +107,8 @@ const CONN = { _id: "c1", site_id: "gp-site", token_enc: JSON.stringify({ refres
 
 function setup(opts = {}) {
   const db = makeDb();
-  const calls = { inspect: [], ga4: [] };
-  globalThis.__gp = { db, google: makeGoogle({ ...opts, calls }) };
+  const calls = { inspect: [], ga4: [], sa: [] };
+  globalThis.__gp = { db, google: makeGoogle({ ...opts, calls }), profile: opts.profile ?? null };
   return { db, calls };
 }
 async function seedInventory(db, urls) {
@@ -255,4 +258,85 @@ test("importCsv: Bing import goes to ve_bing_snapshots and never into the Google
   assert.equal(db.store.ve_bing_snapshots[0].top_queries[0].impressions, 10);
   assert.equal(db.store.ve_bing_snapshots[1].top_queries[0].impressions, 20);
   assert.equal(db.store.ve_gsc_snapshots, undefined);
+});
+
+/* ---------------- #11 regex cuts: country, window, daily rows, CSV ---------------- */
+test("cutDefs: spec patterns, all RE2 safe", () => {
+  const d = G.cutDefs("acenteus-cca.com", { locations: [{ country: "United Kingdom", cities: ["London"] }], services: ["Payroll outsourcing"] });
+  const by = Object.fromEntries(d.map((x) => [x.name, x]));
+  assert.equal(by.Questions.regex, "^(how|what|why|when|which|can|do|does|is)\\b");
+  assert.equal(by.Comparison.regex, "\\b(best|top|vs|versus|compare|alternative)\\b");
+  assert.equal(by.Commercial.regex, "(cost|price|pricing|fee|£|charge)");
+  assert.equal(by.Local.regex, "\\b(near me|in [a-z]+|london)\\b");
+  assert.equal(by["Service: Payroll outsourcing"].regex, "outsourc(e|ed|ing)?");
+  assert.equal(by["Non-branded"].mode, "exclude");
+  assert.equal(by["Non-branded"].regex, "acenteus-cca|acenteus");
+  for (const x of d) assert.equal(G.re2Problem(x.regex), null, x.name);
+  assert.match(G.re2Problem("^(?!.*acenteus)"), /lookahead/);
+  assert.match(G.re2Problem("(a)\\1"), /backreferences/);
+});
+
+test("gscCountryCode / targetCountry map the profile country to the Search Console code", () => {
+  assert.equal(G.gscCountryCode("United Kingdom"), "gbr");
+  assert.equal(G.gscCountryCode("india"), "ind");
+  assert.equal(G.gscCountryCode("US"), "usa");
+  assert.equal(G.gscCountryCode("deu"), "deu");
+  assert.equal(G.gscCountryCode("Atlantis"), null);
+  assert.deepEqual(G.targetCountry({ locations: [{ country: "India" }, { country: "UK" }] }), { name: "India", code: "ind" });
+  assert.deepEqual(G.targetCountry(null), { name: null, code: null });
+  assert.equal(G.gscWindowDays(90), 90);
+  assert.equal(G.gscWindowDays(30), 28);
+  assert.equal(G.gscWindowDays(undefined), 28);
+});
+
+test("pullGoogle: rows, cuts and daily split filtered to the target country, chosen window, per cut daily rows", async () => {
+  const { db, calls } = setup({ profile: { locations: [{ country: "United Kingdom", cities: [] }] } });
+  await G.pullGoogle(SITE, { ...CONN, gsc_window_days: 90 });
+  const snap = db.store.ve_gsc_snapshots.at(-1);
+  assert.equal(snap.status, "ok");
+  assert.equal(snap.window_days, 90);
+  assert.deepEqual(snap.country, { name: "United Kingdom", code: "gbr" });
+  const [a, b] = snap.window.split(" to ").map((x) => new Date(x));
+  assert.equal(Math.round((b - a) / 86400000) + 1, 90);
+  const hasCountry = (rb) => rb.dimensionFilterGroups?.[0]?.filters.some((f) => f.dimension === "country" && f.operator === "equals" && f.expression === "gbr");
+  assert.ok(hasCountry(calls.sa.find((rb) => rb.dimensions.join() === "query,page")));
+  const cutCalls = calls.sa.filter((rb) => rb.dimensionFilterGroups?.[0]?.filters.some((f) => f.dimension === "query"));
+  assert.ok(cutCalls.length > 0 && cutCalls.every(hasCountry));
+  assert.ok(hasCountry(calls.sa.find((rb) => rb.dimensions.join() === "date" && !rb.dimensionFilterGroups[0].filters.some((f) => f.dimension === "query"))));
+  assert.ok(!hasCountry(calls.sa.find((rb) => rb.dimensions.join() === "country"))); // the country split stays across all countries
+  const q = snap.cuts.find((c) => c.name === "Questions");
+  assert.equal(q.method, "gsc_api");
+  assert.deepEqual(q.daily, [{ date: "2026-12-01", clicks: 0, impressions: 4, position: 5 }, { date: "2026-12-02", clicks: 1, impressions: 9, position: 3 }]);
+  assert.equal(snap.cuts.at(-1).daily, null); // computed cut has no daily rows
+});
+
+test("pullGoogle: no target country means no country filter and an honest note; default window 28", async () => {
+  const { db, calls } = setup();
+  await G.pullGoogle(SITE, CONN);
+  const snap = db.store.ve_gsc_snapshots.at(-1);
+  assert.equal(snap.window_days, 28);
+  assert.equal(snap.country, null);
+  assert.match(snap.country_note, /No target country/);
+  assert.equal(calls.sa.find((rb) => rb.dimensions.join() === "query,page").dimensionFilterGroups, undefined);
+});
+
+test("importCsv: a Search Console queries CSV gets regex cuts; a pages CSV carries them", async () => {
+  const { db } = setup({ profile: { brand_name: "Ex Dental", locations: [{ country: "India" }] } });
+  const q = "Top queries,Clicks,Impressions,CTR,Position\nhow much does a dentist cost in mumbai,0,100,0%,3\nbest dentist,2,50,4%,7\nex dental,1,10,10%,\n";
+  await B.importCsv(SITE, { engine: "google", csv: q }, "u1");
+  const snap = db.store.ve_gsc_snapshots.at(-1);
+  const by = Object.fromEntries(snap.cuts.map((c) => [c.name, c]));
+  assert.equal(by.Questions.method, "csv_export");
+  assert.equal(by.Questions.impressions, 100);
+  assert.equal(by.Comparison.queries, 1);
+  assert.equal(by.Commercial.impressions, 100);
+  assert.equal(by["Non-branded"].queries, 2);
+  assert.equal(by["Long queries, top 5, no clicks"].queries, 1);
+  assert.equal(by.Questions.daily, null);
+  const nb = by["Non-branded"];
+  assert.equal(nb.avg_position, Math.round(((3 * 100 + 7 * 50) / 150) * 10) / 10);
+  await B.importCsv(SITE, { engine: "google", csv: "Top pages,Clicks,Impressions,CTR,Position\nhttps://ex.com/a,4,80,5%,2.1\n" }, "u1");
+  assert.deepEqual(db.store.ve_gsc_snapshots.at(-1).cuts, snap.cuts);
+  await B.importCsv(SITE, { engine: "bing", csv: "Keyword,Clicks,Impressions,Avg. Position\nseo,1,10,4\n" }, "u1");
+  assert.equal(db.store.ve_bing_snapshots.at(-1).cuts, undefined);
 });

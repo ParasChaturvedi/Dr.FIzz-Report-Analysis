@@ -6,6 +6,8 @@
 import { encryptJson, decryptJson } from "@/lib/tokenStore";
 import { getCollection } from "@/lib/cache/mongo";
 import { bareHost } from "@/lib/plugin/apiKeys";
+import { buildCuts } from "@/lib/plugin/googleSite";
+import { getProfile } from "@/lib/plugin/businessProfile";
 
 const API = "https://ssl.bing.com/webmaster/api.svc/json";
 const connCol = () => getCollection("ve_connections");
@@ -211,11 +213,18 @@ export async function importCsv(site, { engine, csv }, by) {
     ? { top_pages: data.slice(0, 1000).map((r) => ({ page: r.key, clicks: r.clicks, impressions: r.impressions, position: r.position })) }
     : { top_queries: data.slice(0, 2000).map((r) => ({ query: r.key, page: null, clicks: r.clicks, impressions: r.impressions, position: r.position })),
         totals: { clicks: data.reduce((n, r) => n + r.clicks, 0), impressions: data.reduce((n, r) => n + r.impressions, 0), queries: data.length } };
+  // Search Console queries CSV: the regex cuts are counted over every exported row (no daily rows,
+  // and the country is whatever filter the export was made with).
+  if (engine === "google" && !isPages) {
+    let prof = null;
+    try { prof = await getProfile(site.site_id); } catch { prof = null; }
+    part.cuts = buildCuts(data.map((r) => ({ query: r.key, clicks: r.clicks, impressions: r.impressions, position: r.position })), site.host, prof, "csv_export");
+  }
   let carried = {}, carriedFrom = null;
-  if (prev && isPages && prev.top_queries?.length) { carried = { top_queries: prev.top_queries, totals: prev.totals || null }; carriedFrom = { snapshot_id: String(prev._id), part: "queries", created_at: prev.created_at }; }
+  if (prev && isPages && prev.top_queries?.length) { carried = { top_queries: prev.top_queries, totals: prev.totals || null, ...(prev.cuts ? { cuts: prev.cuts } : {}) }; carriedFrom = { snapshot_id: String(prev._id), part: "queries", created_at: prev.created_at }; }
   if (prev && !isPages && prev.top_pages?.length) { carried = { top_pages: prev.top_pages }; carriedFrom = { snapshot_id: String(prev._id), part: "pages", created_at: prev.created_at }; }
   await c.insertOne({ site_id: site.site_id, host: site.host, property: `${engine} CSV export`, source: "csv", status: "ok", error: null,
-    window: "as exported", row_count: data.length, top_queries: [], top_pages: [], totals: null, ...carried, ...part, carried_from: carriedFrom, uploaded_by: by, created_at: new Date() });
+    window: "as exported", ...(engine === "google" ? { country_note: "Countries as filtered in the export." } : {}), row_count: data.length, top_queries: [], top_pages: [], totals: null, ...carried, ...part, carried_from: carriedFrom, uploaded_by: by, created_at: new Date() });
   return { ok: true, engine, kind: isPages ? "pages" : "queries", rows: data.length };
 }
 
