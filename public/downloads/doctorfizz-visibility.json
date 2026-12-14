@@ -1,10 +1,18 @@
 {
-  "version": "0.7.0",
+  "version": "0.8.0",
   "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
-  "sha256": "e881cc0ef268af661acd300ef9a22544226cb01ea903fbbf61c264b0200b0ce8",
-  "signature": "KVexuakWGKllQLP7/xD6iL8uhtnjbLNzIKrMg/tCWcWFI1iiGpdomjPRY8qX/sbhIF2cBIPv7CLvKFT+PF/oAA==",
+  "sha256": "49b2ea6c42aca383174fadf2534e60e68b247c523ffd9d76118cff3b73723280",
+  "signature": "WKW73AUa3eAKLRnqh+AsSqXsC7GkxP9fmfdNuXTALyJFLeuAyNlqYnbSJULVP821csd43ZqlMNnjts62ewMeDg==",
   "requires": "5.8",
   "requires_php": "7.4",
   "tested": "6.9",
-  "changelog": "<p>0.7.0: content fixes from DoctorFizz, a readability panel in the editor, HTML, news and video sitemaps with Google Indexing, SEO suite edits sent to the DoctorFizz change log, and FAQ and evidence blocks that apply in one click from a checked structured value.</p>"
+  "changelog": "<p>0.8.0: answer first, FAQ and evidence blocks preview, apply and roll back from the DoctorFizz dashboard; admin bar SEO menu and score badge; RSS and podcast feeds; integrations; version control with signed rollback; redirect categories, editor link suggestions, ACF in analysis, image SEO, WooCommerce variants, multiple locations with KML and schema templates.</p>",
+  "previous": [
+    {
+      "version": "0.7.0",
+      "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility-0.7.0.zip",
+      "sha256": "e881cc0ef268af661acd300ef9a22544226cb01ea903fbbf61c264b0200b0ce8",
+      "signature": "KVexuakWGKllQLP7/xD6iL8uhtnjbLNzIKrMg/tCWcWFI1iiGpdomjPRY8qX/sbhIF2cBIPv7CLvKFT+PF/oAA=="
+    }
+  ]
 }
