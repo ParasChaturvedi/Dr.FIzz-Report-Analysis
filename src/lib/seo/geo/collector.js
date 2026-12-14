@@ -20,7 +20,7 @@
 import { buildMarketplacePrompts, MARKETPLACES } from "./marketplace-intelligence.js";
 import {
   ENGINE_SPECS, inPageExpression, finalizeExtraction, isGoogleGoto,
-  sourcesPanelExpression, privacyExpression, privateModeVerdict, resolveLoggedIn,
+  sourcesPanelExpression, privacyExpression, sourceChipsExpression, chipPopoverExpression, geoTargetFor, withGeoParams, privateModeVerdict, resolveLoggedIn,
 } from "./extractors.js";
 import { currentScope } from "../../cost/context.js";
 
@@ -289,6 +289,27 @@ async function _collectWithSpec(page, engineKey, prompt) {
         if (r2 && r2.found) raw = { ...r2, complete: raw.complete || r2.complete };
       }
     } catch { /* no sources control */ }
+    // "+N" source chips (ChatGPT "100xFounder +2", Perplexity "tallysolutions +1"): N more sources
+    // sit behind each chip. Open every chip and read the list it shows, so all cited sources count.
+    try {
+      const chips = (await page.evaluate(sourceChipsExpression(spec)).catch(() => [])) || [];
+      const extra = [];
+      for (const c of chips.slice(0, Number(process.env.GEO_MAX_SOURCE_CHIPS || 20))) {
+        const el = page.locator(`[data-dfz-chip="${c.index}"]`).first();
+        if (!(await el.isVisible({ timeout: 500 }).catch(() => false))) continue;
+        await el.hover({ timeout: 2000 }).catch(() => {});
+        await el.click({ timeout: 2000 }).catch(() => {});
+        let got = [];
+        for (let i = 0; i < 4 && !got.length; i++) {
+          await page.waitForTimeout(400);
+          got = (await page.evaluate(chipPopoverExpression()).catch(() => [])) || [];
+        }
+        extra.push(...got);
+        await page.keyboard.press("Escape").catch(() => {});
+        await page.waitForTimeout(200);
+      }
+      if (extra.length) raw = { ...raw, links: [...(raw.links || []), ...extra] };
+    } catch { /* no chips */ }
     // Perplexity lists every source of the answer on the thread's Links tab (the answer itself only
     // carries a few inline chips). The answer node is not rendered on that tab, so the answer read
     // above is kept and only the tab's links are added.
@@ -377,7 +398,7 @@ async function _searchPrivacy(page, context) {
 // caller threads through: the residential proxy is country-level, but the SEARCH /
 // prompt context can carry a finer location — appended to the AI-Overview query so
 // the localized answer reflects the city/state, not just the country.
-async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel = "") {
+async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel = "", geoTarget = null) {
   const engineKey = Object.keys(ENGINES).find((k) => ENGINES[k] === cfg) || "";
   const page = await context.newPage();
   const _region = String(regionLabel || "").trim();
@@ -402,7 +423,8 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       // Residential proxy is country-level only; fold any finer STATE/CITY label
       // into the search text so the AI Overview is localized to the city/state.
       const q = _region ? `${prompt} ${_region}` : prompt;
-      const gp = country ? `&gl=${country}` : "";
+      const gl = geoTarget ? geoTarget.gl : country; // geoTarget: the same country, normalized ("uk" -> "gb")
+      const gp = gl ? `&gl=${gl}` : "";
       // pws=0: no personalised results (search history) for this query.
       await page.goto(`${cfg.url}?q=${encodeURIComponent(q)}${gp}&hl=en&num=10&pws=0`, { waitUntil: "domcontentloaded", timeout: 60000 });
       await page.waitForTimeout(3000);
@@ -444,7 +466,7 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
 
     // Logged in or not decides the entry point: a logged-in ChatGPT opens a Temporary Chat.
     const apiUser = await _apiUser(context, engineKey);
-    const entryUrl = (apiUser === true && cfg.temporaryUrl) ? cfg.temporaryUrl : cfg.url;
+    const entryUrl = withGeoParams((apiUser === true && cfg.temporaryUrl) ? cfg.temporaryUrl : cfg.url, geoTarget);
     await page.goto(entryUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.waitForTimeout(1200); // brief SPA hydration; composer.waitFor handles readiness
     await dismissOverlays(page);     // clear ChatGPT "Continue" / "stay logged out" / consent gates
@@ -798,9 +820,20 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
     String(process.env.GEO_LOCAL_PROXY_ENGINES || "chatgpt,perplexity,copilot")
       .split(",").map((s) => s.trim().toLowerCase()).filter(Boolean),
   );
-  const _proxyFor = (ek) => (_proxyServer && _proxyEngines.has(ek))
-    ? { server: _proxyServer, username: process.env.GEO_LOCAL_PROXY_USERNAME || undefined, password: process.env.GEO_LOCAL_PROXY_PASSWORD || undefined }
-    : undefined;
+  // Item #12: every engine runs at the site's target country (locale, timezone, hl/gl, and the
+  // proxy pinned to that country via GEO_LOCAL_PROXY_COUNTRY_USER, e.g. "{user}__cr.{cc}"). An
+  // engine outside GEO_LOCAL_PROXY_ENGINES also goes through the proxy when the target country is
+  // not the host's own (GEO_HOST_COUNTRY, default "in"), so Gemini answers for the right market.
+  const _geoFor = (ek) => {
+    const g = geoTargetFor(ek, proxyCountry, {
+      proxyServer: _proxyServer, proxyEngines: [..._proxyEngines],
+      countryUserTemplate: String(process.env.GEO_LOCAL_PROXY_COUNTRY_USER || "").trim(),
+      hostCountry: process.env.GEO_HOST_COUNTRY || "in",
+      username: process.env.GEO_LOCAL_PROXY_USERNAME || "",
+    });
+    const proxy = g.proxy ? { ...g.proxy, password: process.env.GEO_LOCAL_PROXY_PASSWORD || undefined } : undefined;
+    return { target: g.target, proxy };
+  };
   for (const ek of engineKeys) {
     const cfg = ENGINES[ek];
     if (!cfg) continue;
@@ -832,7 +865,8 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
     // Open this engine's context — persistent profile (Cloudflare-cleared) or a fresh context
     // seeded with the portable storageState. Wrapped in a closure so it can be RECYCLED if a
     // prompt wedges the page (see the per-prompt hard timeout below).
-    const proxy = _proxyFor(ek);   // residential IP for gated engines; undefined = direct
+    const { target: geoTarget, proxy } = _geoFor(ek);   // proxy undefined = direct
+    const _ctxGeo = { locale: geoTarget.locale, ...(geoTarget.timezone ? { timezoneId: geoTarget.timezone } : {}), extraHTTPHeaders: { "Accept-Language": geoTarget.accept_language } };
     const _open = async () => {
       // Persistent profile when we have one, or for a login-free engine that has no captured
       // session (e.g. AI Overviews). A captured session (chatgpt/gemini/copilot) uses the
@@ -840,7 +874,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
       if (haveProfile || (!cfg.needsSession && !storageState)) {
         fs.mkdirSync(profileDir, { recursive: true });
         const context = await chromium.launchPersistentContext(profileDir, {
-          headless: false, channel: "chrome", viewport: null, locale: "en-US",
+          headless: false, channel: "chrome", viewport: null, ..._ctxGeo,
           ...(proxy ? { proxy } : {}),
           args: ["--disable-blink-features=AutomationControlled", "--start-maximized"],
         });
@@ -848,7 +882,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
       }
       // Portable storageState path — fresh context seeded with the captured cookies.
       const browser = await chromium.launch({ headless: false, channel: "chrome", ...(proxy ? { proxy } : {}), args: ["--disable-blink-features=AutomationControlled", "--start-maximized"] });
-      const context = await browser.newContext({ storageState, locale: "en-US", viewport: null });
+      const context = await browser.newContext({ storageState, viewport: null, ..._ctxGeo });
       return { context, browser };
     };
     const _seed = async (context) => { try { await context.addInitScript(() => { Object.defineProperty(navigator, "webdriver", { get: () => undefined }); }); } catch {} };
@@ -878,7 +912,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
           // HARD WALL: a wedged Chrome page must never stall the whole scan. If one prompt
           // exceeds the cap we record it as an error and move on — one slow engine can't hang
           // the worker (the root cause of the never-completing run).
-          const _r = await _withTimeout(askInContext(context, cfg, p.prompt, proxyCountry, regionLabel), PROMPT_HARD_MS, `${cfg.name} ask`);
+          const _r = await _withTimeout(askInContext(context, cfg, p.prompt, proxyCountry, regionLabel, geoTarget), PROMPT_HARD_MS, `${cfg.name} ask`);
           // §16 — capture per-run metadata, same fields as the Browserless transport.
           // raw_html / parse_confidence / screenshot ride along from `_r` via the spread.
           const _bytes = await _takeBytes();
@@ -886,6 +920,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
             ...(_r), brand: p.brand, theme: p.theme, promptId: p.id,
             ...(_bytes != null ? { proxy_bytes: _bytes } : {}),
             region: _regionMeta,
+            geo_target: geoTarget,
             timestamp: new Date().toISOString(),
             answer_length: String(_r?.answerText || "").length,
             citation_count: Array.isArray(_r?.citations) ? _r.citations.length : 0,
@@ -894,7 +929,7 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
         }
         catch (err) {
           const _bytes = await _takeBytes();
-          responses.push({ ...tagFor(p), error: String(err?.message || err), ...(_bytes != null ? { proxy_bytes: _bytes } : {}) });
+          responses.push({ ...tagFor(p), error: String(err?.message || err), geo_target: geoTarget, ...(_bytes != null ? { proxy_bytes: _bytes } : {}) });
           // A hard timeout usually means the page/context wedged — recycle it so the rest of
           // this engine's prompts aren't poisoned by one stuck answer.
           if (/timed out/i.test(String(err?.message || ""))) {
