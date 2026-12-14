@@ -2,8 +2,11 @@
 import { useState, useEffect, useRef } from "react";
 import Image from "next/image";
 import { ArrowRight } from "lucide-react";
+import { useAuthUser } from "./auth/authContext";
 
 export default function Step1Slide1({ onNext, onWebsiteSubmit }) {
+  const auth = useAuthUser();
+  const firstName = String(auth?.user?.name || "").trim().split(/\s+/)[0];
   const [site, setSite] = useState("");
   // V4 — report mode is MULTI-SELECT. The singular `reportMode` (primary, or "Hybrid"
   // when several are chosen) is still written for back-compat with the report logic.
@@ -186,7 +189,7 @@ export default function Step1Slide1({ onNext, onWebsiteSubmit }) {
               {/* COPY BLOCK — align left with input container */}
               <div className="w-full">
                 <h3 className="text-[15px] sm:text-[16px] md:text-[18px] font-bold text-gray-900 mb-1.5 sm:mb-2.5">
-                  Welcome, Sam!
+                  {firstName ? `Welcome, ${firstName}!` : "Welcome!"}
                 </h3>
                 <p className="text-[12px] sm:text-[13px] md:text-[15px] text-gray-700 leading-relaxed break-words">
                   Add your first project by entering your website and I&apos;ll
