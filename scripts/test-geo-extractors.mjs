@@ -282,3 +282,96 @@ test("private mode: unknown engines are refused, every mode is one of the four",
   const viaExpr = new doc.defaultView.Function("document", `return ${privacyExpression(ENGINE_SPECS.chatgpt)}`)(doc);
   assert.deepEqual(viaExpr, readPrivacySignals(doc, ENGINE_SPECS.chatgpt));
 });
+
+// ── Item #12: "+N sources" chips and target-market geolocation ───────────────
+import {
+  markSourceChips, sourceChipsExpression, readChipPopover, chipPopoverExpression, CHIP_POPOVER_SELS,
+  geoTargetFor, withGeoParams, normalizeCountry,
+} from "../src/lib/seo/geo/extractors.js";
+
+test("+N chips: ChatGPT answer chip is found and marked for the collector to open", () => {
+  const doc = load("chatgpt-bookkeeping.html", "https://chatgpt.com/");
+  const chips = markSourceChips(doc, ENGINE_SPECS.chatgpt);
+  assert.ok(chips.length >= 1, `chips ${chips.length}`);
+  assert.ok(chips.some((c) => c.more === 2 && /100xFounder/.test(c.label)));
+  assert.equal(doc.querySelectorAll("[data-dfz-chip]").length, chips.length);
+  // The phone-number "+91" outside the answer is never a chip.
+  assert.ok(!chips.some((c) => c.more === 91));
+});
+
+test("+N chips: Perplexity inline citation chips are found inside the answer", () => {
+  const doc = load("perplexity-loggedin-answer.html", "https://www.perplexity.ai/");
+  const chips = markSourceChips(doc, ENGINE_SPECS.perplexity);
+  assert.ok(chips.length >= 3, `chips ${chips.length}`);
+  assert.ok(chips.every((c) => c.more >= 1));
+  assert.ok(doc.querySelector('[data-dfz-chip][data-pplx-citation-url]'));
+});
+
+test("+N chips: no chips on an answer without them (Gemini)", () => {
+  const doc = load("gemini-crm.html", ENGINE_SPECS.gemini.base);
+  assert.deepEqual(markSourceChips(doc, ENGINE_SPECS.gemini), []);
+});
+
+test("+N chips: the opened list adds every source, which finalize keeps as citations", () => {
+  const doc = load("chatgpt-chip-popover.html", "https://chatgpt.com/");
+  const chips = markSourceChips(doc, ENGINE_SPECS.chatgpt);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0].more, 2);
+  const pop = readChipPopover(doc, CHIP_POPOVER_SELS);
+  assert.equal(pop.length, 3); // relative /settings is not a source
+  const viaExpr = new doc.defaultView.Function("document", `return ${chipPopoverExpression()}`)(doc);
+  assert.deepEqual(viaExpr, pop);
+  const viaChips = new doc.defaultView.Function("document", `return ${sourceChipsExpression(ENGINE_SPECS.chatgpt)}`)(doc);
+  assert.equal(viaChips.length, 1);
+  const raw = extractAnswerDom(doc, ENGINE_SPECS.chatgpt);
+  const before = finalizeExtraction("chatgpt", { ...raw, complete: true }, { prompt: "x" });
+  const after = finalizeExtraction("chatgpt", { ...raw, complete: true, links: [...raw.links, ...pop] }, { prompt: "x" });
+  const doms = (f) => new Set((f.citation_details || []).map((c) => c.domain));
+  assert.ok(doms(after).size > doms(before).size, `${[...doms(before)]} -> ${[...doms(after)]}`);
+  for (const d of ["site-a.example.in", "site-b.example.in", "site-c.example.in"]) assert.ok(doms(after).has(d), d);
+});
+
+test("geo target: Gemini runs with the site's country (hl, locale, timezone) and records it", () => {
+  const { target, proxy } = geoTargetFor("gemini", "GB", { hostCountry: "in" });
+  assert.equal(target.country, "gb");
+  assert.equal(target.locale, "en-GB");
+  assert.equal(target.hl, "en-GB");
+  assert.equal(target.timezone, "Europe/London");
+  assert.equal(target.accept_language, "en-GB,en;q=0.9");
+  assert.equal(withGeoParams("https://gemini.google.com/app", target), "https://gemini.google.com/app?hl=en-GB");
+  // No proxy configured: direct from an Indian host, honestly not in market.
+  assert.equal(proxy, null);
+  assert.equal(target.egress, "direct_host");
+  assert.equal(target.in_market, false);
+});
+
+test("geo target: per-country proxy pins every engine to the target market", () => {
+  const opts = { proxyServer: "http://proxy.example:823", proxyEngines: ["chatgpt", "perplexity"], countryUserTemplate: "{user}__cr.{cc}", hostCountry: "in", username: "u1" };
+  const g = geoTargetFor("gemini", "us", opts);
+  assert.equal(g.proxy.username, "u1__cr.us");
+  assert.equal(g.target.proxy_country, "us");
+  assert.equal(g.target.in_market, true);
+  const c = geoTargetFor("chatgpt", "uk", opts);
+  assert.equal(c.proxy.username, "u1__cr.gb");
+  assert.deepEqual(c.target.url_params, {});
+  // Target = host country: Gemini stays direct (the host IP is already in market).
+  const home = geoTargetFor("gemini", "in", opts);
+  assert.equal(home.proxy, null);
+  assert.equal(home.target.in_market, true);
+  // Proxy without a country template: used for the listed engines, but the country is not claimed.
+  const unpinned = geoTargetFor("perplexity", "us", { ...opts, countryUserTemplate: "" });
+  assert.equal(unpinned.proxy.username, "u1");
+  assert.equal(unpinned.target.proxy_country, null);
+  assert.equal(unpinned.target.in_market, null);
+});
+
+test("geo target: AI Overviews gets hl+gl; global scans set no country", () => {
+  const a = geoTargetFor("aioverviews", "au");
+  assert.deepEqual(a.target.url_params, { hl: "en", gl: "au" });
+  assert.equal(withGeoParams("https://www.google.com/search?q=x", a.target), "https://www.google.com/search?q=x&hl=en&gl=au");
+  const g = geoTargetFor("gemini", "global");
+  assert.equal(g.target.country, null);
+  assert.equal(g.target.in_market, null);
+  assert.equal(normalizeCountry("intl"), "");
+  assert.equal(normalizeCountry("xyz"), "");
+});

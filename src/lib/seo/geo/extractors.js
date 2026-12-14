@@ -471,3 +471,107 @@ export function privateModeVerdict(engine, s = {}) {
       return no(`no private-mode check for ${engine}`);
   }
 }
+
+// ── "+N sources" chips (item #12) ────────────────────────────────────────────
+// ChatGPT and Perplexity render a cited source as a chip ("100xFounder +2", "tallysolutions +1"):
+// the "+N" means N more sources sit behind the chip and are only listed once it is opened. Every
+// chip inside the answer is marked here (data-dfz-chip="<i>") so the collector can click each one
+// and read the list it opens with readChipPopover(). Self-contained (runs in the page and in jsdom).
+export const SOURCE_CHIP_RX = "^\\+\\s?(\\d{1,3})(\\s+(more\\s+)?sources?)?$";
+export const CHIP_POPOVER_SELS = [
+  '[data-radix-popper-content-wrapper] a[href]', '[role="dialog"] a[href]', '[role="tooltip"] a[href]',
+  '[role="menu"] a[href]', '[role="listbox"] a[href]', '[data-testid*="hovercard" i] a[href]', '[data-testid*="popover" i] a[href]',
+];
+export function markSourceChips(doc, spec) {
+  var rx = /^\+\s?(\d{1,3})(\s+(more\s+)?sources?)?$/i; // = SOURCE_CHIP_RX (self-contained)
+  var q = function (root, sel) { try { return Array.prototype.slice.call(root.querySelectorAll(sel)); } catch (e) { return []; } };
+  var tlen = function (e) { return String(e.textContent || "").length; };
+  var roots = [];
+  for (var i = 0; i < spec.rootSels.length; i++) {
+    var all = q(doc, spec.rootSels[i]).filter(function (e) { return tlen(e) >= (spec.minRootText || 1); });
+    if (all.length) { roots = spec.pick === "last" ? [all[all.length - 1]] : all; break; }
+  }
+  var out = [], seen = [];
+  roots.forEach(function (root) {
+    q(root, "span,button,a,div").forEach(function (el) {
+      if (el.children.length > 1) return;
+      var t = String(el.textContent || "").replace(/\s+/g, " ").trim();
+      var m = rx.exec(t);
+      if (!m) return;
+      // The clickable chip: the nearest button / citation wrapper, else the chip's parent.
+      var target = el.closest('button,[role="button"],a,[data-pplx-citation-url]') || el.parentElement || el;
+      if (seen.indexOf(target) >= 0) return;
+      seen.push(target);
+      var idx = out.length;
+      try { target.setAttribute("data-dfz-chip", String(idx)); } catch (e) {}
+      var label = String(target.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      out.push({ index: idx, more: Number(m[1]), label: label });
+    });
+  });
+  return out.slice(0, 40);
+}
+export function sourceChipsExpression(spec) {
+  return "(" + markSourceChips.toString() + ")(document, " + JSON.stringify(spec) + ")";
+}
+// Links in whatever list a chip opened (popover, hover card, dialog): [{url, title}].
+export function readChipPopover(doc, sels) {
+  var out = [];
+  (sels || []).forEach(function (sel) {
+    var nodes; try { nodes = Array.prototype.slice.call(doc.querySelectorAll(sel)); } catch (e) { nodes = []; }
+    nodes.forEach(function (a) {
+      var href = a.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href)) return;
+      if (out.some(function (o) { return o.url === href; })) return;
+      out.push({ url: href, title: String(a.textContent || a.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim().slice(0, 300) });
+    });
+  });
+  return out.slice(0, 100);
+}
+export function chipPopoverExpression(sels = CHIP_POPOVER_SELS) {
+  return "(" + readChipPopover.toString() + ")(document, " + JSON.stringify(sels) + ")";
+}
+
+// ── Target-market geolocation per engine (item #12) ──────────────────────────
+// Every browser engine runs with the site's target country: browser locale + Accept-Language +
+// timezone for all of them, Google's hl/gl URL parameters where the engine reads them (AI Overviews
+// hl+gl, Gemini hl), and the residential proxy pinned to that country when the proxy supports a
+// per-country username (GEO_LOCAL_PROXY_COUNTRY_USER, e.g. "{user}__cr.{cc}"). The applied values
+// are recorded on each run as geo_target; in_market says honestly whether the network egress was
+// really in that country (false when the engine ran direct from a host in another country).
+const _TZ = { in: "Asia/Kolkata", us: "America/New_York", gb: "Europe/London", uk: "Europe/London", au: "Australia/Sydney", ca: "America/Toronto", ae: "Asia/Dubai", sg: "Asia/Singapore", de: "Europe/Berlin", fr: "Europe/Paris", nz: "Pacific/Auckland", ie: "Europe/Dublin", za: "Africa/Johannesburg" };
+export function normalizeCountry(c) {
+  const s = String(c == null ? "" : c).trim().toLowerCase();
+  if (!s || s === "global" || s === "intl") return "";
+  const cc = s === "uk" ? "gb" : s;
+  return /^[a-z]{2}$/.test(cc) ? cc : "";
+}
+export function geoTargetFor(engine, proxyCountry, { proxyServer = "", proxyEngines = [], countryUserTemplate = "", hostCountry = "in", username = "" } = {}) {
+  const cc = normalizeCountry(proxyCountry);
+  const host = normalizeCountry(hostCountry) || "in";
+  const locale = cc ? `en-${cc.toUpperCase()}` : "en-US";
+  const t = {
+    country: cc || null, locale, accept_language: cc ? `${locale},en;q=0.9` : "en-US,en;q=0.9",
+    timezone: (cc && _TZ[cc]) || null, hl: null, gl: null, url_params: {},
+  };
+  if (engine === "aioverviews") { t.hl = "en"; t.gl = cc || null; }
+  else if (engine === "gemini") { t.hl = locale; }
+  if (t.hl) t.url_params.hl = t.hl;
+  if (t.gl) t.url_params.gl = t.gl;
+  // Proxy: listed engines always; any engine when a per-country username exists and the target
+  // country differs from the host's own country (the bare host IP would answer for the wrong market).
+  const canPin = Boolean(proxyServer && countryUserTemplate && cc);
+  const useProxy = Boolean(proxyServer) && (proxyEngines.includes(engine) || (canPin && cc !== host));
+  let proxyUser = username || undefined;
+  if (useProxy && canPin) proxyUser = countryUserTemplate.replace("{user}", username || "").replace("{cc}", cc);
+  t.egress = useProxy ? "proxy" : "direct_host";
+  t.proxy_country = useProxy && canPin ? cc : null;  // null: the proxy's own default, not pinned
+  t.host_country = host;
+  t.in_market = !cc ? null : useProxy ? (canPin ? true : null) : cc === host;
+  return { target: t, proxy: useProxy ? { server: proxyServer, username: proxyUser } : null };
+}
+// Adds the engine's hl / gl parameters to its entry URL (keeps any existing query).
+export function withGeoParams(url, target) {
+  const p = target?.url_params || {};
+  if (!Object.keys(p).length) return url;
+  try { const u = new URL(url); for (const [k, v] of Object.entries(p)) u.searchParams.set(k, v); return u.href; } catch { return url; }
+}
