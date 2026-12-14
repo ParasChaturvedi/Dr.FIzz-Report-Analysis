@@ -555,6 +555,64 @@ def _clean_prompts(data: list, brand_re, imp: dict, seen: set, out: list) -> Non
         out.append(row)
 
 
+_QWORD = re.compile(r"^(how|what|why|when|which|who|where|can|do|does|is|are|should)\b", re.I)
+
+
+def observed_followups(site_id: str, gsc: dict | None, limit: int = 200) -> list[dict]:
+    """Real follow-up queries, no model involved: fan-out queries the AI engines reported on this site's
+    earlier runs (ve_platform_runs.fan_out_queries) and Search Console question queries."""
+    out, seen = [], set()
+    if site_id:
+        for r in col("ve_platform_runs").find({"site_id": site_id, "fan_out_queries.0": {"$exists": True}},
+                                               {"fan_out_queries": 1}).sort("_id", -1).limit(limit):
+            for q in r.get("fan_out_queries") or []:
+                u = unique_prompt(q)
+                if u and u not in seen:
+                    seen.add(u)
+                    out.append({"query": str(q).strip(), "source": "ai_fan_out"})
+    for q in (gsc or {}).get("top_queries") or []:
+        u = unique_prompt(q.get("query"))
+        if u and u not in seen and _QWORD.match(q.get("query") or ""):
+            seen.add(u)
+            out.append({"query": q["query"].strip(), "source": "search_console", "impressions": q.get("impressions")})
+    return out
+
+
+def deterministic_fanout(heads: list[dict], observed: list[dict], brand_re, seen: set, per_head: int = 2) -> list[dict]:
+    """Fan-out rows built only from observed queries: a query is a follow-up of a head prompt when it holds
+    every content token of the head's source query plus at least one more (narrower, same topic)."""
+    out = []
+    for h in heads:
+        base = _tokens(h.get("source_query") or "")
+        if len(base) < 1:
+            continue
+        n = 0
+        for o in observed:
+            if n >= per_head:
+                break
+            q = re.sub(r"\s*[\u2013\u2014]\s*", ", ", o["query"])
+            u = unique_prompt(q)
+            toks = _tokens(q)
+            if len(u) < 10 or u in seen or (brand_re and brand_re.search(q)) or EXCLUDE_RE.search(q) or not (base < toks):
+                continue
+            seen.add(u)
+            n += 1
+            out.append({"campaign": h["campaign"], "prompt": q, "prompt_id": prompt_id_for(q), "unique_prompt": u,
+                        "source_query": h.get("source_query"), "impressions": o.get("impressions"), "target_url": h.get("target_url"),
+                        "topic": h.get("topic"), "fanout": True, "fanout_source": o["source"],
+                        "parent_source_query": h.get("source_query"), "parent_prompt_id": h["prompt_id"]})
+    return out
+
+
+def merge_fanout(out: list[dict], det: list[dict]) -> list[dict]:
+    """Head prompts first, then observed (deterministic) follow-ups, then Claude's follow-ups, capped at MAX_PROMPTS."""
+    heads = [p for p in out if not p.get("fanout")]
+    model_fan = [p for p in out if p.get("fanout")]
+    for p in model_fan:
+        p.setdefault("fanout_source", "claude")
+    return (heads + det + model_fan)[:MAX_PROMPTS]
+
+
 def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) -> tuple[list[dict], str | None]:
     """30 to 50 prompts: head prompts plus 1 to 2 fan-out follow-ups per head topic.
     One follow-up call when Claude returns fewer than 30 usable ones."""
@@ -587,6 +645,10 @@ def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) 
         'Answer with JSON only: [{"campaign":"...","topic":"...","prompt":"...","source_query":"...","target_url":"...","fanout":false}]\n\n'
         f"Keywords: {json.dumps(kws, ensure_ascii=False)}\nSearch Console questions: {json.dumps([{'query': q['query'], 'impressions': q.get('impressions'), 'url': q.get('page')} for q in questions], ensure_ascii=False)}"
     )
+    observed = observed_followups(site.get("site_id") or "", gsc)
+    if observed:
+        prompt += ("\nObserved follow-up queries (real, already used as fan-out where they fit; do not repeat them): "
+                   + json.dumps([o["query"] for o in observed[:60]], ensure_ascii=False))
     brand_re = _brand_re(brand)
     imp = {q["query"].lower(): q.get("impressions") for q in (gsc or {}).get("top_queries") or []}
     out, seen = [], set()
@@ -606,7 +668,8 @@ def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) 
             _clean_prompts(_json_list(text2), brand_re, imp, seen, out)
         except Exception as e:  # noqa: BLE001
             return out[:MAX_PROMPTS], f"Claude returned {len(out)} usable prompts and the follow-up call failed ({type(e).__name__}); a set needs {MIN_PROMPTS}."
-    out = out[:MAX_PROMPTS]
+    seen_det = {p["unique_prompt"] for p in out}
+    out = merge_fanout(out, deterministic_fanout([p for p in out if not p.get("fanout")], observed, brand_re, seen_det))
     if len(out) < MIN_PROMPTS:
         return out, f"Claude returned only {len(out)} usable prompts after a follow-up call; a set needs {MIN_PROMPTS}. The previous set is kept."
     return out, None
