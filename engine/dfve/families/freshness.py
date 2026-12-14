@@ -34,11 +34,15 @@ def _indexable(ctx) -> list[dict]:
     return [p for p in ctx.get("ok_pages") or [] if not p.get("noindex")]
 
 
+_SYMBOLS = {"GBP": "£", "USD": "$", "INR": "₹"}
+
+
 def _fmt_value(v: float, unit: str | None) -> str:
     if unit == "percent":
         return f"{v:g}%"
-    if unit == "GBP":
-        return f"£{int(v):,}" if v == int(v) else f"£{v:,.2f}"
+    sym = _SYMBOLS.get(unit or "")
+    if sym:
+        return f"{sym}{int(v):,}" if v == int(v) else f"{sym}{v:,.2f}"
     return f"{v:g}"
 
 
@@ -50,7 +54,8 @@ def _numbers(sentence: str, unit: str | None, t: dict) -> list[float]:
     if unit == "percent":
         return [float(m.group(1)) for m in re.finditer(t["percent_pattern"], sentence, re.I)]
     out = []
-    for m in re.finditer(t["money_pattern"], sentence):
+    pat = (t.get("money_patterns") or {}).get(unit or "") or t["money_pattern"]
+    for m in re.finditer(pat, sentence):
         out.append(float(m.group(1).replace(",", "") + (m.group(2) or "")))
     return out
 
