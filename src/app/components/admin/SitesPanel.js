@@ -13,6 +13,7 @@ import {
   ListChecks, MousePointerClick, Plus, RefreshCw, Search, Sparkles, Tags, Trash2, X,
 } from "lucide-react";
 import styles from "./SitesPanel.module.css";
+import ContentChangePanel from "./sites/ContentChangePanel";
 import {
   btn, ghostBtn, inputStyle, Pill, Dot, PriorityBadge, IconChip, Card, Empty, Notice, Disclosure, Skeleton, Loading,
   Table, SectionHeader, SubNav, H, Sparkline, KpiTile,
@@ -2856,7 +2857,7 @@ function recNoScore(r, w) {
 }
 // Who fixes a rec: the check row's fix_by (theme, plugin, by hand), else what the rec itself carries.
 const recFixBy = (r, w) => checkIndex(w).get(r?.rule_id)?.fix_by || r?.fix_by || null;
-function RecRow({ r, d, busy, decide }) {
+function RecRow({ r, d, busy, decide, siteId, reload }) {
   const x = recRefs(r);
   const [tone, word] = REC_STATUS[r.status] || ["idle", r.status];
   const lw = d.measure?.weeks?.[0];
@@ -2893,6 +2894,7 @@ function RecRow({ r, d, busy, decide }) {
       {theme && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{THEME_FIX_NOTE}</div>}
       {r.decided_by && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>Decided by {String(r.decided_by).replace(/^(app|wordpress):/, "")}{r.exception?.reason ? `. Reason: ${r.exception.reason} (left out of the score while the evidence stays the same)` : ""}</div>}
       {r.reraised_note && (r.status === "proposed" || r.status === "applied_not_fixed") && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{r.reraised_note}</div>}
+      {r.content_change && <ContentChangePanel r={r} siteId={siteId} reload={reload} canAct={d.live && d.key_state === "active" && d.capabilities?.apply !== false} />}
       <div style={{ marginTop: 8, paddingLeft: 40 }}>
         <Disclosure summary="Evidence and fix" defaultOpen={r.priority === 1}>
           <div className="dfs-ev">
@@ -3391,7 +3393,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                 <div className="dfs-muted dfs-prose" style={{ marginBottom: 12 }}>{d.capabilities?.apply === false ? `${d.capabilities.plugin_note} ` : "Approve or reject here or in WordPress. Approved titles and descriptions are applied from WordPress, under DoctorFizz; nothing changes on the website without approval. "}Numbers and facts are flagged for review, never edited automatically. Ruleset {d.recommend.ruleset_version || "unknown"}.{d.recommend.copy_note ? ` ${d.recommend.copy_note}` : ""}</div>
                 {recView === "gaps" && !gaps.length ? <Empty title="No citation gaps open" why="A citation gap is a prompt where the AI engines cite another source instead of this site. None are open right now, or the AI answer checks have not run yet." />
                   : !shownRecs.length ? <Empty title="No recommendation matches this filter" why="Choose another status to see the rest." />
-                  : <Card variant="flush"><div className="dfs-rows">{shownRecs.map((r) => <RecRow key={r.id} r={r} d={d} busy={busy} decide={decide} />)}</div></Card>}
+                  : <Card variant="flush"><div className="dfs-rows">{shownRecs.map((r) => <RecRow key={r.id} r={r} d={d} busy={busy} decide={decide} siteId={siteId} reload={load} />)}</div></Card>}
               </>)}
               {d.narratives?.weekly && <div className="mt-4"><Disclosure summary="Written summary" defaultOpen={!d.recommend.items.length}><NarrativeCard n={d.narratives.weekly} title={null} /></Disclosure></div>}
 
