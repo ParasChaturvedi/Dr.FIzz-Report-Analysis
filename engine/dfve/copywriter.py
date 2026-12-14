@@ -63,6 +63,8 @@ ANCHOR_PREFIXES = ("internal_links.", "linking.", "links_cluster.")
 # internal_links findings sit on the page that needs MORE links pointing to it: the anchors go on other pages.
 INBOUND_PREFIXES = ("internal_links.",)
 NO_COPY_RULES = {"internal_links.via_redirect"}  # the fix already lists each final URL; nothing to write
+# internal_links findings whose links go OUT from the finding's page, to the pages the finding names.
+OUTBOUND_RULES = {"internal_links.cluster_post_isolated"}
 KIND_SKILLS = {
     "seo_title": ("seo-geo-content-writer-expert",),
     "seo_description": ("seo-geo-content-writer-expert",),
@@ -378,10 +380,11 @@ def _candidates(finding: dict, pages: list[dict]) -> list[dict]:
     return out
 
 
-def _inbound_candidates(finding: dict, pages: list[dict]) -> list[dict]:
-    """Source pages for links pointing TO the finding's page: only the real crawled pages the finding itself names."""
+def _inbound_candidates(finding: dict, pages: list[dict], keys=("suggested_sources", "cluster_pages_not_linking")) -> list[dict]:
+    """Source pages for links pointing TO the finding's page (or, with other keys, the pages it should link to): only
+    the real crawled pages the finding itself names in those evidence keys."""
     m = (finding.get("evidence") or {}).get("metrics") or {}
-    named = [u for k in ("suggested_sources", "cluster_pages_not_linking") for u in (m.get(k) or []) if isinstance(u, str)]
+    named = [u for k in keys for u in (m.get(k) or []) if isinstance(u, str)]
     by = {}
     for p in pages or []:
         if p.get("status") == 200:
@@ -419,9 +422,13 @@ def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | N
             qs = [metrics["keyword"]] + qs
         item["questions"] = qs[:FAQ_ITEMS[1]]
     if kind == "anchors":
-        inbound = (finding.get("rule_id") or "").startswith(INBOUND_PREFIXES)
+        rid = finding.get("rule_id") or ""
+        inbound = rid.startswith(INBOUND_PREFIXES) and rid not in OUTBOUND_RULES
         item["direction"] = "inbound" if inbound else "outbound"
-        item["candidates"] = _inbound_candidates(finding, pages or []) if inbound else _candidates(finding, pages or [])
+        if rid in OUTBOUND_RULES:  # only the posts the finding names (its cluster), never any other crawled page
+            item["candidates"] = _inbound_candidates(finding, pages or [], keys=("suggested_targets", "sibling_posts"))
+        else:
+            item["candidates"] = _inbound_candidates(finding, pages or []) if inbound else _candidates(finding, pages or [])
         if not item["candidates"]:
             return None  # no real target to link to: never guess a URL
     return item

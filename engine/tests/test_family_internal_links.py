@@ -91,3 +91,53 @@ def test_crawl_site_returns_link_redirects(fake_site):
     assert c["status"] == "ok" and c["link_redirects"] == {}
     home = next(p for p in c["pages"] if p["url"] == crawl.norm_url(fake_site + "/"))
     assert "main_lead" in home and "main_paragraphs" in home
+
+
+def _vat_site(post_links):
+    """A money page on "vat returns" and four blog posts on it; post_links maps post slug to the links it carries."""
+    posts = ["vat-returns-guide", "vat-returns-deadline", "vat-returns-mistakes", "vat-returns-penalties"]
+    pages = [page("/", title="Acme", links=["/services/vat-returns/"]), page("/services/vat-returns/", title="VAT return services")]
+    pages += [page(f"/blog/{s}/", title=s.replace("-", " ").capitalize().replace("Vat", "VAT"),
+                   links=["/services/vat-returns/"] + post_links.get(s, [])) for s in posts]
+    return pages, posts
+
+
+def test_cluster_post_isolated_on_posts_that_link_no_sibling():
+    pages, posts = _vat_site({"vat-returns-guide": ["/blog/vat-returns-deadline/"], "vat-returns-deadline": ["/blog/vat-returns-guide/"]})
+    res = run(internal_links, "internal_links", mkctx(pages, targets=[target("vat returns", "/services/vat-returns/")]))
+    iso = _by(res, "internal_links.cluster_post_isolated")
+    assert sorted(iso) == [U("/blog/vat-returns-mistakes/"), U("/blog/vat-returns-penalties/")]
+    f = iso[U("/blog/vat-returns-mistakes/")]
+    m = f["evidence"]["metrics"]
+    assert f["family"] == "Links" and f["priority"] == 3 and f["query"] == "vat returns" and f["key_ignores"] == ["query"]
+    assert m["cluster_posts"] == 4 and m["money_page"] == U("/services/vat-returns/")
+    assert U("/blog/vat-returns-mistakes/") not in m["sibling_posts"] and len(m["sibling_posts"]) == 3
+    assert len(m["suggested_targets"]) == 3 and all(u in f["fix"] for u in m["suggested_targets"])
+    assert '4 posts on "vat returns"' in f["problem"] and "other 3 posts" in f["problem"]
+    assert not DASH.search(f["problem"] + f["fix"])
+
+
+def test_cluster_post_isolated_needs_min_posts_and_counts_redirected_links():
+    pages, _ = _vat_site({})
+    small = [p for p in pages if not p["url"].endswith(("mistakes/", "penalties/"))]  # two posts: under min_cluster_posts
+    res = run(internal_links, "internal_links", mkctx(small, targets=[target("vat returns", "/services/vat-returns/")]))
+    assert not _by(res, "internal_links.cluster_post_isolated")
+    # every post links a sibling, one of them through a redirect that lands on the sibling: no finding
+    links = {"vat-returns-guide": ["/old-deadline/"], "vat-returns-deadline": ["/blog/vat-returns-guide/"],
+             "vat-returns-mistakes": ["/blog/vat-returns-guide/"], "vat-returns-penalties": ["/blog/vat-returns-guide/"]}
+    pages, _ = _vat_site(links)
+    extra = {"link_redirects": {U("/old-deadline/"): {"final_url": U("/blog/vat-returns-deadline/"), "hops": 1, "status": 200}}}
+    res = run(internal_links, "internal_links", mkctx(pages, targets=[target("vat returns", "/services/vat-returns/")], crawl_extra=extra))
+    assert not _by(res, "internal_links.cluster_post_isolated")
+    assert _by(res, "internal_links.via_redirect"), "the redirect itself is still flagged"
+
+
+def test_cluster_post_isolated_copy_item_points_out_to_named_siblings():
+    from dfve import copywriter
+    pages, _ = _vat_site({})
+    res = run(internal_links, "internal_links", mkctx(pages, targets=[target("vat returns", "/services/vat-returns/")]))
+    f = _by(res, "internal_links.cluster_post_isolated")[U("/blog/vat-returns-guide/")]
+    it = copywriter.build_item("1", f, pages[2], pages)
+    assert it["direction"] == "outbound"
+    named = set(f["evidence"]["metrics"]["sibling_posts"])
+    assert it["candidates"] and {c["url"] for c in it["candidates"]} <= named, "never a page the finding does not name"
