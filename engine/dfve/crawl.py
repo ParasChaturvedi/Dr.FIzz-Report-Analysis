@@ -600,10 +600,29 @@ def _reason_counts(not_fetched: list[dict]) -> dict:
     return why
 
 
+# A 5xx or 429 is often the host throttling the crawl, not a broken page (QA F-05, 2026-12-14: 32 false
+# "HTTP 500" recommendations on URLs that answer 200). Such answers are asked again after a pause before the
+# status is stored; only a status that repeats is kept.
+TRANSIENT_STATUS = {429, 500, 502, 503, 504}
+TRANSIENT_RETRIES = 2
+TRANSIENT_WAIT_S = 3.0
+
+
+def _get_retry(c: httpx.Client, url: str, method: str = "GET", wait: float | None = None):
+    wait = TRANSIENT_WAIT_S if wait is None else wait
+    r = c.request(method, url)
+    for i in range(TRANSIENT_RETRIES):
+        if r.status_code not in TRANSIENT_STATUS:
+            break
+        time.sleep(wait * (i + 1))
+        r = c.request(method, url)
+    return r
+
+
 def fetch_page(c: httpx.Client, url: str, host: str) -> dict:
     rec = {"url": url, "status": None, "final_url": None, "redirects": 0, "content_type": None, "error": None}
     try:
-        r = c.get(url)
+        r = _get_retry(c, url)
     except httpx.HTTPError as e:
         rec["error"] = type(e).__name__
         return rec
@@ -621,6 +640,8 @@ def head_status(c: httpx.Client, url: str):
         r = c.head(url)
         if r.status_code in (405, 501):
             r = c.get(url)
+        if r.status_code in TRANSIENT_STATUS:
+            r = _get_retry(c, url)
         return r.status_code
     except httpx.HTTPError:
         return None
@@ -694,6 +715,8 @@ def head_final(c: httpx.Client, url: str) -> tuple:
         r = c.head(url)
         if r.status_code in (405, 501):
             r = c.get(url)
+        if r.status_code in TRANSIENT_STATUS:
+            r = _get_retry(c, url)
         return r.status_code, norm_url(str(r.url)), len(r.history)
     except httpx.HTTPError:
         return None, None, 0
