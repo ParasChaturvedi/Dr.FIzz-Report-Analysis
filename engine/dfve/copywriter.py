@@ -10,6 +10,13 @@ from dfve/skills/*.md:
   faq                         a question and answer block for AI extraction (not for
                               Google rich results: those were removed on 7 May 2026)
   anchors                     internal link anchor suggestions to real crawled URLs
+  evidence_block              a short evidence block (facts and a source line) for claims without a source
+  schema_jsonld               JSON-LD for the schema.org types the page qualifies for; every value must be a
+                              fact found on the page or in the business profile (no invented facts)
+  llms_txt                    a site level /llms.txt built from the real crawled pages only
+
+Only answer_first (and titles and descriptions) can be 1-click applied (rules.APPLY_FIELDS); the other kinds are
+ready to paste.
 
 Every draft goes through two gates before it is kept:
   1. deterministic checks: dashes rewritten, length limits, keyword first in titles,
@@ -62,13 +69,24 @@ FAQ_PREFIXES = ("faq.",)
 ANCHOR_PREFIXES = ("internal_links.", "linking.", "links_cluster.")
 # internal_links findings sit on the page that needs MORE links pointing to it: the anchors go on other pages.
 INBOUND_PREFIXES = ("internal_links.",)
-NO_COPY_RULES = {"internal_links.via_redirect"}  # the fix already lists each final URL; nothing to write
+NO_COPY_RULES = {"internal_links.via_redirect"}
+SCHEMA_RULES = {"schema.missing", "geo.org_schema_missing"}
+LLMS_RULES = {"geo.llms_txt_missing"}
+EVIDENCE_RULES = {"evidence.unsourced_claims"}
+EVIDENCE_ITEMS = (2, 8)
+SCHEMA_MAX_CHARS = 4000
+LLMS_MAX_CHARS = 6000
+LLMS_MAX_PAGES = 40
+LLMS_MIN_LINKS = 3  # the fix already lists each final URL; nothing to write
 KIND_SKILLS = {
     "seo_title": ("seo-geo-content-writer-expert",),
     "seo_description": ("seo-geo-content-writer-expert",),
     "answer_first": ("seo-geo-content-writer-expert", "seo-geo-serp-gap-analyst", "seo-geo-citation-reverse-engineer"),
     "faq": ("seo-geo-content-writer-expert", "seo-geo-citation-reverse-engineer"),
     "anchors": ("seo-geo-linking-expert",),
+    "evidence_block": ("seo-geo-content-writer-expert", "seo-geo-citation-reverse-engineer"),
+    "schema_jsonld": ("seo-geo-content-writer-expert",),
+    "llms_txt": ("seo-geo-linking-expert", "seo-geo-content-writer-expert"),
 }
 GENERIC_ANCHORS = {"click here", "read more", "learn more", "here", "this page", "more", "link", "this", "find out more", "see more"}
 _RANGE_DASH = re.compile(r"(?<=\d)\s*[\u2013\u2014]\s*(?=\d)")
@@ -304,13 +322,147 @@ def check(item: dict, draft):
         if not out:
             return None, "no usable link"
         return out, None
+    if kind == "evidence_block":
+        return _check_evidence(item, draft, src)
+    if kind == "schema_jsonld":
+        return _check_schema(item, draft, src)
+    if kind == "llms_txt":
+        return _check_llms(item, draft, src)
     return None, "unknown kind"
+
+
+def _clean_line(v, n: int) -> str:
+    return no_dashes(" ".join(str(v or "").split()))[:n].strip()
+
+
+def _check_evidence(item: dict, draft, src: str):
+    if not isinstance(draft, dict):
+        return None, "not an object"
+    heading, text = _clean_line(draft.get("heading"), 80), _clean_line(draft.get("text"), 400)
+    items = []
+    for x in draft.get("items") or []:
+        x = _clean_line(x, 300) if isinstance(x, str) else ""
+        if x and not invented_numbers(x, src) and x not in items:
+            items.append(x)
+    items = items[:EVIDENCE_ITEMS[1]]
+    if len(items) < EVIDENCE_ITEMS[0]:
+        return None, "too few usable facts"
+    source = _clean_line(draft.get("source"), 200)
+    # A source is a placeholder for the owner to fill, or a URL already in the input: never an invented citation.
+    if source and not (_BRACKET.fullmatch(source) or (source.startswith(("http://", "https://")) and source in src)):
+        return None, "source not in the page data"
+    if invented_numbers(heading + " " + text, src):
+        return None, "number not in the page data"
+    return {"heading": heading, "text": text, "items": items, "source": source}, None
+
+
+def _norm_fact(v: str) -> str:
+    return re.sub(r"\s+", " ", (v or "").lower()).strip()
+
+
+def _check_schema(item: dict, draft, src: str):
+    """Valid JSON-LD with only the qualifying types; every value a fact from the page or the business profile."""
+    if isinstance(draft, str):
+        try:
+            draft = json.loads(draft)
+        except ValueError:
+            return None, "not valid JSON"
+    if not isinstance(draft, dict):
+        return None, "not a JSON object"
+    allowed = set(item.get("schema_types") or [])
+    urls = {_norm(u) for u in item.get("allowed_urls") or [] if u}
+    origin = (item.get("origin") or "").lower()
+    facts = _norm_fact(src)
+    nodes = draft.get("@graph") if isinstance(draft.get("@graph"), list) else [draft]
+    if draft.get("@context") not in ("https://schema.org", "http://schema.org", "https://schema.org/"):
+        return None, "@context is not schema.org"
+    seen = set()
+    for n in nodes:
+        if not isinstance(n, dict) or n.get("@type") not in allowed:
+            return None, "a type the page does not qualify for"
+        seen.add(n["@type"])
+    bad = []
+
+    def walk(v, key=None, depth=0):
+        if depth > 6:
+            bad.append("too deep")
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                if not isinstance(k, str) or not re.fullmatch(r"@?[A-Za-z][A-Za-z0-9]*", k):
+                    bad.append(f"bad key {k}")
+                elif k == "@context":
+                    continue
+                elif k == "@type":
+                    if not (isinstance(x, str) and re.fullmatch(r"[A-Z][A-Za-z]+", x)):
+                        bad.append("bad @type")
+                elif k == "@id":
+                    if not (isinstance(x, str) and origin and x.lower().startswith(origin)):
+                        bad.append("@id outside the site")
+                else:
+                    walk(x, k, depth + 1)
+        elif isinstance(v, list):
+            for x in v[:20]:
+                walk(x, key, depth + 1)
+        elif isinstance(v, bool) or v is None:
+            bad.append(f"{key}: not a fact")
+        elif isinstance(v, (int, float)):
+            if (str(int(v)) if float(v).is_integer() else str(v)) not in numbers(src):
+                bad.append(f"{key}: number not in the page data")
+        elif isinstance(v, str):
+            t = v.strip()
+            if not t or _BRACKET.search(t):
+                bad.append(f"{key}: placeholder")
+            elif t.startswith(("http://", "https://")):
+                if _norm(t) not in urls:
+                    bad.append(f"{key}: URL not on the page or in the profile")
+            elif _norm_fact(no_dashes(t)) not in facts and _norm_fact(t) not in facts:
+                bad.append(f"{key}: not found on the page or in the profile")
+    walk(draft)
+    if bad:
+        return None, bad[0]
+    out = json.dumps(draft, ensure_ascii=False, indent=2)
+    if len(out) > SCHEMA_MAX_CHARS:
+        return None, "too long"
+    if _DASH.search(out):
+        return None, "dash in a value"
+    return draft, None
+
+
+_MD_LINK = re.compile(r"\[([^\]]{1,200})\]\((https?://[^)\s]+)\)")
+
+
+def _check_llms(item: dict, draft, src: str):
+    text = draft.get("text") if isinstance(draft, dict) else draft
+    if not isinstance(text, str):
+        return None, "not text"
+    lines = [no_dashes(ln.rstrip()) for ln in text.strip().splitlines()]
+    v = "\n".join(lines).strip()
+    if not v.startswith("# "):
+        return None, "does not start with the site name heading"
+    if len(v) > LLMS_MAX_CHARS:
+        return None, "too long"
+    allowed = {_norm(c["url"]) for c in item.get("candidates") or []}
+    links = _MD_LINK.findall(v)
+    if any(_norm(u) not in allowed for _a, u in links):
+        return None, "a link to a page that was not crawled"
+    if len({_norm(u) for _a, u in links}) < min(LLMS_MIN_LINKS, len(allowed)):
+        return None, "too few links"
+    if invented_numbers(_MD_LINK.sub(" ", v), src):
+        return None, "number not in the site data"
+    return v, None
 
 
 def render(kind: str, value) -> str:
     """The ready-to-paste text stored on the recommendation."""
     if kind == "faq":
         return "\n\n".join(f"Q: {r['q']}\nA: {r['a']}" for r in value)
+    if kind == "evidence_block":
+        parts = [value.get("heading"), value.get("text")] + [f"- {x}" for x in value.get("items") or []]
+        if value.get("source"):
+            parts.append(f"Source: {value['source']}")
+        return "\n".join(p for p in parts if p)
+    if kind == "schema_jsonld":
+        return '<script type="application/ld+json">\n' + json.dumps(value, ensure_ascii=False, indent=2) + "\n</script>"
     if kind == "anchors":
         return "\n".join(f'On {r["source"]}, link to {r["target"]} with the anchor text "{r["anchor"]}"'
                          + (f" ({r['reason']})" if r.get("reason") else "") for r in value)
@@ -332,7 +484,57 @@ def copy_kind(finding: dict) -> str | None:
         return "faq"
     if rid.startswith(ANCHOR_PREFIXES) and rid not in NO_COPY_RULES:
         return "anchors"
+    if rid in SCHEMA_RULES:
+        return "schema_jsonld"
+    if rid in LLMS_RULES:
+        return "llms_txt"
+    if rid in EVIDENCE_RULES:
+        return "evidence_block"
     return None
+
+
+PROFILE_FACT_KEYS = ("brand_name", "legal_name", "old_names", "services", "case_studies", "locations")
+
+
+def profile_facts(prof: dict | None) -> dict:
+    """The business profile fields a draft may use as facts (as a person typed them; competitors are not facts
+    about this business). Empty fields are left out."""
+    out = {}
+    for k in PROFILE_FACT_KEYS:
+        v = (prof or {}).get(k)
+        if k == "locations":
+            v = [{"country": l.get("country"), "cities": [c for c in l.get("cities") or [] if isinstance(c, str)]}
+                 for l in v or [] if isinstance(l, dict) and l.get("country")]
+        elif isinstance(v, list):
+            v = [x.strip() for x in v if isinstance(x, str) and x.strip()]
+        elif isinstance(v, str):
+            v = v.strip()
+        if v:
+            out[k] = v
+    return out
+
+
+def _origin(url: str) -> str:
+    m = re.match(r"^(https?://[^/]+)", url or "", re.I)
+    return m.group(1) if m else ""
+
+
+def _is_home(url: str) -> bool:
+    return re.sub(r"^https?://[^/]+", "", (url or "").split("#")[0].split("?")[0]).strip("/") == ""
+
+
+def schema_types_for(finding: dict, page: dict, facts: dict) -> list[str]:
+    """The schema.org types this page qualifies for, from what is known for sure: Organization and WebSite need
+    the business name from the profile (on the home page, or site level for geo.org_schema_missing); every
+    readable page qualifies for WebPage. Nothing else is claimed (no Product, LocalBusiness, FAQPage...)."""
+    name = facts.get("brand_name") or facts.get("legal_name")
+    out = []
+    site_level = finding.get("rule_id") == "geo.org_schema_missing"
+    if name and (site_level or _is_home(finding.get("url"))):
+        out += ["Organization", "WebSite"]
+    if not site_level and (page.get("title") or (page.get("h1") or [None])[0]):
+        out.append("WebPage")
+    return out
 
 
 def _norm(u: str) -> str:
@@ -397,8 +599,10 @@ def _inbound_candidates(finding: dict, pages: list[dict]) -> list[dict]:
     return out[:12]
 
 
-def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | None = None) -> dict | None:
-    """The copy request for one new finding, or None when it needs no copy."""
+def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | None = None,
+               profile: dict | None = None) -> dict | None:
+    """The copy request for one new finding, or None when it needs no copy (or when the facts it needs are not
+    there: never a guess). profile: the latest business profile (profile.latest), facts for schema and llms.txt."""
     kind = copy_kind(finding)
     if not kind:
         return None
@@ -424,6 +628,34 @@ def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | N
         item["candidates"] = _inbound_candidates(finding, pages or []) if inbound else _candidates(finding, pages or [])
         if not item["candidates"]:
             return None  # no real target to link to: never guess a URL
+    if kind == "evidence_block":
+        claims = [c.get("match") or c.get("text") for c in metrics.get("examples") or [] if isinstance(c, dict)]
+        item["claims"] = [c for c in claims if isinstance(c, str)][:8]
+        if not item["claims"]:
+            return None
+    if kind in ("schema_jsonld", "llms_txt"):
+        facts = profile_facts(profile)
+        item["profile"] = facts or None
+        item["origin"] = _origin(finding.get("url"))
+    if kind == "schema_jsonld":
+        item["schema_types"] = schema_types_for(finding, page, facts)
+        if not item["schema_types"]:
+            return None  # the page qualifies for no type we can fill from real facts
+        item["allowed_urls"] = [u for u in [finding.get("url"), page.get("final_url"), item["origin"] + "/"]
+                                + list(facts.get("case_studies") or []) if u]
+    if kind == "llms_txt":
+        cands = []
+        for p in pages or []:
+            u = p.get("final_url") or p.get("url")
+            if p.get("status") == 200 and p.get("word_count") and u and _origin(u).lower() == item["origin"].lower():
+                if all(_norm(c["url"]) != _norm(u) for c in cands):
+                    cands.append({"url": u, "title": p.get("title"), "h1": (p.get("h1") or [None])[0],
+                                  "meta": (p.get("meta_description") or "")[:200] or None})
+            if len(cands) >= LLMS_MAX_PAGES:
+                break
+        if not cands:
+            return None  # no real page to list: never guess a URL
+        item["candidates"] = cands
     return item
 
 
@@ -515,7 +747,14 @@ def source_text(it: dict) -> str:
     """All the input text a draft may draw facts from."""
     parts = [it.get(k) for k in ("url", "title", "meta", "h1", "excerpt", "opening_text", "keyword", "evidence", "competitor_source")]
     parts += list(it.get("headings") or []) + list(it.get("questions") or [])
-    parts += [f"{c.get('url')} {c.get('title') or ''} {c.get('h1') or ''}" for c in it.get("candidates") or []]
+    parts += [f"{c.get('url')} {c.get('title') or ''} {c.get('h1') or ''} {c.get('meta') or ''}" for c in it.get("candidates") or []]
+    parts += list(it.get("claims") or [])
+    prof = it.get("profile") or {}
+    for k, v in prof.items():
+        if k == "locations":
+            parts += [f"{l.get('country')} {' '.join(l.get('cities') or [])}" for l in v]
+        else:
+            parts += v if isinstance(v, list) else [v]
     return " ".join(str(p) for p in parts if p)
 
 
@@ -557,6 +796,26 @@ def _request(it: dict) -> dict:
                 "rules": f"{FAQ_ITEMS[0]} to {FAQ_ITEMS[1]} questions phrased as people search; each answer {FAQ_ANSWER_WORDS[0]} to "
                          f"{FAQ_ANSWER_WORDS[1]} words, direct answer first; facts only from this item",
                 "answer_format": {"items": [{"q": "...?", "a": "..."}]}}
+    if kind == "evidence_block":
+        return {**base, "write": "evidence block for the claims below", "claims_without_source": it.get("claims"),
+                "rules": f"{EVIDENCE_ITEMS[0]} to {EVIDENCE_ITEMS[1]} short facts taken from this item; never invent a source, "
+                         "study, number or date: source is a bracketed placeholder such as [add the source of this figure]",
+                "answer_format": {"heading": "...", "text": "...", "items": ["..."], "source": "[...]"}}
+    if kind == "schema_jsonld":
+        return {**base, "write": "JSON-LD structured data", "types": it.get("schema_types"), "business_profile": it.get("profile"),
+                "site": it.get("origin"),
+                "rules": "one JSON-LD object with @context https://schema.org, using @graph when there is more than one type; "
+                         "only the listed types; every value copied exactly from this item (page fields or business_profile); "
+                         "leave out any property whose value is not in this item; no placeholders; urls only from url, site "
+                         "and business_profile",
+                "answer_format": {"@context": "https://schema.org", "@graph": [{"@type": "..."}]}}
+    if kind == "llms_txt":
+        return {"key": it["key"], "url": it["url"], "write": "/llms.txt for the site", "site": it.get("origin"),
+                "business_profile": it.get("profile"), "pages": it.get("candidates"),
+                "rules": "markdown: first line '# ' and the site or brand name; then '> ' one line on what the business does, "
+                         "only from this item; then '## ' sections with '- [page name](url): one line' entries; urls only "
+                         f"from pages; at least {LLMS_MIN_LINKS} links; no invented facts",
+                "answer_format": {"text": "# ...\n> ...\n\n## ...\n- [...](url): ..."}}
     if it.get("direction") == "inbound":
         return {**base, "write": "internal link anchor suggestions", "link_target": it["url"], "source_candidates": it.get("candidates"),
                 "rules": f"up to {ANCHORS_MAX} links, each placed on one page from source_candidates and pointing to link_target; "

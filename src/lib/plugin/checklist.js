@@ -8,7 +8,8 @@ import { promptIdOf } from "@/lib/plugin/shortlistEdit";
 export const OPEN_STATUSES = ["proposed", "approved"];
 export const CHECKLIST_HEADER = ["Priority", "URL", "Rule", "Problem", "Fix", "Suggested title", "Suggested meta description",
   "Suggested copy", "Copy type", "Query", "Prompt", "Competitor source", "Status"];
-const COPY_TYPES = { answer_first: "Answer first intro", faq: "FAQ block", anchors: "Link anchors" };
+const COPY_TYPES = { answer_first: "Answer first intro", faq: "FAQ block", anchors: "Link anchors", evidence_block: "Evidence block",
+  schema_jsonld: "Schema JSON-LD", llms_txt: "llms.txt" };
 
 const cell = (v) => {
   let t = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);

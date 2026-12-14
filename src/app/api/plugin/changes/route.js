@@ -12,6 +12,7 @@ import { authErrorBody, verifySignedRequest } from "@/lib/plugin/sites";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 import { afterChange } from "@/lib/plugin/applyFollowup";
+import { fieldAllowed, valueText } from "@/lib/plugin/applyFields";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -38,7 +39,10 @@ export async function POST(req) {
   if (v.error) return NextResponse.json(authErrorBody(v), { status: v.status });
   const b = v.body || {};
   if (!["check", "applied", "rolled_back"].includes(b.action)) return NextResponse.json({ ok: false, error: "bad action" }, { status: 400 });
-  if (!["seo_title", "seo_description"].includes(b.field)) return NextResponse.json({ ok: false, error: "bad field" }, { status: 400 });
+  const fa = fieldAllowed(b.field, b.action, v.site.meta?.plugin_version || null);
+  if (!fa.ok) return NextResponse.json({ ok: false, error: fa.error }, { status: fa.status });
+  b.after = valueText(b.after);
+  b.before = valueText(b.before);
   let recId = null;
   try { recId = b.recommendation_id ? new ObjectId(String(b.recommendation_id)) : null; } catch { recId = null; }
 

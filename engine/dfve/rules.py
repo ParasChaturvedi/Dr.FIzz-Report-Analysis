@@ -3,7 +3,10 @@ present). Same crawl in, same findings out. Every finding carries evidence (the
 URL plus the measured value); a rule never fires without it.
 
 Each finding: { rule_id, family, priority (1 high .. 3 low), url, problem, fix,
-evidence: { metrics: {...}, selector }, apply_field (seo_title|seo_description|None) }"""
+evidence: { metrics: {...}, selector }, apply_field (seo_title|seo_description|None) }
+
+APPLY_FIELDS is the changes allowlist: the fields the plugin can 1-click apply, with the oldest plugin version that
+writes each (the plugin's lib/Changes/fields.json min_plugin). It mirrors src/lib/plugin/applyFields.js."""
 from __future__ import annotations
 
 import hashlib
@@ -12,6 +15,28 @@ import re
 from collections import defaultdict
 
 from . import ruleset
+
+# Only plain text values: the plugin's apply sends one text value, so JSON valued copy (FAQ block, evidence block,
+# JSON-LD, llms.txt) is pasted by hand and never carries an apply.
+APPLY_FIELDS = {"seo_title": "0.4.0", "seo_description": "0.4.0", "answer_first": "0.7.0"}
+
+
+def _ver(v) -> tuple | None:
+    m = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(v or "").strip())
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+def can_apply(field: str | None, plugin_version: str | None = None) -> bool:
+    """True when the plugin can 1-click apply this field. Title and description need no version (every supported
+    plugin writes them); a newer field needs the site's reported plugin version to be at least its minimum."""
+    need = APPLY_FIELDS.get(field or "")
+    if not need:
+        return False
+    if need == "0.4.0":
+        return True
+    have = _ver(plugin_version)
+    return have is not None and have >= _ver(need)
+
 
 RULESET = "rules/v1"  # kept for older readers; the stored stamp is ruleset.version()
 
