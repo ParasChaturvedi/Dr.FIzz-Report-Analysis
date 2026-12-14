@@ -708,6 +708,13 @@ def run(job: dict, lease) -> dict:
         logging.getLogger("dfve").error("score impact stamp failed: %s", traceback.format_exc())
         impact_stamp = None
         notes.append("Score points on the recommendations could not be updated this run.")
+    # GOAL-07: the plugin-ready content change (answer-first, FAQ, internal links) on every open rec, from the copy
+    # already written inside the monthly Claude limits. No paid call here.
+    try:
+        from . import content_fixes
+        content_changes = content_fixes.stamp(site_id, now=t)
+    except Exception as e:  # noqa: BLE001 - never fails the analysis
+        content_changes = {"error": str(e)[:200]}
 
     # GEO and the weekly measure run next as their own job (they take longer). Queued even when the
     # crawl failed (ENG-14): the AI runs and the weekly report do not need this week's crawl.
@@ -746,4 +753,4 @@ def run(job: dict, lease) -> dict:
             "copy": {**copy_info, "backfilled": backfilled, "month": ms_label},
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,
             "families": fam["status"], "family_findings": len(fam["findings"]),
-            "findings_dropped_no_evidence": dropped_ev, **({"refresh": refresh_info} if refresh_info is not None else {})})
+            "findings_dropped_no_evidence": dropped_ev, "content_changes": content_changes, **({"refresh": refresh_info} if refresh_info is not None else {})})

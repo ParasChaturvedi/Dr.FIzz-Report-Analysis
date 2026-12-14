@@ -31,6 +31,7 @@ import https from "https";
 import { getCollection } from "@/lib/cache/mongo";
 import { encryptJson, decryptJson } from "@/lib/tokenStore";
 import { bareHost, keysCol, keyState } from "@/lib/plugin/apiKeys";
+import { sanitizeContentMeta } from "@/lib/plugin/contentChangesCore";
 
 export const SIGNATURE_WINDOW_SEC = 300;
 
@@ -355,6 +356,8 @@ export function sanitizeMeta(m = {}) {
     multisite: !!m.multisite,
     permalinks: s(m.permalinks, 120),
     site_name: s(m.site_name, 200),
+    // GOAL-08: what the plugin's content route takes (fields.json version, fields, on or off).
+    content_changes: sanitizeContentMeta(m.content_changes),
   };
 }
 
