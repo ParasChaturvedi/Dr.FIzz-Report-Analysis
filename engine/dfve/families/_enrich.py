@@ -12,6 +12,12 @@ still empty:
                      DataForSEO SERP snapshot (kind "serp"), when one exists; else
                      None, and the reason is written in enrichment.competitor_source_note.
 
+  target             (Stage 3 target map) for a finding on a page that is the
+                     target of shortlisted keywords or prompts: the map version,
+                     the keywords and prompt ids it should win, and whether the
+                     page was crawled or only found in the WordPress page list.
+                     A finding on any other page says so in enrichment.target_note.
+
 Fields filled here are listed in finding["enrichment"]["fields"]. rec_key()
 ignores them, so enrichment never changes how recs dedupe or resolve, and a
 competitor that changes from month to month does not make a new rec.
@@ -49,6 +55,32 @@ def _url_queries(ctx: dict) -> tuple[dict, dict]:
     return best, prompts_for
 
 
+def _url_targets(ctx: dict) -> dict:
+    """{norm url: target reference} for every optimise target of the newest map, keywords heaviest first."""
+    out: dict = {}
+    for t in ctx.get("targets") or []:
+        if t.get("action") != "optimise" or not t.get("target_url"):
+            continue
+        ref = out.setdefault(norm_url(t["target_url"]), {"target_url": t["target_url"], "map_version": t.get("map_version"),
+                                                          "target_run_id": str(t["run_id"]) if t.get("run_id") is not None else None,
+                                                          "crawled": (t.get("page") or {}).get("source") != "wordpress",
+                                                          "_kw": [], "prompt_ids": []})
+        if t.get("kind") == "keyword" and t.get("key"):
+            m = t.get("metrics") or {}
+            ref["_kw"].append((-(m.get("volume") or 0), -(m.get("impressions") or 0), t["key"]))
+        elif t.get("kind") == "prompt" and t.get("key") is not None and str(t["key"]) not in ref["prompt_ids"]:
+            ref["prompt_ids"].append(str(t["key"]))
+    for ref in out.values():
+        kws = []
+        for _, _, k in sorted(ref.pop("_kw")):
+            if k not in kws:
+                kws.append(k)
+        ref["keywords"] = kws[:10]
+        ref["keyword_count"] = len(kws)
+        ref["prompt_ids"] = sorted(ref["prompt_ids"])[:20]
+    return out
+
+
 def _serp_competitor(ctx: dict, query: str | None, own: str) -> str | None:
     snap = (ctx.get("dfs") or {}).get("serp")
     if not snap or not query:
@@ -67,6 +99,7 @@ def enrich(findings: list[dict], ctx: dict) -> list[str]:
     own = cg.bare(ctx.get("host") or (ctx.get("site") or {}).get("host") or "")
     comp = cg.competitor_index(ctx.get("profile"))
     url_q, prompts_for = _url_queries(ctx)
+    url_t = _url_targets(ctx)
     groups = cg.group_runs(ctx) if ctx.get("platform_runs") else {}
     by_query: dict = {}
     for pid, g in groups.items():
@@ -119,7 +152,16 @@ def enrich(findings: list[dict], ctx: dict) -> list[str]:
                 info["competitor_source_note"] = "no AI prompt targets this page or query, and no stored SERP results for it"
             else:
                 info["competitor_source_note"] = "the AI answers for this page's prompts cited no other source"
+        if not f.get("target"):
+            ref = url_t.get(nu) if nu else None
+            if ref:
+                f["target"] = dict(ref)
+                fields.append("target")
+            elif ctx.get("targets"):
+                info["target_note"] = "site wide finding, no page" if not nu else "this page is not the target of any shortlisted keyword or prompt"
+            else:
+                info["target_note"] = "no target map yet"
         if fields:
             filled += 1
         f["enrichment"] = {"fields": fields, **info}
-    return [f"Rec enrichment: added the query or competitor source to {filled} of {len(findings)} finding(s)."] if filled else []
+    return [f"Rec enrichment: added the query, competitor source or target to {filled} of {len(findings)} finding(s)."] if filled else []

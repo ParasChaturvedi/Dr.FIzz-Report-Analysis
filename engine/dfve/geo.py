@@ -188,6 +188,14 @@ def run(job: dict, lease) -> dict:
     except Exception as e:  # noqa: BLE001
         logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
+    try:
+        # The target map shows the baseline in force per target (frozen, carried, incomplete or provisional).
+        tb = target.attach_baselines(site_id)
+        if isinstance(baseline, dict):
+            baseline["targets"] = tb
+    except Exception as e:  # noqa: BLE001 - the per target baseline is a view of stored data; the job still finishes
+        logging.getLogger("dfve").error("target baselines failed: %s", traceback.format_exc())
+        notes.append(f"The baseline was not copied onto the targets: {type(e).__name__}.")
     return cost_events.client_safe({"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
             "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or ""),
             "claude_budget": budget.get_budget(site.get("host") or "", "anthropic"),
