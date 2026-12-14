@@ -20,11 +20,18 @@
 //
 // Output: ONE JSON line on stdout.
 //   run:          {ok:true, engine, answer, citations[] (URLs), citation_details[] ({url,title,domain}),
-//                  raw_html, parse_confidence, model, session_mode, proxy, error, error_code}
+//                  raw_html, parse_confidence, model, session_mode, proxy, private_mode, error, error_code}
+//                 private_mode: temporary | incognito | logged_out | stateless (how the prompt was kept
+//                 free of memory, history and personalization; see collector.js _ensurePrivate)
 //                 error_code: null | lock_busy | unsupported | collector_error | timeout
 //   no real answer on the page: {ok:false, engine, answer:"", citations:[], error, error_code}
 //                 error_code: signup_wall | login_wall | challenge | parse_failed | incomplete_answer | engine_error
+//                 | not_private (temporary/incognito mode could not be confirmed, so the prompt was not asked)
 //                 (input may carry deadline_ms: the CLI stops itself, closing its Chrome, at that point)
+//   cost (REF-06, every run result): usage (Anthropic usage object: input, output, cache write/read tokens,
+//                 server_tool_use.web_search_requests) | null, model (the model that answered), request_id (the
+//                 Anthropic message id) | null, proxy_bytes (bytes moved through the residential proxy for this
+//                 prompt) | null. engine/dfve/vps_runs.py writes them to the cost ledger.
 //   capabilities: {ok:true, engines:[...], excluded:{engine: reason}, proxy:bool}
 //   bad input:    {ok:false, error}
 import { register } from "node:module";
@@ -54,7 +61,7 @@ const TO_COLLECTOR = { google_aio: "aioverviews", gemini: "gemini", claude: "cla
 const FROM_COLLECTOR = Object.fromEntries(Object.entries(TO_COLLECTOR).map(([k, v]) => [v, k]));
 const PROXY_ONLY = new Set(["chatgpt", "perplexity"]); // hard-blocked on the bare datacenter IP
 // Extractor verdicts (src/lib/seo/geo/extractors.js) reported as ok:false with this error_code.
-const EXTRACTION_CODES = new Set(["signup_wall", "login_wall", "challenge", "parse_failed", "incomplete_answer", "engine_error"]);
+const EXTRACTION_CODES = new Set(["signup_wall", "login_wall", "challenge", "parse_failed", "incomplete_answer", "engine_error", "not_private"]);
 
 function list(v, dflt) {
   const s = String(v ?? "").trim();
@@ -161,20 +168,25 @@ async function main() {
   const r = scan.responses[0] || scan.errors[0];
   if (!r) { out({ ...base, answer: "", citations: [], error: "the collector returned no result", error_code: "collector_error" }); return 0; }
   const err = r.error ? String(r.error).slice(0, 500) : null;
+  // REF-06: what this run cost, for the engine's ledger. Never a key or a proxy credential.
+  const cost = { usage: r.usage || null, model: r.model || base.model, request_id: r.request_id || null,
+    proxy_bytes: Number.isFinite(Number(r.proxy_bytes)) && r.proxy_bytes != null ? Number(r.proxy_bytes) : null };
   // The page did not really show an answer (sign-up or login wall, security check, unparseable page,
   // answer cut off): ok:false with the extractor's code, never page text as an answer.
   if (err && EXTRACTION_CODES.has(r.error_code)) {
-    out({ ...base, ok: false, answer: "", citations: [], citation_details: [], error: err, error_code: r.error_code,
-      timestamp: r.timestamp || new Date().toISOString() });
+    out({ ...base, ...cost, ok: false, answer: "", citations: [], citation_details: [], error: err, error_code: r.error_code,
+      private_mode: r.private_mode || null, timestamp: r.timestamp || new Date().toISOString() });
     return 0;
   }
   out({
     ...base,
+    ...cost,
     answer: err ? "" : String(r.answerText || ""),
     citations: err ? [] : (Array.isArray(r.citations) ? r.citations.slice(0, 50) : []),
     citation_details: err ? [] : (Array.isArray(r.citation_details) ? r.citation_details.slice(0, 50) : []),
     raw_html: err ? "" : String(r.raw_html || "").slice(0, 20000),
     parse_confidence: r.parse_confidence ?? null,
+    private_mode: r.private_mode || null,
     error: err,
     error_code: err ? (err.startsWith(LOCK_BUSY) ? "lock_busy" : "collector_error") : null,
     timestamp: r.timestamp || new Date().toISOString(),

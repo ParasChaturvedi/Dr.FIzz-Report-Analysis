@@ -24,6 +24,8 @@ export async function POST(req) {
   }
   // Generic message — never reveal whether the email exists.
   if (!user) return NextResponse.json({ error: "Incorrect email or password." }, { status: 401 });
+  // Disabled by an admin: say so instead of starting a session that is refused on the next request.
+  if (user.disabled) return NextResponse.json({ error: "This account is disabled. Contact your DoctorFizz admin." }, { status: 403 });
 
   let session;
   try {

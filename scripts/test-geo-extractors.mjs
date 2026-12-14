@@ -11,6 +11,8 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import {
   ENGINE_SPECS, extractAnswerDom, inPageExpression, finalizeExtraction,
   normalizeCitations, unwrapRedirect, isGoogleGoto, detectWall,
+  extractSourcesPanel, sourcesPanelExpression, readPrivacySignals, privacyExpression,
+  privateModeVerdict, resolveLoggedIn, PRIVATE_MODES,
 } from "../src/lib/seo/geo/extractors.js";
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "geo-extractors");
@@ -168,4 +170,115 @@ test("dedupe treats http/https, www and a trailing slash as one page", () => {
   ], { ownDomains: [] });
   assert.equal(out.length, 1);
   assert.equal(out[0].title, "Zoho Books for startups");
+});
+
+// ── Perplexity logged in (bot account, 2026-12-10) ──────────────────────────────────────────────
+test("Perplexity logged in: answer without chip text, chip URLs read from data-pplx-citation-url, complete", () => {
+  const raw = read("perplexity", "perplexity-loggedin-answer.html");
+  assert.equal(raw.found, true);
+  assert.equal(raw.complete, true); // the Helpful / Fork action bar is rendered
+  assert.equal(raw.generating, false);
+  const fin = finalizeExtraction("perplexity", raw, { prompt: "best accounting software for small businesses in India" });
+  assert.equal(fin.error, undefined);
+  assert.match(fin.answerText, /^There isn't one best option/);
+  assert.doesNotMatch(fin.answerText, /tallysolutions|flowpeakconsulting|\+1\b|Trusted domain/); // chips are not answer text
+  assert.doesNotMatch(fin.answerText, /Helpful|Fork|Ask a follow-up|sources/);
+  assert.ok(fin.citation_details.length >= 4, `inline citations ${fin.citation_details.length}`);
+  assert.ok(fin.citation_details.some((c) => c.domain === "tallysolutions.com"));
+  assert.equal(fin.parse_confidence, 0.95);
+});
+
+test("Perplexity Links tab: every source with its page title, merged and deduped with the inline chips", () => {
+  const doc = load("perplexity-loggedin-links.html", ENGINE_SPECS.perplexity.base);
+  const panel = extractSourcesPanel(doc, ENGINE_SPECS.perplexity);
+  assert.equal(panel.length, 10);
+  assert.equal(panel[0].url, "https://www.flowpeakconsulting.com/blog/best-accounting-software-small-business-india");
+  assert.equal(panel[0].title, "Best Accounting Software for Small Businesses in India (2026)");
+  assert.ok(panel.every((l) => l.title && !/^https?:/.test(l.title)));
+  const viaExpr = new doc.defaultView.Function("document", `return ${sourcesPanelExpression(ENGINE_SPECS.perplexity)}`)(doc);
+  assert.deepEqual(viaExpr, panel);
+  // The collector appends the panel to the answer read; overlapping URLs count once.
+  const raw = read("perplexity", "perplexity-loggedin-answer.html");
+  const fin = finalizeExtraction("perplexity", { ...raw, links: [...raw.links, ...panel] }, { prompt: "best accounting software for small businesses in India" });
+  const domains = fin.citation_details.map((c) => c.domain);
+  assert.equal(new Set(fin.citation_details.map((c) => c.url)).size, fin.citation_details.length);
+  assert.ok(fin.citation_details.length >= 10 && fin.citation_details.length <= 14, `citations ${fin.citation_details.length}`);
+  for (const d of ["flowpeakconsulting.com", "tallysolutions.com", "hellobooks.ai", "refrens.com"]) assert.ok(domains.includes(d), d);
+  assert.ok(fin.citation_details.every((c) => !/perplexity\.ai/.test(c.url)));
+});
+
+// ── Private mode gate (owner rule 2026-12-10) ──────────────────────────────────────────────────
+// Small pages built from the controls seen on the live engines on 2026-12-10.
+const page = (body, url) => new JSDOM(`<!doctype html><html><body>${body}</body></html>`, { url, virtualConsole: new VirtualConsole() }).window.document;
+const signals = (engine, body, url) => readPrivacySignals(page(body, url || ENGINE_SPECS[engine].base), ENGINE_SPECS[engine]);
+
+test("private mode: ChatGPT logged out is logged_out; logged in needs a confirmed Temporary Chat", () => {
+  const out = signals("chatgpt", '<button>Log in</button><button>Sign up for free</button><a href="/">New chat</a><div id="prompt-textarea" contenteditable="true"></div>');
+  assert.equal(out.loggedOutUi, true);
+  assert.deepEqual(privateModeVerdict("chatgpt", { ...out, loggedIn: resolveLoggedIn(out, false) }), { ok: true, private_mode: "logged_out" });
+  const tmpBody = '<button data-testid="accounts-profile-button">Account</button><h1>Temporary Chat</h1><p>This chat won\'t appear in history, use or update ChatGPT\'s memory, or be used to train our models.</p>';
+  const tmp = signals("chatgpt", tmpBody, "https://chatgpt.com/?temporary-chat=true");
+  assert.equal(tmp.loggedInUi, true);
+  assert.equal(tmp.privateUi, true);
+  assert.equal(tmp.onPrivateUrl, true);
+  assert.deepEqual(privateModeVerdict("chatgpt", { ...tmp, loggedIn: resolveLoggedIn(tmp, true) }), { ok: true, private_mode: "temporary" });
+  // Same logged-in page without the temporary URL, or the URL without the notice: not private.
+  const plain = signals("chatgpt", tmpBody, "https://chatgpt.com/");
+  assert.equal(privateModeVerdict("chatgpt", { ...plain, loggedIn: true }).error_code, "not_private");
+  const noNotice = signals("chatgpt", '<button data-testid="accounts-profile-button">Account</button><p>What can I help with?</p>', "https://chatgpt.com/?temporary-chat=true");
+  assert.equal(privateModeVerdict("chatgpt", { ...noNotice, loggedIn: true }).error_code, "not_private");
+  // Unknown login state is never assumed private.
+  assert.equal(privateModeVerdict("chatgpt", { loggedIn: null }).error_code, "not_private");
+});
+
+test("private mode: Perplexity logged in must show Incognito; the toggle is offered when off", () => {
+  const off = signals("perplexity", '<button aria-label="Use incognito: create anonymous sessions that aren\'t saved to your history and expire after 24 hours"></button><div contenteditable="true"></div>');
+  assert.equal(off.privateUi, false);
+  assert.equal(off.canEnable, true);
+  const v = privateModeVerdict("perplexity", { ...off, loggedIn: resolveLoggedIn(off, true) });
+  assert.equal(v.ok, false);
+  assert.equal(v.error_code, "not_private");
+  const on = signals("perplexity", '<button aria-label="Exit incognito"></button><p>You’re incognito</p><div contenteditable="true"></div>');
+  assert.equal(on.privateUi, true);
+  assert.deepEqual(privateModeVerdict("perplexity", { ...on, loggedIn: true }), { ok: true, private_mode: "incognito" });
+  // A thread that already holds an answer is never reused for a new prompt.
+  const used = signals("perplexity", '<button aria-label="Exit incognito"></button><div class="prose"><p>An earlier answer</p></div>');
+  assert.equal(used.priorTurns, 1);
+  assert.equal(privateModeVerdict("perplexity", { ...used, loggedIn: true }).error_code, "not_private");
+  // Logged out (no account at all) is private too.
+  const lo = signals("perplexity", "<button>Sign in</button><button>Sign up</button>");
+  assert.deepEqual(privateModeVerdict("perplexity", { ...lo, loggedIn: resolveLoggedIn(lo, false, { apiSession: true }) }), { ok: true, private_mode: "logged_out" });
+  // A "Sign up" upsell on a page whose session endpoint reports an account is NOT logged out: without
+  // a confirmed Incognito the prompt is refused.
+  const upsell = signals("perplexity", "<button>Sign up</button><div contenteditable=\"true\"></div>");
+  assert.equal(resolveLoggedIn(upsell, true, { apiSession: true }), null);
+  assert.equal(privateModeVerdict("perplexity", { ...upsell, loggedIn: resolveLoggedIn(upsell, true, { apiSession: true }) }).error_code, "not_private");
+  const cgUpsell = signals("chatgpt", "<button>Log in</button><div contenteditable=\"true\"></div>", "https://chatgpt.com/");
+  assert.equal(privateModeVerdict("chatgpt", { ...cgUpsell, loggedIn: resolveLoggedIn(cgUpsell, true, { apiSession: true }) }).error_code, "not_private");
+});
+
+test("private mode: Gemini logged out with no earlier turns; Google search signed out is stateless", () => {
+  const g = signals("gemini", '<button>Sign in</button><button aria-label="Main menu"></button><rich-textarea><div contenteditable="true" role="textbox"></div></rich-textarea>', "https://gemini.google.com/app");
+  assert.deepEqual(privateModeVerdict("gemini", { ...g, loggedIn: resolveLoggedIn(g, null) }), { ok: true, private_mode: "logged_out" });
+  const turns = signals("gemini", "<button>Sign in</button><user-query>earlier prompt</user-query>", "https://gemini.google.com/app");
+  assert.equal(privateModeVerdict("gemini", { ...turns, loggedIn: false }).error_code, "not_private");
+  const gIn = signals("gemini", '<a aria-label="Google Account: Someone"></a><div contenteditable="true"></div>', "https://gemini.google.com/app");
+  assert.equal(privateModeVerdict("gemini", { ...gIn, loggedIn: resolveLoggedIn(gIn, null) }).error_code, "not_private");
+  const s = signals("aioverviews", '<a href="https://accounts.google.com/ServiceLogin?hl=en">Sign in</a>', "https://www.google.com/search?q=x&pws=0");
+  assert.deepEqual(privateModeVerdict("aioverviews", { ...s, loggedIn: resolveLoggedIn(s, false) }), { ok: true, private_mode: "stateless" });
+  const sIn = signals("aioverviews", '<a aria-label="Google Account: Someone (someone@example.com)" href="https://accounts.google.com/SignOutOptions"></a>', "https://www.google.com/search?q=x");
+  assert.equal(privateModeVerdict("aioverviews", { ...sIn, loggedIn: resolveLoggedIn(sIn, true) }).error_code, "not_private");
+  // A stale SID cookie with a visible "Sign in" link is signed out.
+  assert.equal(resolveLoggedIn(s, true), false);
+  // Signed-in state unknown (no page signal, cookies unreadable): refused, never assumed stateless.
+  assert.equal(privateModeVerdict("aioverviews", { priorTurns: 0, loggedIn: resolveLoggedIn({}, null) }).error_code, "not_private");
+});
+
+test("private mode: unknown engines are refused, every mode is one of the four", () => {
+  assert.equal(privateModeVerdict("copilot", {}).error_code, "not_private");
+  assert.deepEqual(privateModeVerdict("claude", {}), { ok: true, private_mode: "stateless" });
+  assert.deepEqual(PRIVATE_MODES, ["temporary", "incognito", "logged_out", "stateless"]);
+  const doc = page("<button>Log in</button>", "https://chatgpt.com/");
+  const viaExpr = new doc.defaultView.Function("document", `return ${privacyExpression(ENGINE_SPECS.chatgpt)}`)(doc);
+  assert.deepEqual(viaExpr, readPrivacySignals(doc, ENGINE_SPECS.chatgpt));
 });

@@ -4,10 +4,11 @@ import { writeFile, mkdir } from "fs/promises";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { getCached, putCached, cacheConfigured } from "@/lib/cache/mongo";
-import { scoreCompleteness, summarizeUsage, toINR } from "@/lib/cache/usage";
+import { scoreCompleteness } from "@/lib/cache/usage";
 import { reportCacheType } from "@/lib/cache/report-key";
 
 import { claudeChatStream } from "@/lib/claude/client";
+import { CAP_MESSAGE, isClaudeCapError } from "@/lib/cost/claudeCap";
 import {
   fetchDomainRankOverview,
   fetchCompetitorDomains,
@@ -23,6 +24,10 @@ import { locationNameForCountry } from "@/lib/seo/market";
 import { getSiteProfile } from "@/lib/claude/pipeline";
 import { fmtNum, fmtInt, deDash, deDashDeep } from "@/lib/seo/report-format";
 import { checkExistingPage } from "@/lib/seo/report-evidence";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
+import { currentScope } from "@/lib/cost/context";
+import { closePull } from "@/lib/cost/events";
+import { stripReportCost } from "@/lib/cost/clientSafe";
 
 export const runtime     = "nodejs";
 export const maxDuration = 300; // PSI alone can take 90-120 s; Claude adds another 30-60 s
@@ -75,11 +80,15 @@ function fmt(n, fallback = "—") {
 
 // ─── Claude helper: generate structured JSON sections ─────────────────────────
 
+// systemPrompt: a string, or [{ content, cache }] blocks (a cached stable prefix and an uncached per-site tail).
+// When the monthly Claude limit refuses the call, the empty fallback comes back marked _aiPaused: the report is still
+// built from the real data, and the write-up shows "AI write-up paused: monthly AI budget reached" (never filler text).
 async function generateWithAI(systemPrompt, userPrompt, fallback = {}, meta = {}) {
   try {
+    const sys = Array.isArray(systemPrompt) ? systemPrompt.map((b) => ({ role: "system", content: b.content, cache: b.cache })) : [{ role: "system", content: systemPrompt }];
     const { content } = await claudeChatStream({
       messages: [
-        { role: "system", content: systemPrompt },
+        ...sys,
         { role: "user", content: userPrompt },
       ],
       model: "claude-opus-4-8", // Opus 4.8 = deepest, most-accurate analysis (user: max accuracy). Cached per site, so paid once per 30 days.
@@ -102,6 +111,10 @@ async function generateWithAI(systemPrompt, userPrompt, fallback = {}, meta = {}
     }
     return parsed || fallback;
   } catch (e) {
+    if (isClaudeCapError(e)) {
+      console.warn("[generate-analysis] Claude skipped:", e.message);
+      return { ...fallback, _aiPaused: true };
+    }
     console.error("[generate-analysis] AI error:", e?.message);
     return fallback;
   }
@@ -416,7 +429,7 @@ async function generateWebsiteAnalysis({ domain, keywords, competitors, business
     ? `\n- NEVER recommend, mention, or target these excluded terms (the user has explicitly excluded them from this business): ${exclusions.join(", ")}. Do not surface them in any keyword, competitor, content blueprint, uncontested page, or recommendation.`
     : "";
 
-  const systemPrompt = `You are DoctorFizz Intelligence, an elite SEO & GEO strategy engine.
+  const systemStable = `You are DoctorFizz Intelligence, an elite SEO & GEO strategy engine.
 You produce ruthlessly specific, data-backed strategy for real businesses. Every item must reference the client's actual data, industry, keywords, competitors, domain metrics.
 Rules:
 - ANALYZE FIRST: before writing anything, deeply read ALL the metrics provided below (domain rating, organic traffic & keywords, mobile/desktop PSI, site-health/crawl, schema coverage, GMB rating/reviews/completeness, and the real keyword-gap data). Identify THIS site's specific weaknesses and opportunities, then make every recommendation address a concrete finding and cite the actual number/fact from the data. Never give a recommendation the data does not justify, and never output generic boilerplate.
@@ -435,7 +448,10 @@ Rules:
 - Every keyword, competitor, and recommendation MUST be genuinely relevant to what THIS business actually offers. If a data point looks irrelevant to the business, DROP it, do not include it just to fill the list.
 - DEEP ANALYSIS (critical): the "DEEP SIGNALS" block in the data below contains REAL findings, the customer's own review sentiment (what they praise / complain about), the exact pages with technical problems, who currently owns the Google AI Overview / featured snippet for their keywords, the referring domains linking to competitors but not them, and their technical gaps vs competitors. You MUST analyse these specific signals and weave the concrete fact into the relevant section: cite the actual praise/complaint, name the exact competitor domain or AI-Overview source, reference the specific gap keyword + its difficulty, point to the exact problem page. Never give generic advice where a specific signal exists.
 - CMS / DUPLICATE-TAG CAUSE (item 11): if a "Platform / CMS detected" line appears in the data, and the site has duplicate/multiple <title> or <head> tag issues, NAME that platform as the likely cause and, where a plugin is given, name it (e.g. "Your WordPress site's duplicate title tags are typically caused by the Yoast SEO plugin outputting a title while the theme also renders one — set the theme to defer titles to the plugin"). Only name a platform/plugin that is in the data — never guess one that is not detected.
-- Do NOT give generic advice. Every sentence must be specific to THIS business.${exclusionRule}${fixInstructions ? `\n\nCRITICAL — a quality evaluator REJECTED your previous output. You MUST fix EVERY issue listed below and keep everything else correct and specific. Do not reintroduce any of these problems:\n${fixInstructions}` : ""}`;
+- Do NOT give generic advice. Every sentence must be specific to THIS business.`;
+  // Prompt caching: the rules above are the same for every report, so they are the cached prefix; the per-site tail
+  // (exclusions, QA fix list) is a second, uncached block. The QA re-analysis then reads the prefix from the cache.
+  const systemTail = `${exclusionRule}${fixInstructions ? `\n\nCRITICAL — a quality evaluator REJECTED your previous output. You MUST fix EVERY issue listed below and keep everything else correct and specific. Do not reintroduce any of these problems:\n${fixInstructions}` : ""}`;
 
   const domainCtx = seoData ? `
 DOMAIN AUTHORITY & TRAFFIC (live data):
@@ -574,6 +590,7 @@ Return ONLY this JSON (no markdown, no commentary):
   ]
 }`;
 
+  const systemPrompt = [{ content: systemStable, cache: true }, { content: systemTail.trim() || " ", cache: false }].filter((b) => b.content.trim());
   const analysis = await generateWithAI(systemPrompt, userPrompt, {
     competitorLandscape: { localCompetitors: [], nationalPlatforms: [], localOpening: "" },
     contentArchitecture: { siteStructure: [], checklist: [] },
@@ -863,7 +880,7 @@ ${spine || "- (none captured; build from the metrics above)"}`;
 
 // ─── Main POST handler ─────────────────────────────────────────────────────────
 
-export async function POST(request) {
+async function POST_handler(request) {
   // Wall-clock start of this invocation. Vercel HARD-KILLS the function at maxDuration (300s); the
   // heavy Claude steps (main analysis + a possible QA re-analysis + the deck narrative) are sequential,
   // so we gate the optional ones on how much of that 300s budget is left — a report that ships slightly
@@ -899,8 +916,9 @@ export async function POST(request) {
       // DURABLE on the cache-hit path too: persist report-by-id under this fresh id so /report/{id} opens
       // even when the per-tab sessionStorage is missing (a new tab / restored fullscreen tab). Without this
       // a regenerated (cache-hit) report 404s "Report Not Found" the moment it's not the exact tab that made it.
-      try { await putCached({ domain: _hitId, dataType: "report-by-id", payload: { id: _hitId, reportType, data: _cachedReport }, source: "report-by-id", forClientDomain: domain }); } catch (e) { console.warn("[generate-analysis] cache-hit report-by-id persist failed:", e?.message); }
-      return NextResponse.json({ id: _hitId, reportType, data: _cachedReport });
+      try { await putCached({ domain: _hitId, dataType: "report-by-id", payload: { id: _hitId, reportType, data: stripReportCost(_cachedReport) }, source: "report-by-id", forClientDomain: domain }); } catch (e) { console.warn("[generate-analysis] cache-hit report-by-id persist failed:", e?.message); }
+      { const _s = currentScope(); if (_s?.pull_id) await closePull(_s.pull_id, { report_id: reportDataType, report_doc_id: _hitId, host: _s.host || domain, served_from_cache: true }); }
+      return NextResponse.json({ id: _hitId, reportType, data: stripReportCost(_cachedReport) });
     }
 
     // ── Authoritative industry from the LIVE site ────────────────────────────────
@@ -1250,6 +1268,8 @@ export async function POST(request) {
 
     // ── Generate AI sections (strategic/creative only) ────────────────────────
     let aiSections = {};
+    // The monthly Claude limit refused a write-up call: the report is built from the real data without it.
+    let aiPaused = false;
 
     if (reportType === "website") {
       const _genArgs = {
@@ -1284,6 +1304,7 @@ export async function POST(request) {
         deepSignals: buildDeepSignals({ gmb: gmbRaw, crawl: crawlRaw, kwGap: kwGapRaw, competitorAudit: prefetchedSeoData?.competitorAudit }),
       };
       aiSections = await generateWebsiteAnalysis(_genArgs);
+      if (aiSections?._aiPaused) aiPaused = true;
 
       // ── AUTO-CORRECT LOOP (Phase 4): evaluate the generated narrative; if the QA gate REJECTS it
       // on regeneration-fixable issues, re-analyse with Claude (feeding the exact failures as fix
@@ -1294,7 +1315,7 @@ export async function POST(request) {
         // verified:false hold, never to an endless regen loop.
         const _dataFail = new Set(["Website Validation", "Performance (PSI)", "Domain Metrics", "Website Crawl", "Content Extraction", "On-Page Analysis", "Keyword Rankings", "Local SEO (GMB)", "Competitor Audit", "Keyword Gap"]);
         let _nq = runQaGate(structuredPayload, JSON.stringify(aiSections)), _p = 0;
-        while (!_nq.passed && _p < 1) {   // max ONE regeneration — bounds Claude cost
+        while (!_nq.passed && _p < 1 && !aiPaused) {   // max ONE regeneration — bounds Claude cost (none when the AI budget is used up)
           const _fix = (_nq.failures || []).filter((f) => !_dataFail.has(f.name)).map((f) => `- ${f.name}${f.detail ? `: ${f.detail}` : ""}`);
           if (!_fix.length) break;   // only missing-data failures remain → not regen-fixable
           // TIME-BUDGET GATE (the real fix for intermittent "report didn't generate / no redirect"): the
@@ -1313,6 +1334,7 @@ export async function POST(request) {
             generateWebsiteAnalysis({ ..._genArgs, fixInstructions: _fix.join("\n") }),
             new Promise((r) => setTimeout(() => r(null), _regenBudget)),
           ]);
+          if (_re?._aiPaused) { aiPaused = true; break; }
           if (_re && Object.keys(_re).length) { aiSections = _re; _nq = runQaGate(structuredPayload, JSON.stringify(aiSections)); } else break;
         }
         qaResult = _nq;   // narrative-aware QA → feeds reportData + the verified gate
@@ -1443,6 +1465,7 @@ export async function POST(request) {
         psiData,
         pageData,
       });
+      if (aiSections?._aiPaused) aiPaused = true;
       // item 5 — page reports must be sanitized too (OCR markers / domain typos were only
       // stripped on the website path before, so page reports could leak them to the client).
       try { aiSections = sanitizeReportText(aiSections, domain); } catch (sErr) { console.warn("[generate-analysis] page sanitize skipped:", sErr?.message); }
@@ -1520,6 +1543,7 @@ export async function POST(request) {
         // item 5 — the deck narrative renders on 15+ slides, so it MUST be sanitized too:
         // strip OCR markers ("Start of OCR for page 1") and normalize domain-typo tokens,
         // exactly like aiSections. Without this, internal text can leak through the story.
+        if (deckStory?._aiPaused) { aiPaused = true; deckStory = null; }
         if (deckStory) { try { deckStory = sanitizeReportText(deckStory, domain); } catch (sErr) { console.warn("[generate-analysis] deckStory sanitize skipped:", sErr?.message); } }
       } catch (e) { console.error("[generate-analysis] deck narrative failed:", e?.message); }
     }
@@ -1554,6 +1578,7 @@ export async function POST(request) {
     }
 
     // ── Assemble final report data ────────────────────────────────────────────
+    if (aiSections && "_aiPaused" in aiSections) delete aiSections._aiPaused;
     const reportData = {
       domain,
       url: safeUrl,
@@ -1585,21 +1610,16 @@ export async function POST(request) {
       // §7 referring-domains table + §1 spam score (Moz, withList:true)
       mozIntel,
       strategicPlan:   prefetchedSeoData?.strategicPlan   ?? null,
+      // Monthly Claude limit reached: the write-up sections are empty on purpose and the report says so.
+      ...(aiPaused ? { aiStatus: { paused: true, message: CAP_MESSAGE } } : {}),
     };
 
-    // ── Per-report cost + data-confidence metrics (from the usage log + the data) ──
+    // ── Data-confidence metrics (from the data) ──
+    // REF-06: no cost in the report payload. Costs live only in the admin ledger (ve_cost_events / ve_cost_pulls),
+    // found there by this report's pull and report_id.
     try {
       const completeness = scoreCompleteness(reportData);
-      const usage = await summarizeUsage({ domain, sinceMs: 25 * 60 * 1000 });
-      const usd = Math.round(usage.totalUSD * 100) / 100;
       reportData.metrics = {
-        cost: {
-          usd, inr: toINR(usd),
-          claudeUSD: Math.round(usage.claudeUSD * 100) / 100,
-          apiUSD: Math.round(usage.apiUSD * 1000) / 1000,
-          byApi: usage.byApi, calls: usage.calls, cacheHits: usage.cacheHits,
-          claudeTokens: usage.claudeTokens,
-        },
         completeness, // { score, present[], missing[], confidence }
         generatedAt: new Date().toISOString(),
       };
@@ -1612,15 +1632,18 @@ export async function POST(request) {
     const id = randomUUID();
     let _persisted = false;
     try {
-      _persisted = (await putCached({ domain, dataType: reportDataType, payload: reportData, source: "report", forClientDomain: domain })) === true;
-      if (_persisted) {
+      // A report built without its AI write-up (monthly AI budget reached) is not stored as the domain's 30 day report,
+      // so the next run after the limit resets writes the full report instead of serving the paused one.
+      _persisted = aiPaused ? true : (await putCached({ domain, dataType: reportDataType, payload: reportData, source: "report", forClientDomain: domain })) === true;
+      if (_persisted && !aiPaused) {
         const _rb = await getCached({ domain, dataType: reportDataType, ttlDays: 30 });
         _persisted = !!(_rb && _rb.metrics?.generatedAt === reportData.metrics?.generatedAt);
       }
       // ALSO store the report BY ITS UUID id so /report/{id} is DURABLE — survives a refresh, a new
       // browser tab, or a shared link (not just the per-tab sessionStorage). The report page falls
       // back to fetching this when sessionStorage misses. Keyed by the id (30-day window).
-      await putCached({ domain: id, dataType: "report-by-id", payload: { id, reportType, data: reportData }, source: "report-by-id", forClientDomain: domain });
+      const _byId = await putCached({ domain: id, dataType: "report-by-id", payload: { id, reportType, data: reportData }, source: "report-by-id", forClientDomain: domain });
+      if (aiPaused) _persisted = _byId === true;
     } catch { _persisted = false; }
 
     // ── Persist to /tmp/reports/{id}.json (best-effort; NOT the read path) ────
@@ -1639,9 +1662,12 @@ export async function POST(request) {
     const _qaPass = qaResult ? qaResult.passed !== false : true;
     const _verified = _qaPass && (_persisted || !cacheConfigured());
     console.log(`[generate-analysis] verified=${_verified} (qaPass=${_qaPass}, persisted=${_persisted}, mongo=${cacheConfigured()})`);
+    // REF-06: the report is built; its pull is closed with the report keys (admin finds the cost by them).
+    { const _s = currentScope(); if (_s?.pull_id) await closePull(_s.pull_id, { report_id: reportDataType, report_doc_id: id, host: _s.host || domain }); }
     return NextResponse.json({
       id, reportType, data: reportData,
       verified: _verified, persisted: _persisted,
+      ...(aiPaused ? { ai_paused: true, ai_message: CAP_MESSAGE } : {}),
       qa: qaResult ? { pass: qaResult.pass !== false, score: qaResult.score, failures: (qaResult.failures || []).map((f) => f.name || f).slice(0, 12) } : null,
     });
   } catch (err) {
@@ -1649,3 +1675,6 @@ export async function POST(request) {
     return NextResponse.json({ error: "Failed to generate report", details: err?.message }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

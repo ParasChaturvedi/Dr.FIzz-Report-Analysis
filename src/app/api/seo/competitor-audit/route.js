@@ -3,6 +3,8 @@
 // Returns structured comparison data against the target domain.
 
 import { NextResponse } from "next/server";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
+import { currentScope } from "@/lib/cost/context";
 
 export const runtime    = "nodejs";
 export const maxDuration = 120;
@@ -18,7 +20,7 @@ function looksLikeDomain(s) {
 // Works whether the competitor is a domain or a plain business name: the GMB
 // lookup is searched by businessName so Step-4 business competitors (often
 // entered as names) are GMB-analysed in real time just like the client.
-async function auditOneDomain(competitor, keywords = [], location = "India", baseUrl = "") {
+async function auditOneDomain(competitor, keywords = [], location = "India", baseUrl = "", fwd = {}) {
   const isDomain = looksLikeDomain(competitor);
   const domain   = isDomain ? String(competitor).replace(/^https?:\/\//, "").trim() : "";
   const name     = isDomain ? "" : String(competitor).trim();
@@ -29,19 +31,25 @@ async function auditOneDomain(competitor, keywords = [], location = "India", bas
     ? { domain, location, skipDirectories: true }
     : { domain: "", businessName: name, location, skipDirectories: true };
 
+  // REF-06: the internal calls carry this request's pull (x-df-pull) and session, so the competitor spend is
+  // ledgered under the same user and pull, not as a new unauthenticated pull.
+  const scope = currentScope();
+  // REF-06c: they also carry the stage, so the admin view books them under the competitor audit, not crawl / GMB.
+  const headers = { "Content-Type": "application/json", "x-df-stage": "competitor_audit", ...(scope?.pull_id ? { "x-df-pull": scope.pull_id } : {}), ...(scope?.host ? { "x-df-host": scope.host } : {}), ...(fwd.cookie ? { cookie: fwd.cookie } : {}) };
+
   const [crawlResult, gmbResult] = await Promise.allSettled([
     // Crawl only makes sense for a real domain.
     isDomain
       ? fetch(`${baseUrl}/api/seo/website-crawl`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify({ domain, keywords }),
           signal: AbortSignal.timeout(85000),
         }).then(r => r.ok ? r.json() : Promise.reject(new Error(`crawl ${r.status}`)))
       : Promise.resolve({ skipped: "no domain — business name only" }),
     fetch(`${baseUrl}/api/seo/gmb`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(gmbBody),
       signal: AbortSignal.timeout(55000),
     }).then(r => r.ok ? r.json() : Promise.reject(new Error(`gmb ${r.status}`))),
@@ -139,7 +147,7 @@ function compareAudit(target, competitors) {
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json();
     const {
@@ -162,7 +170,7 @@ export async function POST(request) {
 
     // Run all audits in parallel (target + up to 4 competitors)
     const results = await Promise.all(
-      allDomains.map((d) => auditOneDomain(d, keywords, location, baseUrl))
+      allDomains.map((d) => auditOneDomain(d, keywords, location, baseUrl, { cookie: request.headers.get("cookie") }))
     );
 
     const [targetAudit, ...competitorAudits] = results;
@@ -180,3 +188,6 @@ export async function POST(request) {
     return NextResponse.json({ error: err?.message || "audit failed" }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

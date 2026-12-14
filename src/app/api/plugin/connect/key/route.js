@@ -10,7 +10,7 @@
 import { NextResponse } from "next/server";
 import { bareHost, findKey, keyHosts, keyState, markKeyUsed } from "@/lib/plugin/apiKeys";
 import { hostOf, issueSiteCredentials, normalizeSiteUrl, VERIFY_HELP, verifyPluginHoldsCode } from "@/lib/plugin/sites";
-import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { enqueueFirstPull } from "@/lib/plugin/refreshPolicy";
 import { logActivity } from "@/lib/auth/users";
 
 export const runtime = "nodejs";
@@ -53,7 +53,7 @@ export async function POST(req) {
   // First full analysis starts on its own (the engine also catches any site it missed). It waits for the
   // plugin's page list (inventory) first, so its recs get a post id and 1-click apply (QA CONN-06): while
   // none has arrived the engine queues it again 10 minutes later, at most 6 times (engine/dfve/analyze.py).
-  try { await enqueueAnalyze({ site_id, host: bareHost(host) }, { by: "plugin_connect", reason: "first", payload: { wait_for_inventory: true } }); } catch {}
+  try { await enqueueFirstPull({ site_id, host: bareHost(host) }, { by: "plugin_connect", reason: "first", payload: { wait_for_inventory: true } }); } catch {} // REF-06: first_pull cost pull
   await logActivity({ userId: null, email: null, type: "plugin", path: "/plugin/connect", ip: (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || null,
     detail: `${bareHost(host)} connected the plugin (key ${key.prefix}, client ${key.client_name || "unnamed"}, WordPress ${body.meta?.wp_version || "?"}, plugin ${body.meta?.plugin_version || "?"})`.slice(0, 300) });
   return NextResponse.json(

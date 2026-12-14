@@ -11,6 +11,7 @@
 import { NextResponse } from "next/server";
 import { claudeChat } from "@/lib/claude/client";
 
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
@@ -99,6 +100,8 @@ export async function POST(req) {
 
     return NextResponse.json({ ok: true, metaTitle, metaDescription });
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     return NextResponse.json(
       { ok: false, error: e?.message || "Meta generation failed" },
       { status: 500 }

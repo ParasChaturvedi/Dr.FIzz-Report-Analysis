@@ -18,23 +18,57 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { buildMarketplacePrompts, MARKETPLACES } from "./marketplace-intelligence.js";
-import { ENGINE_SPECS, inPageExpression, finalizeExtraction, isGoogleGoto } from "./extractors.js";
+import {
+  ENGINE_SPECS, inPageExpression, finalizeExtraction, isGoogleGoto,
+  sourcesPanelExpression, privacyExpression, privateModeVerdict, resolveLoggedIn,
+} from "./extractors.js";
+import { currentScope } from "../../cost/context.js";
+
+// REF-06: inside a cost scope (the report GEO worker opens one per geo_run), paid usage is written to the ledger here.
+// Outside one (scripts/geo-run-one.mjs for the Visibility Engine) nothing is written: the usage rides on the result
+// and the caller records it. The ledger de-duplicates by the Anthropic message id, so a call is never counted twice.
+async function _ledgerClaude(resp, model) {
+  if (!currentScope()?.pull_id) return;
+  try { const { recordClaudeUsage } = await import("../../cost/anthropic.js"); await recordClaudeUsage(resp, model, "claude_geo_answer"); }
+  catch (e) { console.warn("[geo] Claude cost not recorded:", e?.message || e); }
+}
+export async function _ledgerProxy(engineKey, bytes, prompts) {
+  if (!currentScope()?.pull_id || !(bytes > 0)) return;
+  try {
+    const { recordUnits } = await import("../../cost/providers.js");
+    // Residential proxy is billed per GB: bytes are recorded; the cost stays null ("rate not set") until a rate exists.
+    await recordUnits({ provider: "proxy", part: "proxy_bandwidth", endpoint: `geo:${engineKey}`, units: { bytes, engine: engineKey, prompts } });
+  } catch (e) { console.warn("[geo] proxy bytes not recorded:", e?.message || e); }
+}
+
+// Bytes a browser context moves (request + response, headers and encoded bodies) as Chrome reports them per finished
+// request. Used for the engines that go through the residential proxy, which bills per GB.
+export function meterContextBytes(context) {
+  const m = { bytes: 0, pending: new Set() };
+  const onDone = (req) => {
+    let p;
+    try { p = Promise.resolve(req.sizes()).then((z) => { m.bytes += (Number(z?.requestHeadersSize) || 0) + (Number(z?.requestBodySize) || 0) + (Number(z?.responseHeadersSize) || 0) + (Number(z?.responseBodySize) || 0); }).catch(() => {}); }
+    catch { return; }
+    m.pending.add(p); p.finally(() => m.pending.delete(p));
+  };
+  try { context.on("requestfinished", onDone); } catch {}
+  m.settle = async (ms = 3000) => { try { await Promise.race([Promise.all([...m.pending]), new Promise((r) => setTimeout(r, ms))]); } catch {} return m.bytes; };
+  m.stop = () => { try { context.off?.("requestfinished", onDone); } catch {} };
+  return m;
+}
 
 export const ENGINES = {
-  // `ephemeralUrl` = a no-history / no-memory entry point. We always run each query
-  // in a fresh, throwaway context (incognito-style); for ChatGPT we additionally
-  // use Temporary Chat so the query never enters chat history or updates memory —
-  // keeps every answer unbiased + repeatable (no personalisation drift).
+  // PRIVATE MODE (owner rule 2026-12-10): every prompt runs in a NEW chat that cannot use or feed
+  // memory, history or personalization: ChatGPT Temporary Chat (or logged out), Perplexity Incognito
+  // (or logged out), Gemini temporary chat (or logged out), Google Search signed out with pws=0.
+  // _ensurePrivate() confirms it on the page before the prompt is typed; when it cannot be
+  // confirmed the prompt is NOT asked and the result is error_code "not_private".
   chatgpt: {
-    // NOTE: temporary-chat (?temporary-chat=true) triggers a persistent "Continue" modal
-    // that keeps re-rendering over the composer and destabilises generation on an automated
-    // residential session. Each query already runs in a FRESH Browserless context, so we use
-    // the plain URL for stable generation (history isolation comes from the throwaway context).
     name: "ChatGPT", url: "https://chatgpt.com/",
-    // Scanned LOGGED-OUT (no session): chatgpt.com answers questions without an account, and the
-    // Browserless stealth path clears its Cloudflare wall. `cdpStealth` routes this engine to
-    // connectBrowserlessCDP() (the /chromium CDP endpoint that accepts &stealth&solveCaptchas).
-    needsSession: false, cdpStealth: true, type: "chat",
+    // Used when the context is logged in: Temporary Chat (no history, no memory read or write).
+    // Logged out, ChatGPT redirects this URL to its login page, so a logged-out page opens `url`.
+    temporaryUrl: "https://chatgpt.com/?temporary-chat=true",
+    needsSession: false, type: "chat",
     composerSel: '#prompt-textarea, div[contenteditable="true"]',
     sendSel: '[data-testid="send-button"], button[aria-label*="Send" i]',
     answerSel: '[data-message-role="assistant"] [data-assistant-markdown-root], [data-message-author-role="assistant"]',
@@ -255,10 +289,85 @@ async function _collectWithSpec(page, engineKey, prompt) {
         if (r2 && r2.found) raw = { ...r2, complete: raw.complete || r2.complete };
       }
     } catch { /* no sources control */ }
+    // Perplexity lists every source of the answer on the thread's Links tab (the answer itself only
+    // carries a few inline chips). The answer node is not rendered on that tab, so the answer read
+    // above is kept and only the tab's links are added.
+    if (spec.sourcesTabRx && spec.sourcesPanelSel) {
+      try {
+        const tab = page.getByRole("tab", { name: new RegExp(spec.sourcesTabRx, "i") }).first();
+        if (await tab.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await tab.click({ timeout: 3000 });
+          let panel = [];
+          for (let i = 0; i < 8 && !panel.length; i++) {
+            await page.waitForTimeout(700);
+            panel = (await page.evaluate(sourcesPanelExpression(spec)).catch(() => [])) || [];
+          }
+          if (panel.length) raw = { ...raw, links: [...(raw.links || []), ...panel] };
+          if (spec.answerTabRx) await page.getByRole("tab", { name: new RegExp(spec.answerTabRx, "i") }).first().click({ timeout: 2000 }).catch(() => {});
+        }
+      } catch { /* no Links tab */ }
+    }
   }
   const fin = finalizeExtraction(engineKey, raw || { found: false, text: "", links: [], interfaceText: "" }, { prompt, final: true });
   if (!fin.error) fin.raw_html = String(raw?.html || "");
   return fin;
+}
+
+// ── Private mode (owner rule 2026-12-10) ─────────────────────────────────────
+// The engine's own session endpoint says whether the context carries a logged-in account.
+// true / false, or null when the engine has none or it could not be read.
+const _SESSION_API = {
+  chatgpt: "https://chatgpt.com/api/auth/session",
+  perplexity: "https://www.perplexity.ai/api/auth/session",
+};
+async function _apiUser(context, engineKey) {
+  const url = _SESSION_API[engineKey];
+  if (!url) return null;
+  try {
+    const r = await context.request.get(url, { timeout: 15000 });
+    const j = r.ok() ? await r.json().catch(() => null) : null;
+    await r.dispose().catch(() => {});
+    if (!j || typeof j !== "object") return null;
+    return Boolean(j.user && (j.user.id || j.user.email));
+  } catch { return null; }
+}
+
+// Confirm the chat is private BEFORE the prompt is typed: read the page state, switch the engine's
+// own private mode on when the page offers it (Perplexity's Incognito toggle lives in the page
+// session, so it is switched on for every prompt), then decide with privateModeVerdict().
+// Polls briefly: the controls that tell logged-in from logged-out render after hydration.
+async function _ensurePrivate(page, engineKey, apiUser) {
+  const spec = ENGINE_SPECS[engineKey];
+  if (!spec?.privacy) return privateModeVerdict(engineKey, {});
+  const read = () => _withTimeout(page.evaluate(privacyExpression(spec)), 10000, "privacy read").catch(() => null);
+  const deadline = Date.now() + Number(process.env.GEO_PRIVATE_CHECK_MS || 15000);
+  let tried = false, verdict = { ok: false, error_code: "not_private", reason: "could not read the page state" };
+  for (;;) {
+    const s = await read();
+    if (s) {
+      const loggedIn = resolveLoggedIn(s, apiUser, { apiSession: Boolean(_SESSION_API[engineKey]) });
+      verdict = privateModeVerdict(engineKey, { ...s, loggedIn });
+      if (verdict.ok) return verdict;
+      if (!s.privateUi && s.canEnable && loggedIn !== false && !tried) {
+        tried = true;
+        const btn = page.getByRole("button", { name: new RegExp(spec.privacy.enableButtonRx, "i") }).first();
+        await btn.click({ timeout: 4000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        continue;
+      }
+    }
+    if (Date.now() > deadline) return verdict;
+    await page.waitForTimeout(1000);
+  }
+}
+
+// Google Search (AI Overviews): private when no Google account is signed in on the page.
+async function _searchPrivacy(page, context) {
+  const s = await _withTimeout(page.evaluate(privacyExpression(ENGINE_SPECS.aioverviews)), 10000, "privacy read").catch(() => null);
+  let sid = null;
+  try { sid = (await context.cookies("https://www.google.com")).some((c) => /^(SID|__Secure-1PSID|__Secure-3PSID)$/.test(c.name)); } catch { /* unknown */ }
+  const loggedIn = resolveLoggedIn(s || {}, sid);
+  return privateModeVerdict("aioverviews", { ...(s || {}), priorTurns: 0, loggedIn });
 }
 
 // Page-level ask flow. Works with ANY Playwright context — a Browserless
@@ -294,13 +403,17 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       // into the search text so the AI Overview is localized to the city/state.
       const q = _region ? `${prompt} ${_region}` : prompt;
       const gp = country ? `&gl=${country}` : "";
-      await page.goto(`${cfg.url}?q=${encodeURIComponent(q)}${gp}&hl=en&num=10`, { waitUntil: "domcontentloaded", timeout: 60000 });
+      // pws=0: no personalised results (search history) for this query.
+      await page.goto(`${cfg.url}?q=${encodeURIComponent(q)}${gp}&hl=en&num=10&pws=0`, { waitUntil: "domcontentloaded", timeout: 60000 });
       await page.waitForTimeout(3000);
       // Google's "unusual traffic" page (HTTP 429 /sorry/ captcha) is a block, not "no AI
       // Overview for this query": raise it so it is recorded as an error, never as no signal.
       if (/\/sorry\//.test(page.url()) || await page.locator("#captcha-form, form[action*='sorry']").count().catch(() => 0)) {
         throw new Error("blocked: Google unusual traffic check (429 captcha page)");
       }
+      // Private mode: a signed-in Google account would add search history / personalization.
+      const aioPriv = await _searchPrivacy(page, context);
+      if (!aioPriv.ok) return { engine: cfg.name, prompt, error: `${cfg.name}: ${aioPriv.reason} (not_private); the result was not used`, error_code: "not_private" };
       try { await page.getByRole("button", { name: /show more/i }).first().click({ timeout: 1500 }); await page.waitForTimeout(1000); } catch {}
       // Extract ONLY the AI Overview block (+ its own source cards and chips). If Google shows no
       // AI Overview for this query, contribute NO signal: never scrape the organic results list.
@@ -323,15 +436,23 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
         citation_details: fin.citation_details,
         raw_html: fin.answerText ? String(raw.html || "") : "",
         parse_confidence: fin.parse_confidence,
+        private_mode: aioPriv.private_mode,
       };
       if (screenshot) out.screenshot = screenshot;
       return out;
     }
 
-    // Ephemeral entry point (ChatGPT Temporary Chat etc.) → no history / no memory.
-    await page.goto(cfg.ephemeralUrl || cfg.url, { waitUntil: "domcontentloaded", timeout: 60000 });
+    // Logged in or not decides the entry point: a logged-in ChatGPT opens a Temporary Chat.
+    const apiUser = await _apiUser(context, engineKey);
+    const entryUrl = (apiUser === true && cfg.temporaryUrl) ? cfg.temporaryUrl : cfg.url;
+    await page.goto(entryUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
     await page.waitForTimeout(1200); // brief SPA hydration; composer.waitFor handles readiness
     await dismissOverlays(page);     // clear ChatGPT "Continue" / "stay logged out" / consent gates
+    // A stored session the web app no longer accepts lands on its login page: a login wall, never
+    // a silent fallback to a normal (non-temporary) chat.
+    if (/\/auth\/(login|signup|log-in)/i.test((() => { try { return new URL(page.url()).pathname; } catch { return ""; } })())) {
+      return { engine: cfg.name, prompt, error: `${cfg.name}: the page asked to log in before answering (login_wall); no answer was collected`, error_code: "login_wall" };
+    }
 
     // Login-wall detection (calibration point): if the composer never appears,
     // the session has expired → caller should refresh that engine's storageState.
@@ -363,6 +484,11 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       composer = await firstVisible(15000);
     }
     if (!composer) throw new Error(`${cfg.name}: composer never became visible (login wall or DOM drift).`);
+    // PRIVATE MODE GATE: confirmed on the hydrated page before a single character is typed.
+    const priv = await _ensurePrivate(page, engineKey, apiUser);
+    if (!priv.ok) {
+      return { engine: cfg.name, prompt, error: `${cfg.name}: ${priv.reason} (not_private); the prompt was not asked`, error_code: "not_private" };
+    }
     // Normal click first; if a residual backdrop intercepts pointer events, force it,
     // then fall back to focus() — all we need is the composer focused so insertText lands.
     await composer.click({ timeout: 6000 })
@@ -372,15 +498,33 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
     // insertText pastes the whole prompt at once (no per-key Enter) so a multi-line
     // prompt never submits early. Then submit via the SEND BUTTON (Enter often just
     // inserts a newline in these rich composers); fall back to Enter.
+    // The composer is emptied first: ChatGPT restores an unsent draft from the profile on a new
+    // page (seen 2026-12-10: an earlier prompt's text sat in the box and the new prompt was typed
+    // into the middle of it). Nothing from an earlier prompt may be sent with this one.
+    const _norm = (t) => String(t || "").replace(/\s+/g, " ").trim();
+    const composerText = () => composer.evaluate((el) => (el.value != null && el.tagName === "TEXTAREA" ? el.value : (el.innerText || el.textContent || ""))).catch(() => null);
+    const clearComposer = async () => {
+      await composer.click({ timeout: 3000 }).catch(() => composer.focus().catch(() => {}));
+      await page.keyboard.press("ControlOrMeta+A").catch(() => {});
+      await page.keyboard.press("Backspace").catch(() => {});
+      await page.waitForTimeout(200);
+    };
+    await clearComposer();
     await page.keyboard.insertText(prompt);
     await page.waitForTimeout(400);
     // A late interstitial (ChatGPT temp-chat "Continue") can render over the composer
     // between focus and submit — clear it, re-focus, and re-type if the dismissal wiped
-    // the field, so the send always lands on a composer that actually holds the prompt.
+    // the field, so the send always lands on a composer that holds exactly this prompt.
     await dismissOverlays(page, 3000);
     await composer.click({ timeout: 3000 }).catch(() => composer.focus().catch(() => {}));
-    const hasText = await composer.evaluate((el) => ((el.innerText || el.value || "").trim().length > 0)).catch(() => true);
-    if (!hasText) { await page.keyboard.insertText(prompt); await page.waitForTimeout(300); }
+    if (_norm(await composerText()) !== _norm(prompt)) {
+      await clearComposer();
+      await page.keyboard.insertText(prompt);
+      await page.waitForTimeout(300);
+      if (_norm(await composerText()) !== _norm(prompt)) {
+        return { engine: cfg.name, prompt, error: `${cfg.name}: the message box did not hold exactly this prompt (text from an earlier prompt could not be cleared) (not_private); the prompt was not sent`, error_code: "not_private" };
+      }
+    }
     let sent = false;
     if (cfg.sendSel) {
       try {
@@ -411,7 +555,7 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       const fin = await _collectWithSpec(page, engineKey, prompt);
       const screenshot = await _maybeScreenshot(page);
       const out = fin.error
-        ? { engine: cfg.name, prompt, error: fin.error, error_code: fin.error_code }
+        ? { engine: cfg.name, prompt, error: fin.error, error_code: fin.error_code, private_mode: priv.private_mode }
         : {
           engine: cfg.name, prompt,
           answerText: fin.answerText,
@@ -419,6 +563,7 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
           citation_details: fin.citation_details,
           raw_html: fin.raw_html || "",
           parse_confidence: fin.parse_confidence,
+          private_mode: priv.private_mode,
         };
       if (screenshot) out.screenshot = screenshot;
       return out;
@@ -477,7 +622,7 @@ async function askInContext(context, cfg, prompt, proxyCountry = "", regionLabel
       ? 0.2
       : (nodeMatched && citations.length ? 0.9 : 0.5);
     const screenshot = await _maybeScreenshot(page);
-    const out = { engine: cfg.name, prompt, answerText, citations, raw_html, parse_confidence };
+    const out = { engine: cfg.name, prompt, answerText, citations, raw_html, parse_confidence, private_mode: priv.private_mode };
     if (screenshot) out.screenshot = screenshot;
     return out;
   } finally {
@@ -506,14 +651,18 @@ const _TZ_FOR = { in: "Asia/Kolkata", us: "America/New_York", gb: "Europe/London
 // ── API adapter: Claude via Anthropic SDK + web_search tool ──────────────────
 // Live web access → Claude can actually verify marketplace presence and cite real
 // URLs (not hallucinate). No browser, no session — just the API key.
-async function askClaudeAPI(prompt, regionLabel = "") {
-  let Anthropic;
-  try { ({ default: Anthropic } = await import("@anthropic-ai/sdk")); }
-  catch { throw new Error("@anthropic-ai/sdk not installed — required for the Claude engine."); }
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set — required for the Claude engine.");
+// `client` is for tests only (a stand in for the Anthropic SDK client); production always builds the SDK client.
+export async function askClaudeAPI(prompt, regionLabel = "", { client: injected = null } = {}) {
   const model = process.env.GEO_CLAUDE_MODEL || process.env.CLAUDE_MODEL || "claude-sonnet-4-6";
-  const client = new Anthropic({ apiKey, timeout: 60000 });
+  let client = injected;
+  if (!client) {
+    let Anthropic;
+    try { ({ default: Anthropic } = await import("@anthropic-ai/sdk")); }
+    catch { throw new Error("@anthropic-ai/sdk not installed — required for the Claude engine."); }
+    const apiKey = process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) throw new Error("ANTHROPIC_API_KEY not set — required for the Claude engine.");
+    client = new Anthropic({ apiKey, timeout: 60000 });
+  }
 
   // The base prompt usually already carries the country location; if a finer
   // STATE/CITY label is threaded through, fold it into the prompt text (no DOM
@@ -521,7 +670,7 @@ async function askClaudeAPI(prompt, regionLabel = "") {
   const _region = String(regionLabel || "").trim();
   const askText = _region ? `${prompt}\n\n(Focus on ${_region}.)` : prompt;
 
-  const resp = await client.messages.create({
+  const params = {
     model,
     max_tokens: 1024,
     messages: [{ role: "user", content: askText }],
@@ -529,7 +678,23 @@ async function askClaudeAPI(prompt, regionLabel = "") {
     // cost driver (web_search is billed ~$0.01/search, separate from tokens), so it's
     // capped via GEO_WEB_SEARCH_MAX (default lowered to 3; set 1-2 for cheap full runs).
     tools: [{ type: "web_search_20250305", name: "web_search", max_uses: Math.max(1, Number(process.env.GEO_WEB_SEARCH_MAX) || 3) }],
-  });
+  };
+  // Monthly Claude limit (claudeCap.js). A refused call throws ClaudeCapError: the engine row is skipped, never filled in.
+  // Outside a scope (the engine VPS path, manual scripts) the global limit is still checked and held before the call
+  // (record: false, the engine records the real charge from the printed usage), so no path bypasses the cap.
+  let resp;
+  if (!injected) {
+    const { withClaudeBudget } = await import("../../cost/claudeCap.js");
+    const scoped = !!currentScope()?.pull_id;
+    resp = await withClaudeBudget({ model, params, meta: { part: "geo_answer" }, record: scoped }, () => client.messages.create(params));
+  } else {
+    resp = await client.messages.create(params);
+  }
+
+  // REF-06: usage tokens (input, output, cache write/read, web search requests), the model that answered and the
+  // message id travel with the answer; inside a cost scope they are written to the ledger now.
+  const usedModel = resp?.model || model;
+  await _ledgerClaude(resp, usedModel);
 
   let answerText = "";
   const citations = [];
@@ -554,6 +719,11 @@ async function askClaudeAPI(prompt, regionLabel = "") {
     citations: finalCitations,
     raw_html: "",
     parse_confidence,
+    private_mode: "stateless", // one API request: no account memory, history or personalization
+    usage: resp?.usage || null,
+    model: usedModel,
+    request_id: resp?.id || null,           // Anthropic message id (the ledger's provider_request_id)
+    http_request_id: resp?._request_id || null,
   };
 }
 
@@ -695,9 +865,14 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
     }
 
     let context = null, browser = null;
+    // REF-06: proxied engines are metered (bytes per prompt, summed per engine); direct engines are not billed by GB.
+    let meter = null, engineBytes = 0, meteredPrompts = 0;
+    const _meter = () => { if (proxy && context) meter = meterContextBytes(context); };
+    const _takeBytes = async () => { if (!meter) return null; const b = await meter.settle(); meter.bytes = 0; engineBytes += b; meteredPrompts += 1; return b; };
     try {
       ({ context, browser } = await _withTimeout(_open(), LAUNCH_HARD_MS, `${ek} launch`));
       await _seed(context);
+      _meter();
       for (const p of prompts) {
         try {
           // HARD WALL: a wedged Chrome page must never stall the whole scan. If one prompt
@@ -706,8 +881,10 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
           const _r = await _withTimeout(askInContext(context, cfg, p.prompt, proxyCountry, regionLabel), PROMPT_HARD_MS, `${cfg.name} ask`);
           // §16 — capture per-run metadata, same fields as the Browserless transport.
           // raw_html / parse_confidence / screenshot ride along from `_r` via the spread.
+          const _bytes = await _takeBytes();
           responses.push({
             ...(_r), brand: p.brand, theme: p.theme, promptId: p.id,
+            ...(_bytes != null ? { proxy_bytes: _bytes } : {}),
             region: _regionMeta,
             timestamp: new Date().toISOString(),
             answer_length: String(_r?.answerText || "").length,
@@ -716,19 +893,25 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
           });
         }
         catch (err) {
-          responses.push({ ...tagFor(p), error: String(err?.message || err) });
+          const _bytes = await _takeBytes();
+          responses.push({ ...tagFor(p), error: String(err?.message || err), ...(_bytes != null ? { proxy_bytes: _bytes } : {}) });
           // A hard timeout usually means the page/context wedged — recycle it so the rest of
           // this engine's prompts aren't poisoned by one stuck answer.
           if (/timed out/i.test(String(err?.message || ""))) {
+            meter?.stop(); meter = null;
             await _shut(context, browser); context = null; browser = null;
-            try { ({ context, browser } = await _withTimeout(_open(), LAUNCH_HARD_MS, `${ek} relaunch`)); await _seed(context); }
+            try { ({ context, browser } = await _withTimeout(_open(), LAUNCH_HARD_MS, `${ek} relaunch`)); await _seed(context); _meter(); }
             catch { break; }   // cannot reopen → stop this engine; the others still run
           }
         }
       }
     } catch (err) {
       for (const p of prompts) responses.push({ ...tagFor(p), error: String(err?.message || err) });
-    } finally { await _shut(context, browser); _release(); }
+    } finally {
+      meter?.stop();
+      await _shut(context, browser); _release();
+      await _ledgerProxy(ek, engineBytes, meteredPrompts);
+    }
   }
   return responses;
 }
@@ -745,8 +928,10 @@ async function _runApi({ engineKeys, prompts, proxyCountry, regionLabel = "" }) 
     // — the browser engines still cover all prompts at ₹0. 0/unset = run every prompt.
     const sample = Number(process.env.GEO_CLAUDE_SAMPLE) || 0;
     const enginePrompts = (ek === "claude" && sample > 0) ? prompts.slice(0, sample) : prompts;
+    let capped = null; // the monthly Claude limit refused a call: the rest of this run is skipped, not asked
     for (const p of enginePrompts) {
       const tag = { brand: p.brand, theme: p.theme, promptId: p.id };
+      if (capped) { responses.push({ engine: cfg?.name || ek, prompt: p.prompt, ...tag, error: capped, ai_paused: true }); continue; }
       try {
         if (ek === "claude") {
           const _r = await askClaudeAPI(p.prompt, regionLabel);
@@ -763,7 +948,8 @@ async function _runApi({ engineKeys, prompts, proxyCountry, regionLabel = "" }) 
         }
         else throw new Error(`No API adapter for engine "${ek}"`);
       } catch (err) {
-        responses.push({ engine: cfg?.name || ek, prompt: p.prompt, ...tag, error: String(err?.message || err) });
+        if (err?.code === "CLAUDE_CAP_REACHED") capped = err.message;
+        responses.push({ engine: cfg?.name || ek, prompt: p.prompt, ...tag, error: String(err?.message || err), ...(capped ? { ai_paused: true } : {}) });
       }
     }
   }

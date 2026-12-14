@@ -17,6 +17,7 @@ import {
 
 import { prefetchOpportunitiesAndContent, getPlagiarismPages } from "@/lib/prefetch-opportunities";
 import { resolveCountryCode } from "@/lib/seo/market";
+import { clearPull, ensureReportPull, installPullHeaders } from "@/lib/cost/clientPull";
 
 // ─── Module status state machine ──────────────────────────────────────────────
 const STATUS = {
@@ -825,6 +826,9 @@ export default function Step5Slide2({
     try {
       const domain  = resolveDomainFromContext();
       const url     = `https://${domain}`;
+      // REF-06: the run's own cost pull (the one onboarding started, or a fresh one); every call below carries it.
+      installPullHeaders();
+      await ensureReportPull(domain);
       let   keyword = domain;
       if (keywords.length > 0 && typeof keywords[0] === "string") keyword = keywords[0];
 
@@ -900,7 +904,7 @@ export default function Step5Slide2({
           setProgressPct(100);
           stopFakeProgress();
           await delay(450);
-          window.location.href = `/report/${cachedReport.id}`;
+          clearPull(); window.location.href = `/report/${cachedReport.id}`;
           return; // report opened from cache, but presented as a live run
         }
       } catch (_) { /* cache miss / unreachable → fall through to the full pipeline */ }
@@ -1062,7 +1066,7 @@ export default function Step5Slide2({
           updateStage("competitorAudit", { state: "loading", value: "Finding competitors…" }, { force: true });
           const sg = await fetch("/api/competitors/suggest", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-df-stage": "competitors" }, // REF-06c: report stage, not onboarding step 4
             body: JSON.stringify({
               domain,
               industry: businessData?.industrySector || businessData?.industry || businessData?.category || "",
@@ -1549,10 +1553,10 @@ export default function Step5Slide2({
       // DB write confirmed). If it generated but did NOT verify, open it FLAGGED for review rather
       // than silently shipping an unverified report — never redirect a clean-looking unverified one.
       if (reportId && reportVerified) {
-        window.location.href = `/report/${reportId}`;
+        clearPull(); window.location.href = `/report/${reportId}`;
       } else if (reportId) {
         console.warn("[Step5] report UNVERIFIED, opening flagged for review:", reportQa?.failures);
-        window.location.href = `/report/${reportId}?unverified=1`;
+        clearPull(); window.location.href = `/report/${reportId}?unverified=1`;
       } else {
         // The client lost the response (a long generation request can be dropped by the browser or
         // a proxy after 100 to 300s), but the server usually FINISHED and persisted the report to the
@@ -1582,7 +1586,7 @@ export default function Step5Slide2({
         } catch (recErr) { console.warn("[Step5] report recovery failed:", recErr?.message); }
         if (recovered) {
           try { sessionStorage.setItem(`drfizz:report:${recovered.id}`, JSON.stringify({ id: recovered.id, reportType: recovered.reportType, data: recovered.data })); } catch {}
-          window.location.href = `/report/${recovered.id}`;
+          clearPull(); window.location.href = `/report/${recovered.id}`;
         } else {
           // Genuine failure: no report landed on the server even after ~90s. Do NOT silently drop
           // the user on the dashboard (that hides the failure and loses the run) — surface a clear

@@ -22,6 +22,8 @@ import { generateGeoPrompts } from "@/lib/seo/geo/prompt-generator";
 import { buildGeoMetrics, buildShareOfVoice } from "@/lib/seo/doctor-fizz-logic";
 import { claudeChat } from "@/lib/claude/client";
 import { logUsage } from "@/lib/cache/usage";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 // §25 — Claude explains WHY competitors win + what to do; raw metrics come from us.
 const GEO_ANALYST_SYS = `You are a senior GEO (Generative Engine Optimization) analyst. You are given a brand's AI-visibility metrics, competitor share-of-voice, and sample AI answers. Explain the competitive picture and what to do. Be specific and grounded ONLY in the data provided — do not invent numbers.
@@ -42,7 +44,7 @@ const toName = (c) => {
   return (m ? m[1] : String(s)).replace(/[-_]+/g, " ").trim();
 };
 
-export async function POST(req) {
+async function POST_handler(req) {
   let body = {};
   try { body = await req.json(); } catch { /* empty */ }
   const domain = normDomain(body.url || body.domain);
@@ -143,6 +145,7 @@ export async function POST(req) {
         // explains WHY competitors win + what to do. Raw metrics stay deterministic;
         // Claude only adds the qualitative read. Fail-safe → null on any error.
         let geo_insights = null;
+        let geo_insights_paused = null; // the monthly Claude limit refused the read: shown as a plain note, not filled in
         try {
           const sov = buildShareOfVoice({ brandSet: scan.brandSet, client: brand, responses: scan.responses });
           const metrics = buildGeoMetrics({ brandSet: scan.brandSet, client: brand, clientDomain: domain, competitorDomains: scan.competitorDomains || competitorDomains, responses: scan.responses });
@@ -158,7 +161,7 @@ export async function POST(req) {
           });
           const m = content.match(/\{[\s\S]*\}/);
           if (m) geo_insights = JSON.parse(m[0]);
-        } catch (e) { console.warn("[geo-scan] Claude analysis failed:", e?.message); }
+        } catch (e) { if (isClaudeCapError(e)) geo_insights_paused = e.message; console.warn("[geo-scan] Claude analysis failed:", e?.message); }
 
         return {
           responses: scan.responses,
@@ -171,6 +174,7 @@ export async function POST(req) {
           engines: allEngines,           // engines actually measured (no-login + login sessions)
           region: proxyCountry || "global",
           geo_insights,                  // §25 Claude deep analysis (why competitors win + actions)
+          ...(geo_insights_paused ? { geo_insights_paused } : {}),
           errors: (scan.errors || []).map((e) => ({ engine: e.engine, error: e.error })),
         };
       },
@@ -180,3 +184,6 @@ export async function POST(req) {
     return Response.json({ geo: null, error: String(e?.message || e).slice(0, 160) }, { status: 200 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

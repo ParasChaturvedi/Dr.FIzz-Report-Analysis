@@ -1,7 +1,8 @@
 // node --test scripts/test-refresh-policy.mjs
 // Data refresh allowance (src/lib/plugin/refreshCore.js, owner decision 2026-12-09): prices match the engine,
 // cost per refresh and per month, the client window, the monthly cost limits (refused whole, with the parts
-// that would be skipped), the atomic claim and the audit record. The database part runs only against
+// that would be skipped), the atomic claim and the audit record. REF-05/06 (2026-12-11): the client view carries no
+// cadence or cost, and every queued refresh opens a ve_cost_pulls pull whose id is in the job payload. The database part runs only against
 // drfizz_paritytest (MONGODB_URI from the environment or .env.local; it is never printed).
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,8 +10,9 @@ import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
-  ALLOWANCES, DEFAULT_ALLOWANCE, PER_PROMPT, PRICES, AUDIT, SETTINGS, budgetsFor, capCheck, dataStampLabel, estimateCosts,
-  maxClientRefreshes, nextAutoAt, refreshWindow, refreshState, requestRefresh, setAllowance,
+  ALLOWANCES, DEFAULT_ALLOWANCE, DEFAULT_VPS_ENGINES, PER_PROMPT, PRICES, AUDIT, SETTINGS, VPS_SUPPORTED, aiRouting, budgetsFor, capCheck,
+  costInputs, dataStampLabel, estimateCosts, maxClientRefreshes, nextAutoAt, refreshWindow, refreshState, requestRefresh, setAllowance,
+  vpsEnginesFrom,
 } from "../src/lib/plugin/refreshCore.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,19 +43,64 @@ test("cost per refresh and per month for each allowance", () => {
   assert.equal(part("keyword_data"), 0.15);
   assert.equal(part("llm_mentions"), 0.39);
   assert.equal(part("bing_ranks"), 0.12); // capped at 20 keywords
-  assert.equal(part("ai_answers"), 1.23); // one run per prompt
-  assert.equal(e.refresh.dataforseo, 1.89);
+  // default routing: ChatGPT, Gemini, Google AI Overviews and Perplexity on the VPS ($0), Claude and Google AI Mode
+  // on DataForSEO (0.049 + 0.004 per prompt), one run per prompt
+  assert.equal(part("ai_answers"), 0.53);
+  assert.equal(part("ai_answers_vps"), 0);
+  assert.equal(e.refresh.parts.find((p) => p.key === "ai_answers_vps").provider, "vps");
+  assert.equal(e.refresh.dataforseo, 1.19);
   assert.equal(e.refresh.anthropic, 0.8);
-  assert.equal(e.cycle.parts.find((p) => p.key === "ai_answers").usd, 3.69); // 3 runs in the monthly cycle
+  assert.equal(e.refresh.total, 1.99); // the VPS part adds nothing
+  assert.equal(e.cycle.parts.find((p) => p.key === "ai_answers").usd, 1.59); // 3 runs in the monthly cycle
   const m = Object.fromEntries(e.by_allowance.map((x) => [x.key, x]));
   assert.deepEqual(ALLOWANCES.map((a) => a.key), ["monthly", "biweekly", "weekly", "daily"]);
   assert.equal(DEFAULT_ALLOWANCE, "monthly");
   assert.deepEqual(["monthly", "biweekly", "weekly", "daily"].map(maxClientRefreshes), [0, 2, 4, 30]);
   assert.equal(m.monthly.month_dataforseo_usd, e.cycle.dataforseo);
   assert.equal(m.monthly.per_refresh_usd, null);
-  assert.equal(m.weekly.month_dataforseo_usd, Math.round((e.cycle.dataforseo + 4 * 1.89) * 10000) / 10000);
+  assert.equal(m.weekly.month_dataforseo_usd, Math.round((e.cycle.dataforseo + 4 * 1.19) * 10000) / 10000);
   assert.equal(m.monthly.over_cap.dataforseo, false);
   assert.equal(m.daily.over_cap.dataforseo, true); // 30 refreshes cannot fit a USD 10 limit
+});
+
+test("AI answer routing mirrors the engine: VPS engines cost $0, only DataForSEO engines are priced", () => {
+  // engine/dfve/vps_runs.py SUPPORTED and the default VPS list
+  const vr = py("vps_runs.py");
+  const sup = vr.match(/^SUPPORTED = \(([^)]*)\)/m);
+  assert.ok(sup);
+  assert.deepEqual(VPS_SUPPORTED, [...sup[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]));
+  assert.ok(!VPS_SUPPORTED.includes("google_ai_mode")); // no local collector: always DataForSEO
+  assert.ok(DEFAULT_VPS_ENGINES.every((e) => VPS_SUPPORTED.includes(e)));
+  assert.match(py("config.py"), /VPS_ENGINES = .*os\.environ\.get\("DFVE_VPS_ENGINES"/);
+  // DFVE_VPS_ENGINES parsing, as config.py reads it
+  assert.deepEqual(vpsEnginesFrom(undefined), ["google_aio", "gemini", "chatgpt", "perplexity"]);
+  assert.deepEqual(vpsEnginesFrom(""), DEFAULT_VPS_ENGINES);
+  assert.deepEqual(vpsEnginesFrom(" Gemini, google_ai_mode ,google_aio"), ["gemini", "google_aio"]);
+  // default routing, with and without a search location (llm_runs.run: Google engines only with a location)
+  const d = aiRouting({ prompts: 5 });
+  assert.deepEqual(d.engines.filter((e) => e.via === "dataforseo").map((e) => e.engine), ["claude", "google_ai_mode"]);
+  assert.deepEqual(aiRouting({ prompts: 5, searchLocation: false }).engines.map((e) => e.engine), ["chatgpt", "claude", "gemini", "perplexity"]);
+  assert.equal(aiRouting({ prompts: null }).engines, null);
+  // a plan from before engine_plan: every engine on DataForSEO over the plan's prompts (llm_runs.plan_engines)
+  const legacy = aiRouting({ plan: { prompt_ids: [1, 2, 3], runs_planned: 3, engines: ["chatgpt", "claude"] } });
+  assert.deepEqual(legacy.engines, [{ engine: "chatgpt", via: "dataforseo", prompts: 3 }, { engine: "claude", via: "dataforseo", prompts: 3 }]);
+  // a DataForSEO engine the plan gave no runs (no money left) is not priced
+  const noRuns = aiRouting({ plan: { engine_plan: { claude: { via: "dataforseo", prompt_ids: [], runs_planned: 0 }, gemini: { via: "vps", prompt_ids: [1, 2], runs_planned: 3 } } } });
+  const e0 = estimateCosts({ prompts: 2, ai_engines: noRuns.engines, ai_routes_source: "plan", mention_targets: 0, bing_keywords: 0, claude_cycle_usd: 0 });
+  assert.equal(e0.refresh.parts.find((p) => p.key === "ai_answers").usd, 0);
+  assert.match(e0.refresh.parts.find((p) => p.key === "ai_answers").detail, /Claude: no prompts planned this month/);
+  // every engine on the VPS: the AI checks add nothing to the DataForSEO total
+  const allVps = aiRouting({ prompts: 50, vpsEngines: ["google_aio", "gemini", "chatgpt", "perplexity", "claude"], searchLocation: false });
+  const e1 = estimateCosts({ prompts: 50, ai_engines: allVps.engines, mention_targets: 0, bing_keywords: 0, claude_cycle_usd: 0 });
+  assert.equal(e1.refresh.dataforseo, 0.15);
+  assert.equal(e1.cycle.dataforseo, 0.15);
+  assert.match(e1.refresh.parts.find((p) => p.key === "ai_answers").detail, /every AI engine runs on the VPS/);
+  // 50 prompts, 8 mention targets, 20 Bing keywords: the old all engine price was 0.123 x 50 x 3 = 18.45 for the AI checks
+  // alone; with ChatGPT, Gemini, Google AI Overviews and Perplexity on the VPS it is 0.053 x 50 x 3 = 7.95
+  const e2 = estimateCosts({ prompts: 50, mention_targets: 8, bing_keywords: 20, claude_cycle_usd: null });
+  assert.equal(e2.cycle.parts.find((p) => p.key === "ai_answers").usd, 7.95);
+  assert.equal(e2.cycle.dataforseo, 9.26); // 0.15 + 8 x 0.13 + 20 x 0.006 + 7.95
+  for (const p of [...e0.refresh.parts, ...e1.refresh.parts, ...e2.cycle.parts]) assert.ok(!DASH.test(p.detail + p.label), p.key);
 });
 
 test("unknown counts stay unknown, never guessed", () => {
@@ -88,13 +135,14 @@ test("a refresh over a monthly limit is refused whole and names the parts that w
   assert.deepEqual(ok, { ok: true, skipped: [], message: null });
   const r = capCheck(est, { dataforseo: { cap: 10, spent: 9.4 }, anthropic: { cap: 10, spent: 1 } }, { host: "a.com", now: new Date("2026-12-10T00:00:00Z") });
   assert.equal(r.ok, false);
-  // 0.60 left: keyword data (0.15), LLM mentions (0.39) and Bing (0.06) fit, AI answers (1.23) does not
+  // 0.60 left: keyword data (0.15), LLM mentions (0.39) and Bing (0.06) fit, AI answers on DataForSEO (0.53) do not
   assert.deepEqual(r.skipped.map((s) => s.key), ["ai_answers"]);
   const tight = capCheck(est, { dataforseo: { cap: 10, spent: 9.5 } }, { host: "a.com" });
   assert.deepEqual(tight.skipped.map((s) => s.key), ["llm_mentions", "ai_answers"]); // 0.50 left: mentions do not fit, Bing still does
   assert.match(r.message, /Refresh not started/);
   assert.match(r.message, /\$0\.60 is left of this month's \$10\.00 limit for a\.com/);
-  assert.match(r.message, /AI answer checks \(about \$1\.23\)/);
+  assert.match(r.message, /AI answer checks \(DataForSEO engines\) \(about \$0\.53\)/);
+  assert.doesNotMatch(r.message, /VPS/); // the VPS part costs nothing from the limit and is never skipped
   assert.match(r.message, /1 Jan 2027/);
   assert.ok(!DASH.test(r.message));
   const c = capCheck(est, { dataforseo: { cap: 10, spent: 0 }, anthropic: { cap: 1, spent: 0.9 } }, { host: "a.com" });
@@ -168,7 +216,7 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
   const col = async (n) => db.collection(n);
   const site = { site_id: `test-refresh-${Date.now()}`, host: "www.refresh-test.example" };
   const sid = site.site_id;
-  const cleanup = () => Promise.all([SETTINGS, AUDIT, "ve_jobs", "ve_prompt_sets", "ve_prompts", "ve_dfs_snapshots", "ve_cost_ledger"]
+  const cleanup = () => Promise.all([SETTINGS, AUDIT, "ve_jobs", "ve_prompt_sets", "ve_prompts", "ve_dfs_snapshots", "ve_cost_ledger", "ve_llm_month_plans", "ve_cost_pulls"]
     .map((n) => db.collection(n).deleteMany({ $or: [{ site_id: sid }, { host: "refresh-test.example" }] })));
   let spent = 0;
   const enqueued = [];
@@ -189,17 +237,43 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     await db.collection("ve_prompts").insertMany([1, 2, 3, 4].map((i) => ({ site_id: sid, prompt_set_version: 2, code: `P${i}` })));
     const now = new Date("2026-12-10T12:00:00Z");
 
-    // no settings document: monthly, client is held until the 1st, admin sees costs
+    // no settings document and no linked user: monthly (REF-05 default), client is held until the 1st, admin sees costs
     const st0 = await refreshState(col, deps, { site, isAdmin: false, now });
-    assert.equal(st0.allowance, "monthly");
+    assert.equal(st0.allowance, undefined); // REF-05: the client never gets the cadence
+    assert.deepEqual(Object.keys(st0).sort(), ["blocked_reason", "can_refresh", "data_from", "label", "next_allowed_at", "next_auto_at", "running"]);
     assert.equal(st0.can_refresh, false);
     assert.equal(st0.cost, undefined); // costs are for the admin only
+    assert.match(st0.blocked_reason, /^Next refresh possible from 1 Jan 2027\.$/);
     const r0 = await requestRefresh(col, deps, { site, isAdmin: false, by: "app:client@x.com", now });
     assert.equal(r0.status, 429);
     assert.equal(r0.next_allowed_at, "2027-01-01T00:00:00.000Z");
+    assert.doesNotMatch(r0.error, /monthly|weekly|daily|once a/i); // only the date
     const adminState = await refreshState(col, deps, { site, isAdmin: true, now });
+    assert.equal(adminState.allowance, "monthly");
+    assert.equal(adminState.allowance_source, "default");
     assert.equal(adminState.cost.inputs.prompts, 4);
-    assert.equal(adminState.cost.refresh.parts.find((p) => p.key === "ai_answers").usd, 0.492);
+    // no plan this month and no search location: ChatGPT, Gemini and Perplexity on the VPS, Claude on DataForSEO
+    assert.equal(adminState.cost.inputs.ai_routes_source, "default");
+    assert.equal(adminState.cost.refresh.parts.find((p) => p.key === "ai_answers").usd, 0.196);
+    assert.deepEqual(adminState.cost.inputs.ai_engines.map((e) => `${e.engine}:${e.via}`), ["chatgpt:vps", "claude:dataforseo", "gemini:vps", "perplexity:vps"]);
+    // this month's stored plan wins: its routes and its per engine prompt lists (llm_runs.month_plan engine_plan)
+    await db.collection("ve_llm_month_plans").insertOne({ site_id: sid, prompt_set_version: 2, month_start: new Date("2026-12-01T00:00:00Z"),
+      prompt_ids: ["a", "b", "c", "d"], prompts_measured: 4, runs_planned: 3, engines: ["chatgpt", "claude", "gemini", "perplexity", "google_aio", "google_ai_mode"],
+      routes: { chatgpt: "vps", claude: "dataforseo", gemini: "vps", perplexity: "vps", google_aio: "vps", google_ai_mode: "dataforseo" },
+      engine_plan: {
+        chatgpt: { via: "vps", prompt_ids: ["a", "b", "c", "d"], runs_planned: 3 }, gemini: { via: "vps", prompt_ids: ["a", "b", "c", "d"], runs_planned: 3 },
+        perplexity: { via: "vps", prompt_ids: ["a", "b", "c", "d"], runs_planned: 3 }, google_aio: { via: "vps", prompt_ids: ["a", "b", "c", "d"], runs_planned: 3 },
+        claude: { via: "dataforseo", prompt_ids: ["a", "b"], runs_planned: 3 }, google_ai_mode: { via: "dataforseo", prompt_ids: ["a", "b"], runs_planned: 3 },
+      }, passes: [] });
+    const planned = await refreshState(col, deps, { site, isAdmin: true, now });
+    assert.equal(planned.cost.inputs.ai_routes_source, "plan");
+    assert.equal(planned.cost.refresh.parts.find((p) => p.key === "ai_answers").usd, 0.106); // 2 prompts x (0.049 + 0.004)
+    assert.equal(planned.cost.cycle.parts.find((p) => p.key === "ai_answers").usd, 0.318);
+    assert.match(planned.cost.refresh.parts.find((p) => p.key === "ai_answers_vps").detail, /ChatGPT, Gemini, Perplexity and Google AI Overviews: 4 prompts each/);
+    // last month's plan is not this month's: next month falls back to the default routes
+    const jan = await costInputs(col, site, new Date("2027-01-05T00:00:00Z"));
+    assert.equal(jan.ai_routes_source, "default");
+    await db.collection("ve_llm_month_plans").deleteMany({ site_id: sid });
 
     // admin sets weekly (audit record), the client may refresh once, then waits 7 days
     assert.equal((await setAllowance(col, { site, allowance: "hourly", by: "app:admin@x.com", now })).error.length > 0, true);
@@ -209,6 +283,11 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     assert.equal(r1.ok, true, r1.error);
     assert.equal(r1.next_allowed_at, "2026-12-17T12:00:00.000Z");
     assert.equal(enqueued.at(-1).payload.refresh, true);
+    // REF-06: the refresh's cost pull rides in the job payload (keys the engine reads) and holds the job id
+    assert.equal(enqueued.at(-1).payload.trigger, "refresh");
+    assert.equal(enqueued.at(-1).payload.pull_id, r1.pull_id);
+    const pull1 = await db.collection("ve_cost_pulls").findOne({ _id: r1.pull_id });
+    assert.deepEqual([pull1.product, pull1.trigger, pull1.refresh, pull1.refresh_id, pull1.job_ids], ["plugin", "refresh", true, r1.job_id, [r1.job_id]]);
     assert.equal(enqueued.at(-1).payload.reuse_prompt_set, true);
     assert.equal(enqueued.at(-1).payload.prompt_set_version, 2);
     // REF-01: no re-pull unless the app flag (DFVE_REFRESH_REPULL=1, deps.engineRepull) is on
@@ -223,6 +302,7 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     // the admin is not held by the window
     const r3 = await requestRefresh(col, deps, { site, isAdmin: true, by: "app:admin@x.com", now: later });
     assert.equal(r3.ok, true, r3.error);
+    assert.equal((await db.collection("ve_cost_pulls").findOne({ _id: r3.pull_id })).trigger, "admin_manual"); // D6
     await finishJobs();
 
     // two admin tabs at the same moment: exactly one job is queued (claim lock, not only the open job read)
@@ -256,6 +336,7 @@ test("database: allowance, window, limits, atomic claim and audit", { skip: !URI
     assert.equal(r4.status, 402);
     assert.ok(r4.skipped.some((s) => s.key === "ai_answers"));
     assert.ok(!DASH.test(r4.error));
+    assert.doesNotMatch(r4.error, /\$|limit/); // REF-06: a client is never told amounts or limits
     assert.equal(enqueued.length, before);
     spent = 0;
     // REF-03: the global Claude limit (all websites together) refuses the refresh whole, for the admin too

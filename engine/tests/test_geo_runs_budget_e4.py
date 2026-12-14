@@ -383,7 +383,8 @@ def test_geo_report_runs_even_when_the_ai_runs_crash(db, monkeypatch):
     out = geo.run({"site_id": SID, "_id": ObjectId()}, LEASE)
     assert built == [1] and out["ai_runs"]["status"] == "error"
     assert any("stopped part way" in n for n in out["notes"]) and any("kept from" in n for n in out["notes"])
-    assert out["claude_budget"]["provider"] == "anthropic"
+    # REF-05/06: budgets are admin only, kept under result.internal.
+    assert "claude_budget" not in out and out["internal"]["claude_budget"]["provider"] == "anthropic"
 
 
 def test_geo_report_runs_even_when_the_shortlist_crashes(db, monkeypatch):

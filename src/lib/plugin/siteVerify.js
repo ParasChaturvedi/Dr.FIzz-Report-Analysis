@@ -25,7 +25,7 @@ import { randomBytes } from "crypto";
 import { resolveTxt as dnsResolveTxt } from "dns/promises";
 import { bareHost, keyHosts, keysCol, keyState } from "@/lib/plugin/apiKeys";
 import { assertPublicHost, ensurePluginIndexes, hostOf, normalizeSiteUrl, sitesCol } from "@/lib/plugin/sites";
-import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
+import { enqueueFirstPull } from "@/lib/plugin/refreshPolicy";
 
 export const PLATFORM_OTHER = "other";
 export const PENDING = "pending_verification";
@@ -342,6 +342,6 @@ export async function verifySite(user, siteId, deps = {}) {
     { $set: { status: "revoked", revoked_at: now, revoked_by: "verified_by_another_account" }, $unset: { pending_user_id: "", pending_email: "" } }
   );
   const verified = await sc.findOne({ site_id: site.site_id });
-  const job = await enqueueAnalyze(verified, { by: `app:${norm(user.email)}`, reason: "first" }).catch(() => ({ error: "could not queue" }));
+  const job = await enqueueFirstPull(verified, { by: `app:${norm(user.email)}`, reason: "first" }) /* REF-06: first_pull cost pull */.catch(() => ({ error: "could not queue" }));
   return { ok: true, site_id: site.site_id, method: res.method, checks: res.checks, job_id: job?.job_id || null };
 }

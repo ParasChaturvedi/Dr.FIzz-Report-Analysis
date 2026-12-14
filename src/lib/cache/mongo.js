@@ -23,6 +23,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { MongoClient } from "mongodb";
+import { currentScope } from "../cost/context.js";
 
 const DB_NAME = process.env.MONGODB_DB || "drfizz";
 const COLLECTION = "data_cache";
@@ -80,7 +81,12 @@ export async function getCached({ domain, dataType, ttlDays = 30 } = {}) {
   try {
     const col = await collection();
     if (!col) return null;
-    const since = new Date(Date.now() - Number(ttlDays) * 86400000);
+    let since = new Date(Date.now() - Number(ttlDays) * 86400000);
+    // REF-05 / D3: inside a refresh pull every paid entry fetched before the refresh started is skipped, so the
+    // refresh pulls it again (entries this refresh already fetched are served). Stored reports, sessions and the
+    // onboarding taxonomy are not paid data and stay.
+    const fresh = _refreshSince(dataType);
+    if (fresh && fresh > since) since = fresh;
     const q = { domain: normDomain(domain), data_type: dataType, fetched_at: { $gte: since } };
     // Types with a degraded-payload detector look past a poisoned latest doc (written while an
     // upstream provider was failing) to the newest GOOD one; if none, it's a miss → live refetch.
@@ -97,6 +103,25 @@ export async function getCached({ domain, dataType, ttlDays = 30 } = {}) {
     console.warn("[cache] getCached failed (serving live):", e?.message);
     return null;
   }
+}
+
+// Not paid data: a refresh never skips these.
+const _NOT_PAID = /^(report-by-id|geo-session|taxo-)/;
+function _refreshSince(dataType) {
+  const s = currentScope();
+  if (!s?.refresh || !s.fresh_since || _NOT_PAID.test(String(dataType || ""))) return null;
+  const d = new Date(s.fresh_since);
+  return Number.isFinite(d.getTime()) ? d : null;
+}
+
+// REF-06: a part served from cache costs $0; the pull lists it as a marker (not an event). Never throws.
+async function _markCached(dataType) {
+  try {
+    const s = currentScope();
+    if (!s?.pull_id) return;
+    const pu = await getCollection("ve_cost_pulls");
+    if (pu) await pu.updateOne({ _id: s.pull_id }, { $addToSet: { cached_parts: String(dataType).split(":")[0].slice(0, 120) } });
+  } catch { /* marker only */ }
 }
 
 // APPEND a document (never update/delete). Returns true on write, false otherwise.
@@ -172,6 +197,7 @@ export async function getOrFetch({ domain, dataType, ttlDays = 30, source = "", 
   const cached = await getCached({ domain, dataType, ttlDays });
   if (cached != null) {
     console.log(`[cache HIT] ${dataType}:${normDomain(domain)} — served from ${ttlDays}-day cache (no fetch)`);
+    await _markCached(dataType);
     return { data: cached, cached: true };
   }
   const data = await fetchFn();

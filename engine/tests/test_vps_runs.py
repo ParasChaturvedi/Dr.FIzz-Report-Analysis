@@ -304,7 +304,7 @@ class FakeDfs:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate):
+    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate, **_):
         self.calls.append(endpoint)
         if endpoint.startswith("serp/"):
             return {"cost": 0.004, "result": [{"items": [{"type": "ai_overview", "markdown": "Rival Books is fine.", "references": []}]}]}

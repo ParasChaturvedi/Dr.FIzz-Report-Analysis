@@ -19,6 +19,8 @@ const GOOGLE_ERRORS = {
   db_unavailable: "Service is temporarily unavailable. Please try again.",
   session_failed: "Couldn't start your session. Please try again.",
   access_denied: "Google sign-in was cancelled.",
+  account_disabled: "This account is disabled. Contact your DoctorFizz admin.",
+  account_reserved: "This email cannot open a new account. Contact your DoctorFizz admin.",
 };
 
 function Muted({ children, style }) {

@@ -25,6 +25,9 @@ import {
   getGeoProject, getGeoPrompts, getGeoRun, updateGeoRun,
   saveRunResult, saveEngineMetrics, saveOverallMetrics, saveStorytelling, claimNextGeoJob, logGeoError,
 } from "./model/geoStore.js";
+import { withCostScope } from "../../cost/context.js";
+import { EVENTS, bareHost, systemPullId } from "../../cost/schema.js";
+import { getCollection } from "../../cache/mongo.js";
 
 // citation breakdown from the parsed results (feeds the storytelling + report detail).
 function citationAnalysisFromParsed(parsed = []) {
@@ -40,7 +43,36 @@ function citationAnalysisFromParsed(parsed = []) {
 
 const ENGINE_KEY_BY_NAME = Object.fromEntries(Object.entries(ENGINES).map(([k, v]) => [String(v.name || "").toLowerCase(), k]));
 const nowIso = () => new Date().toISOString();
-const APPROX_COST = { aioverviews: 0.02, perplexity: 0.02, chatgpt: 0.025, gemini: 0.025, copilot: 0.025, claude: 0.006 };
+
+// REF-06: the cost scope of one geo_run. /api/seo/geo/ensure stamps the report pull on the run (pull_id,
+// cost_user_id, cost_user_email, cost_trigger, cost_product); the Claude engine's token usage and the proxy bytes of
+// this run are written to the ledger under it, stage geo_scan. A run with no stamp (queued before REF-06, or by an
+// admin tool) is recorded under the day's system pull of the website, never dropped.
+export function geoRunScope(run = {}, project = null) {
+  const host = bareHost(project?.brand_domain || run.target_domain || run.domain || "");
+  const stamped = typeof run.pull_id === "string" && run.pull_id;
+  return {
+    pull_id: stamped ? run.pull_id : systemPullId(host),
+    product: run.cost_product === "plugin" ? "plugin" : "report",
+    trigger: stamped ? (run.cost_trigger || "first_pull") : "system",
+    user_id: run.cost_user_id || null, user_email: run.cost_user_email || null,
+    site_id: null, host, report_id: null, refresh_id: null, job_id: run.run_id || null,
+    refresh: false, fresh_since: null, stage: "geo_scan",
+  };
+}
+
+// The run's real cost, summed from its ledger events: null when nothing priced was recorded (unknown, never a guess).
+export async function ledgerCostForRun(pullId, runId) {
+  try {
+    const ev = await getCollection(EVENTS);
+    if (!ev || !pullId || !runId) return null;
+    const [r] = await ev.aggregate([
+      { $match: { pull_id: pullId, job_id: runId } },
+      { $group: { _id: null, usd: { $sum: { $ifNull: ["$real_cost_usd", 0] } }, priced: { $sum: { $cond: [{ $eq: ["$real_cost_usd", null] }, 0, 1] } } } },
+    ]).toArray();
+    return r && r.priced > 0 ? Math.round(r.usd * 1e6) / 1e6 : null;
+  } catch { return null; }
+}
 
 /**
  * Execute ONE GEO run end-to-end. Returns { ok, runId, saved, failed, status, provider, metrics }.
@@ -48,9 +80,15 @@ const APPROX_COST = { aioverviews: 0.02, perplexity: 0.02, chatgpt: 0.025, gemin
  * @param {object} opts   { transport? ("local"|"browserless"), mode? ("live"|"mock"), engineKeys?, onProgress? }
  */
 export async function runGeoJob(run, opts = {}) {
+  let project = null;
+  try { project = await getGeoProject(run.geo_project_id); } catch {}
+  return withCostScope(geoRunScope(run, project), () => _runGeoJob(run, opts, project));
+}
+
+async function _runGeoJob(run, opts = {}, preloaded = null) {
   const runId = run.run_id;
   const projectId = run.geo_project_id;
-  const project = await getGeoProject(projectId);
+  const project = preloaded || await getGeoProject(projectId);
   if (!project) { await updateGeoRun(runId, { status: "failed", error: "project not found", completed_at: nowIso() }); return { ok: false, error: "project not found" }; }
 
   // APPROVED prompts only (#2 / item 2). The queue endpoint enforces approval; the worker
@@ -89,7 +127,7 @@ export async function runGeoJob(run, opts = {}) {
   const parsed = [];
   const perEngine = {};
   const allBlocked = [];
-  let saved = 0, failed = 0, cost = 0, stopped = false, readyCount = 0, providerLabel = "";
+  let saved = 0, failed = 0, stopped = false, readyCount = 0, providerLabel = "";
 
   await updateGeoRun(runId, { status: "running", started_at: run.started_at || nowIso(), execution_provider: "local-playwright" });
 
@@ -138,7 +176,6 @@ export async function runGeoJob(run, opts = {}) {
           await saveRunResult({ runId, projectId, result });
           parsed.push(result);
           saved++; perEngine[engine] = (perEngine[engine] || 0) + 1;
-          cost += APPROX_COST[engine] ?? 0.02;
           opts.onProgress?.({ saved, failed, engine });
         }
         for (const err of (scan.errors || [])) {
@@ -178,10 +215,13 @@ export async function runGeoJob(run, opts = {}) {
   }
 
   const status = stopped ? "partial" : (saved > 0 ? ((failed > 0 || allBlocked.length) ? "partial" : "completed") : "failed");
+  // Internal only: the sum of this run's ledger events (null when no priced event), never a per engine estimate.
+  const scope = geoRunScope(run, project);
+  const actualCost = await ledgerCostForRun(scope.pull_id, runId);
   await updateGeoRun(runId, {
     status, completed_at: nowIso(),
     completed_count: saved, failed_count: failed, valid_result_count: saved, error_count: failed,
-    per_engine_progress: perEngine, actual_cost_usd: Math.round(cost * 100) / 100,
+    per_engine_progress: perEngine, actual_cost_usd: actualCost,
     geo_score: metrics.overall.geo_score, overall_sov: metrics.overall.sov,
     blocked_engines: allBlocked.map((b) => ({ engine: b.engine, status: b.status, reason: b.reason })),
     stopped_by_user: stopped || run.stopped_by_user || false,

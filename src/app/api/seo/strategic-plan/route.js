@@ -17,6 +17,8 @@ import { claudeChatStream } from "@/lib/claude/client";
 import { fetchMozMetrics }  from "@/lib/seo/moz/client";
 import { runBusinessLogic } from "@/lib/seo/doctor-fizz-logic";
 import { runQaGate }        from "@/lib/seo/doctor-fizz-qa";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 // PSI scores arrive 0-1 OR 0-100 depending on source — normalise to 0-100 so the
 // narrative never renders a 0-1 value as "0/100" (it must match the report table).
@@ -303,7 +305,7 @@ Write in direct, expert, diagnostic tone. Use the real numbers from the data abo
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json();
     const {
@@ -418,7 +420,12 @@ export async function POST(request) {
       },
     });
   } catch (err) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(err)) return NextResponse.json({ ok: false, error: err.message, ai_paused: true }, { status: 503 });
     console.error("[strategic-plan] Error:", err);
     return NextResponse.json({ error: err?.message || "plan generation failed" }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

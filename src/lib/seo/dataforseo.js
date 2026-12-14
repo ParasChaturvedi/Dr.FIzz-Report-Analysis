@@ -3,6 +3,7 @@ import { fetchMozMetrics } from "./moz/client.js";
 import { loadLlmBacklinks } from "./geo/marketplace-source.js";
 import { getCached, putCached } from "../cache/mongo.js";
 import { logUsage } from "../cache/usage.js";
+import { dfsFetch } from "../cost/dfs.js"; // REF-06: real DataForSEO cost per task into the ledger
 
 const DATAFORSEO_LOGIN = process.env.DATAFORSEO_LOGIN;
 const DATAFORSEO_PASSWORD = process.env.DATAFORSEO_PASSWORD;
@@ -221,7 +222,7 @@ async function fetchSubtopicsForKeywords(keywords, auth) {
     const payload = [{ topic: kw, creativity_index: 0.7 }];
 
     try {
-      const res = await fetch(
+      const res = await dfsFetch(
         "https://api.dataforseo.com/v3/content_generation/generate_sub_topics/live",
         {
           method: "POST",
@@ -333,7 +334,7 @@ export async function fetchDataForSeo(targetInput, options = {}) {
       let seoRows = [];
 
       try {
-        const kwRes = await fetch(
+        const kwRes = await dfsFetch(
           "https://api.dataforseo.com/v3/dataforseo_labs/google/keywords_for_site/live",
           {
             method: "POST",
@@ -509,7 +510,7 @@ export async function fetchDataForSeo(targetInput, options = {}) {
     // ── DataForSEO backlinks (FALLBACK ONLY — runs when Moz is unavailable) ──
     if (!mozOk) {
     try {
-      const backlinksRes = await fetch(
+      const backlinksRes = await dfsFetch(
         "https://api.dataforseo.com/v3/backlinks/summary/live",
         {
           method: "POST",
@@ -558,7 +559,7 @@ export async function fetchDataForSeo(targetInput, options = {}) {
         },
       ];
 
-      const refRes = await fetch(
+      const refRes = await dfsFetch(
         "https://api.dataforseo.com/v3/backlinks/referring_domains/live",
         {
           method: "POST",
@@ -640,7 +641,7 @@ export async function fetchDataForSeo(targetInput, options = {}) {
     let seoRows = [];
 
     try {
-      const kwRes = await fetch(
+      const kwRes = await dfsFetch(
         "https://api.dataforseo.com/v3/dataforseo_labs/google/keywords_for_site/live",
         {
           method: "POST",
@@ -770,7 +771,7 @@ export async function fetchDataForSeo(targetInput, options = {}) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000); // 10s per kw
       try {
-        const serpRes = await fetch(
+        const serpRes = await dfsFetch(
           "https://api.dataforseo.com/v3/serp/google/organic/live/advanced",
           {
             method: "POST",
@@ -945,7 +946,7 @@ export async function crawlSiteUrlsWithDataForSEO(
     },
   ];
 
-  const taskRes = await fetch("https://api.dataforseo.com/v3/on_page/task_post", {
+  const taskRes = await dfsFetch("https://api.dataforseo.com/v3/on_page/task_post", {
     method: "POST",
     headers: {
       Authorization: `Basic ${auth}`,
@@ -979,7 +980,7 @@ export async function crawlSiteUrlsWithDataForSEO(
 
   for (let i = 0; i < 6; i++) {
     try {
-      const sumRes = await fetch(
+      const sumRes = await dfsFetch(
         `https://api.dataforseo.com/v3/on_page/summary/${id}`,
         {
           method: "GET",
@@ -1005,7 +1006,7 @@ export async function crawlSiteUrlsWithDataForSEO(
     },
   ];
 
-  const pagesRes = await fetch("https://api.dataforseo.com/v3/on_page/pages", {
+  const pagesRes = await dfsFetch("https://api.dataforseo.com/v3/on_page/pages", {
     method: "POST",
     headers: {
       Authorization: `Basic ${auth}`,
@@ -1076,7 +1077,7 @@ export async function fetchDomainRankOverview(domain, options = {}) {
       },
     ];
 
-    const res = await fetch(
+    const res = await dfsFetch(
       "https://api.dataforseo.com/v3/dataforseo_labs/google/domain_rank_overview/live",
       {
         method: "POST",
@@ -1138,7 +1139,7 @@ export async function fetchDataForSeoDomainRank(domain) {
   if (!target) return null;
   try {
     const auth = Buffer.from(`${login}:${password}`).toString("base64");
-    const res = await fetch("https://api.dataforseo.com/v3/backlinks/summary/live", {
+    const res = await dfsFetch("https://api.dataforseo.com/v3/backlinks/summary/live", {
       method: "POST",
       headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
       body: JSON.stringify([{ target, internal_list_limit: 1, include_subdomains: true, backlinks_status_type: "all" }]),
@@ -1176,7 +1177,7 @@ export async function fetchDataForSeoBacklinkStats(domain) {
   if (cached) return cached;
   try {
     const auth = Buffer.from(`${login}:${password}`).toString("base64");
-    const res = await fetch("https://api.dataforseo.com/v3/backlinks/summary/live", {
+    const res = await dfsFetch("https://api.dataforseo.com/v3/backlinks/summary/live", {
       method: "POST",
       headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
       body: JSON.stringify([{ target, internal_list_limit: 1, include_subdomains: true, backlinks_status_type: "all" }]),
@@ -1241,7 +1242,7 @@ export async function fetchCompetitorDomains(domain, options = {}) {
       },
     ];
 
-    const res = await fetch(
+    const res = await dfsFetch(
       "https://api.dataforseo.com/v3/dataforseo_labs/google/competitors_domain/live",
       {
         method: "POST",
@@ -1326,7 +1327,7 @@ export async function fetchRankedKeywords(domain, options = {}) {
       },
     ];
 
-    const res = await fetch(
+    const res = await dfsFetch(
       "https://api.dataforseo.com/v3/dataforseo_labs/google/ranked_keywords/live",
       {
         method: "POST",
@@ -1434,7 +1435,7 @@ export async function fetchOnPageAudit(domain, options = {}) {
       },
     ];
 
-    const taskRes = await fetch(
+    const taskRes = await dfsFetch(
       "https://api.dataforseo.com/v3/on_page/task_post",
       {
         method: "POST",
@@ -1467,7 +1468,7 @@ export async function fetchOnPageAudit(domain, options = {}) {
       await sleep(2000);
 
       try {
-        const sumRes = await fetch(
+        const sumRes = await dfsFetch(
           `https://api.dataforseo.com/v3/on_page/summary/${id}`,
           {
             method: "GET",

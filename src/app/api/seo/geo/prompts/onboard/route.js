@@ -13,6 +13,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { generateGeoPromptsForProject } from "@/lib/seo/geo/promptService";
 import { saveGeoPrompts, setPromptsStatus } from "@/lib/seo/geo/model/geoStore";
+import { reuseStoredSet } from "@/lib/seo/geo/promptReuse";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime = "nodejs";
 // prompt authoring runs the seo-geo-prompt-set-architect skill via Claude (large pinned bundle)
@@ -20,7 +22,7 @@ export const maxDuration = 300;
 
 const cleanDomain = (s) => String(s || "").trim().replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/.*$/, "").toLowerCase();
 
-export async function POST(req) {
+async function POST_handler(req) {
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
 
@@ -53,6 +55,9 @@ export async function POST(req) {
   const domain = cleanDomain(body.domain || body.source?.domain);
   if (!domain) return Response.json({ ok: false, error: "domain required" }, { status: 400 });
   try {
+    // REF-05 / D3: a refresh re-runs onboarding for the same website with the STORED prompt set (no Claude call).
+    const reused = await reuseStoredSet(domain);
+    if (reused) return Response.json(reused);
     const source = body.source && typeof body.source === "object" ? { ...body.source, domain } : { domain };
     const planMode = (Array.isArray(source.keywords) && source.keywords.length) ? "full" : "quick";
     const gen = await generateGeoPromptsForProject({
@@ -76,3 +81,6 @@ export async function POST(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

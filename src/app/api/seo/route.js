@@ -24,6 +24,8 @@ const DEBUG_CONTENT = String(process.env.DEBUG_CONTENT || "").trim() === "1";
 
 // ✅ Claude FAQs (replaced Perplexity)
 import { claudeChat } from "@/lib/claude/client";
+import { recordUnmetered } from "@/lib/cost/providers";
+import { withReportCost } from "@/lib/cost/reportScope";
 
 function hasClaudeKey() {
   return !!String(process.env.ANTHROPIC_API_KEY || "").trim();
@@ -465,6 +467,8 @@ async function fetchRapidApiBacklinkFallback(domain) {
         });
 
         const text = await res.text();
+        // REF-06: RapidAPI is a flat subscription with no cost per call: the call is recorded, cost unmetered.
+        await recordUnmetered({ provider: "rapidapi", part: "rapidapi_audit", endpoint: ep.path, units: { calls: 1, bytes: text.length }, ok: res.ok, http_status: res.status });
         let json = null;
         try {
           json = text ? JSON.parse(text) : null;
@@ -873,7 +877,7 @@ function isContentOnlyRequest(providers = []) {
   return list.every((p) => p === "content");
 }
 
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json().catch(() => ({}));
 
@@ -1648,3 +1652,6 @@ export async function POST(request) {
     );
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

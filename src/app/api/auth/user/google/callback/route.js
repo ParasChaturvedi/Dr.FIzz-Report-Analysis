@@ -53,10 +53,10 @@ export async function GET(req) {
       googleId: profile.id,
       avatar: profile.picture,
     });
-  } catch {
-    return fail("db_unavailable");
+  } catch (e) {
+    return fail(e?.code === "reserved" ? "account_reserved" : "db_unavailable");
   }
-
+  if (user?.disabled) return fail("account_disabled"); // disabled by an admin: no session
   let session;
   try {
     session = await createSession(user._id, {

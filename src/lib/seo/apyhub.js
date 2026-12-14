@@ -1,6 +1,7 @@
 // src/lib/seo/apyhub.js
 
 import { fetchHtml } from "@/lib/seo/extraction";
+import { recordUnits } from "@/lib/cost/providers";
 
 const APYHUB_API_KEY = process.env.APYHUB_API_KEY;
 
@@ -88,6 +89,9 @@ export async function extractPageText(url) {
 
   for (const endpoint of endpointsToTry) {
     const attempt = await postJson(endpoint, { url }, { headers });
+    // REF-06 (D8): ApyHub bills per call by plan; the call and the bytes are recorded, cost "unknown (rate not set)".
+    await recordUnits({ provider: "apyhub", part: "apyhub_extract", endpoint: endpoint.replace(/^https?:\/\/[^/]+\//, ""),
+      units: { calls: 1, bytes: (attempt.text || "").length }, ok: attempt.ok, http_status: attempt.status || null });
 
     if (attempt.ok) {
       const data = attempt.json ?? {};

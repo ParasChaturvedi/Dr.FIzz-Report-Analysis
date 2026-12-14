@@ -14,6 +14,7 @@
 // Docs: https://moz.com/products/api  (endpoints under https://lsapi.seomoz.com/v2)
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { recordUnits } from "../../cost/providers.js";
 import { getOrFetch } from "../../cache/mongo";
 
 const MOZ_BASE = "https://lsapi.seomoz.com/v2";
@@ -44,11 +45,18 @@ async function mozPost(path, body, timeoutMs = 15000) {
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
+    const part = path === "url_metrics" ? "moz_url_metrics" : path === "linking_root_domains" ? "moz_linking_domains" : `moz_${path}`;
     if (!res.ok) {
       const txt = await res.text().catch(() => "");
+      await recordUnits({ provider: "moz", part, endpoint: path, units: { rows: 0 }, ok: false, http_status: res.status, error: `moz_${res.status}` });
       throw new Error(`Moz ${path} ${res.status}: ${txt.slice(0, 180)}`);
     }
-    return await res.json();
+    const json = await res.json();
+    // REF-06 (D8): Moz reports no cost per call; rows consumed (1 per url_metrics target, rows returned for
+    // linking_root_domains) x the contract rate, "unknown (rate not set)" until the rate is set.
+    const rows = path === "url_metrics" ? (body?.targets || []).length : Array.isArray(json?.results) ? json.results.length : 0;
+    await recordUnits({ provider: "moz", part, endpoint: path, units: { rows, ...(body?.limit ? { limit: body.limit } : {}) }, http_status: res.status });
+    return json;
   } finally { clearTimeout(t); }
 }
 

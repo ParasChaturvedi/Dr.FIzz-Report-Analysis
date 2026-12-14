@@ -105,7 +105,8 @@ def test_analyze_pays_once_a_month_and_labels_the_cache(db, fake_site, monkeypat
         assert len(dfs_calls) == 1, "no DataForSEO call later in the month"
         assert len(claude_calls) == 1, "no Claude call later in the month"
         d = r["dataforseo"]
-        assert d["cached"] is True and d["fetched_at"] == T0 and d["cost_usd"] == 0
+        # REF-05/06: the $0 cost is admin only (result.internal), never in the client part of the result.
+        assert d["cached"] is True and d["fetched_at"] == T0 and "cost_usd" not in d and r["internal"]["dataforseo.cost_usd"] == 0
         assert "pulled 2027-03-02 (monthly)" in d["note"] and not DASH.search(d["note"])
         assert r["pages"] >= 4, "the free crawl still runs every week"
     assert col("ve_dfs_snapshots").count_documents({"site_id": SID}) == 1, "a cached pull adds no snapshot"

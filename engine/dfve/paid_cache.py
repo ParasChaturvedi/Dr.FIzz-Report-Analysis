@@ -13,7 +13,7 @@ Only "ok" and "empty" results are stored. A capped or failed call is never
 cached: it cost nothing, so a later job in the same month may try again.
 
 Claude spend is also written to ve_cost_ledger with provider "anthropic" (usage
-tokens x the model price below). It is not counted in the DataForSEO cap:
+tokens x the model price below) and, with its token counts, to ve_cost_events (cost_events.py, REF-06). It is not counted in the DataForSEO cap:
 budget.get_budget filters by provider. Every Claude call goes through claude_create
 (ENG-07): it holds an estimate against the site's monthly Claude limit and the
 global all-sites limit first, and refuses the call (budget.CapReached) when either
@@ -28,32 +28,29 @@ import logging
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from . import budget
+from . import budget, cost_events
 from .db import col
 
 log = logging.getLogger("dfve")
 COL = "ve_paid_cache"
 
-# USD per million tokens (Anthropic first-party list prices, claude-api skill model table cached 2026-11-03, checked
-# 2026-12-10). Opus 5.5: $4 / $20, 5 minute cache writes $5 (1.25x input), cache reads $0.20 (0.05x input).
-# Haiku 5.5 has two rate cards chosen by prompt length: $0.10 / $0.50 for prompts of LONG_PROMPT_TOKENS or fewer,
-# $0.50 / $2.50 above; cache writes 1.25x and cache reads 0.1x the input rate of the card that applies.
-# The engine only writes 5 minute cache entries (cache_control ephemeral, no ttl), so cache_write is the 5 minute rate.
-CLAUDE_PRICES = {
-    "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.20},
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01,
-                         "long": {"over_tokens": 100_000, "input": 0.50, "output": 2.50, "cache_write": 0.625, "cache_read": 0.05}},
-}
-# Server tools (CLAUDE-COST-SERVER-TOOLS), per the claude-api skill: web search is $10 per 1,000 searches on top of
-# tokens; web fetch is not metered (its fetched content is billed as input tokens only); code execution is free when
-# used with web search or web fetch. A server tool not listed here is priced at 0 with a warning.
-SERVER_TOOL_USD = {"web_search_requests": 0.01, "web_fetch_requests": 0.0, "code_execution_requests": 0.0}
+# USD per million tokens and per server tool request: the shared price table prices/anthropic.json (REF-06, read by
+# the app too, one table only). Opus 5.5: $4 / $20, 5 minute cache writes $5 (1.25x input), cache reads $0.20.
+# Haiku 5.5 has two rate cards chosen by prompt length ("long": above over_tokens). The engine only writes 5 minute
+# cache entries (cache_control ephemeral, no ttl), so cache_write is the 5 minute rate. Server tools: web search is
+# $10 per 1,000 searches on top of tokens; web fetch is not metered; code execution is free with web search or fetch.
+# A server tool not listed is priced at 0 with a warning.
+_CARD = cost_events.anthropic_card()
+CLAUDE_PRICES = _CARD["models"]
+SERVER_TOOL_USD = _CARD["server_tools_usd_per_request"]
 WEB_SEARCH_USD = SERVER_TOOL_USD["web_search_requests"]
 # Most searches a web_search tool with no max_uses is counted for in an estimate (the API sets no limit of its own).
 WEB_SEARCH_DEFAULT_MAX_USES = 10
-# Paid kinds a re-pull refresh fetches again (REF-01). Claude kinds (claude_copy, claude_copy_run, claude_prompt_set,
-# narrative) keep their monthly gate: a refresh never rewrites them.
+# Paid kinds a re-pull refresh fetches again (REF-01). Owner decision D3 (2026-12-11): a refresh re-pulls ALL paid
+# data, the suggested text included (COPY_REFRESH_KINDS, used by the analyze job around its copy step); only the
+# prompt set (claude_prompt_set) is reused, so the AI answers stay comparable.
 REFRESH_KINDS = frozenset({"dfs_keyword_ideas", "dfs_keyword_overview", "bing_serp"})
+COPY_REFRESH_KINDS = frozenset({"claude_copy", "claude_copy_run"})
 
 
 def _now() -> datetime:
@@ -130,9 +127,15 @@ def put(site_id: str, host: str, kind: str, input_hash: str, *, inputs=None, sta
     return doc
 
 
-def update_data(site_id: str, kind: str, input_hash: str, data, now: datetime | None = None) -> None:
-    col(COL).update_one({"site_id": site_id, "month_start": month_start(now), "kind": kind, "input_hash": input_hash},
-                        {"$set": {"data": data}})
+def update_data(site_id: str, kind: str, input_hash: str, data, now: datetime | None = None, add_cost_usd=None) -> None:
+    """Replace the stored data of this month's key; add_cost_usd (a later paid top-up call) is added to its cost_usd."""
+    q = {"site_id": site_id, "month_start": month_start(now), "kind": kind, "input_hash": input_hash}
+    if isinstance(add_cost_usd, (int, float)) and not isinstance(add_cost_usd, bool) and add_cost_usd:
+        # cost_usd may be null on the stored doc, where $inc would fail: add in a pipeline update.
+        col(COL).update_one(q, [{"$set": {"data": {"$literal": data},
+                                          "cost_usd": {"$add": [{"$ifNull": ["$cost_usd", 0]}, float(add_cost_usd)]}}}])
+        return
+    col(COL).update_one(q, {"$set": {"data": data}})
 
 
 def stamp(doc: dict | None) -> dict:
@@ -150,6 +153,7 @@ def get_or_fetch(site: dict, kind: str, inputs, fetch_fn, *, job_id=None, now: d
     h = key_hash(inputs)
     hit = get(site["site_id"], kind, h, now)
     if hit:
+        cost_events.mark_cached(cost_events.CACHE_PARTS.get(kind, kind), hit.get("fetched_at"))
         return hit.get("data"), {**stamp(hit), "status": hit.get("status")}
     status, data, cost = fetch_fn()
     if status in ("ok", "empty"):
@@ -244,16 +248,19 @@ def claude_usd(model: str, usage) -> float | None:
 
 
 def record_claude(msg, model: str, kind: str) -> None:
-    """Write one Claude call to ve_cost_ledger (provider anthropic) for the current site context.
-    Never raises: accounting must not stop the job."""
+    """Write one Claude call to the ledgers: ve_cost_ledger (provider anthropic, the caps read it) for the current
+    site context, and ve_cost_events (REF-06) with its token usage and message id. A call made with no site context
+    (a script, or a thread that lost the context) is still written: to the caps ledger with no host, so it counts
+    against the global Claude limit, and as an event of a "system" pull. Never raises."""
     _CALLS[0] += 1
     try:
-        c = _ctx.get()
-        if not c:
-            return
-        usd = claude_usd(model, getattr(msg, "usage", None))
+        c = _ctx.get() or {}
+        usage = getattr(msg, "usage", None)
+        usd = claude_usd(model, usage)
         if usd:
-            budget.record(c["host"], c["site_id"], usd, f"{model}:{kind}", c.get("job_id"), provider="anthropic")
+            budget.record(c.get("host") or "", c.get("site_id"), usd, f"{model}:{kind}", c.get("job_id"), provider="anthropic")
+        cost_events.record_claude(msg, model, kind, usd=usd if model in CLAUDE_PRICES else None,
+                                  host=c.get("host"), site_id=c.get("site_id"))
     except Exception as e:  # noqa: BLE001
         log.warning("claude cost not recorded: %s", type(e).__name__)
 

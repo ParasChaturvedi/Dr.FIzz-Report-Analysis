@@ -10,12 +10,14 @@
 //   { action: "unlink_site", site_id }                    → account link removed
 //   { action: "dismiss_renewal", id }
 //   { action: "set_cap", host, cost_cap_usd }             → DataForSEO monthly cap for a website
-// Key admin only (PLUGIN_KEY_ADMINS).
+// Key admin only (PLUGIN_KEY_ADMINS). Every change is written to the activity log (admin console > Activity).
 import { NextResponse } from "next/server";
 import { DURATION_UNITS, MAX_KEY_WEBSITES, bareHost, createApiKey, extendApiKey, keyHosts, keyState, keysCol, publicKey, requireKeyAdmin } from "@/lib/plugin/apiKeys";
 import { hostOf, normalizeSiteUrl, publicSite, revokeSites, sitesCol } from "@/lib/plugin/sites";
 import { renewalsCol } from "@/lib/plugin/access";
 import { getBudgets, setCap } from "@/lib/plugin/budget";
+import { logActivity } from "@/lib/auth/users";
+import { sameOrigin } from "@/lib/auth/adminUsers";
 
 const escapeRe = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const hostQuery = (h) => ({ $regex: `^(www\\.)?${escapeRe(bareHost(h))}$`, $options: "i" });
@@ -97,9 +99,13 @@ export async function GET(req) {
 }
 
 export async function POST(req) {
+  if (!sameOrigin(req)) return NextResponse.json({ error: "This change must come from the DoctorFizz admin console." }, { status: 403 });
   const a = await requireKeyAdmin(req);
   if (a.error) return json({ error: a.error }, a.status);
   const body = await req.json().catch(() => ({}));
+  // Audit trail: who changed which key, also after the key itself is deleted.
+  const log = (detail) => logActivity({ userId: a.user._id, email: a.user.email, type: "admin", detail: `plugin_key_${body.action}: ${detail}`.slice(0, 300), path: "/admin/plugin-keys", ua: req.headers.get("user-agent") });
+  const keyName = async (id) => { const k = await (await keysCol()).findOne({ key_id: String(id) }, { projection: { client_name: 1, prefix: 1 } }); return k ? `${k.client_name || "key"} (${k.prefix})` : String(id); };
 
   if (body.action === "create") {
     const clientName = String(body.client_name || "").trim();
@@ -115,6 +121,7 @@ export async function POST(req) {
         clientName, clientEmail: body.client_email, websites,
         amount: body.amount, unit: body.unit, createdBy: a.user.email,
       });
+      await log(`${record.client_name || clientName} (${record.prefix}) for ${websites.map((w) => bareHost(w.host)).join(", ")}, ${body.amount} ${body.unit}`);
       return json({ ok: true, key, record });
     } catch (e) {
       return json({ error: e.message || "Could not create the key." }, 400);
@@ -132,6 +139,7 @@ export async function POST(req) {
       if (!expires) return json({ error: "Key not found or revoked." }, 404);
       const rc = await renewalsCol();
       if (rc) await rc.updateMany({ key_id: String(body.key_id), status: "open" }, { $set: { status: "done", done_at: new Date(), done_by: a.user.email } });
+      await log(`${await keyName(body.key_id)} extended by ${body.amount} ${body.unit}, until ${new Date(expires).toISOString().slice(0, 10)}`);
       return json({ ok: true, expires_at: expires });
     } catch (e) {
       return json({ error: e.message || "Could not extend the key." }, 400);
@@ -146,12 +154,15 @@ export async function POST(req) {
     );
     if (!r.matchedCount) return json({ error: "Key not found or already revoked." }, 404);
     const sites = await closeSites({ key_id: String(body.key_id) }, "admin");
+    await log(`${await keyName(body.key_id)} revoked, ${sites} website(s) disconnected`);
     return json({ ok: true, sites_disconnected: sites });
   }
 
   if (body.action === "disconnect_site" && body.site_id) {
     const n = await revokeSites({ site_id: String(body.site_id) }, "admin");
     if (!n) return json({ error: "Site not found or already disconnected." }, 404);
+    const site = await (await sitesCol()).findOne({ site_id: String(body.site_id) }, { projection: { host: 1 } });
+    await log(`${site?.host || body.site_id} disconnected`);
     return json({ ok: true });
   }
 
@@ -201,11 +212,13 @@ export async function POST(req) {
       const rc = await renewalsCol();
       if (rc) await rc.updateMany({ key_id: doc.key_id, status: "open" }, { $set: { status: "done", done_at: new Date(), done_by: a.user.email } });
     }
+    await log(`${set.client_name || doc.client_name || "key"} (${doc.prefix}): ${Object.keys(set).filter((k) => !["updated_at", "updated_by", "website", "host"].includes(k)).join(", ")} changed${removed.length ? `, removed ${removed.join(", ")}` : ""}${disconnected ? `, ${disconnected} website(s) disconnected` : ""}`);
     return json({ ok: true, removed, sites_disconnected: disconnected });
   }
 
   if (body.action === "set_cap") {
     const r = await setCap(String(body.host || ""), body.cost_cap_usd, a.user.email);
+    if (r.ok) await log(`${String(body.host || "")} monthly DataForSEO limit set to ${body.cost_cap_usd} USD`);
     return r.ok ? json({ ok: true }) : json({ error: r.error }, 400);
   }
 
@@ -213,11 +226,13 @@ export async function POST(req) {
   if (body.action === "delete" && body.key_id) {
     const kc = await keysCol();
     const id = String(body.key_id);
+    const name = await keyName(id);
     const n = await closeSites({ key_id: id }, "admin");
     const r = await kc.deleteOne({ key_id: id });
     if (!r.deletedCount) return json({ error: "Key not found." }, 404);
     const rc = await renewalsCol();
     if (rc) await rc.updateMany({ key_id: id, status: "open" }, { $set: { status: "closed", done_at: new Date(), done_by: a.user.email } });
+    await log(`${name} deleted, ${n} website(s) disconnected`);
     return json({ ok: true, sites_disconnected: n });
   }
 
@@ -228,6 +243,8 @@ export async function POST(req) {
       { $unset: { linked_user_id: "", linked_email: "", linked_at: "" }, $set: { unlinked_at: new Date(), unlinked_by: a.user.email } }
     );
     if (!r.matchedCount) return json({ error: "Site not found." }, 404);
+    const site = await sc.findOne({ site_id: String(body.site_id) }, { projection: { host: 1 } });
+    await log(`${site?.host || body.site_id} unlinked from its account`);
     return json({ ok: true });
   }
 
@@ -236,6 +253,7 @@ export async function POST(req) {
     const { ObjectId } = await import("mongodb");
     let oid; try { oid = new ObjectId(String(body.id)); } catch { return json({ error: "Bad request." }, 400); }
     await rc.updateOne({ _id: oid }, { $set: { status: "dismissed", done_at: new Date(), done_by: a.user.email } });
+    await log(`renewal request ${String(body.id)} dismissed`);
     return json({ ok: true });
   }
 

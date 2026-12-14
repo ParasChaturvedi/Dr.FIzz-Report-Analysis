@@ -1,13 +1,21 @@
 // /api/admin/console  (DoctorFizz admin only)
-// GET  ?section=overview|users|user|sites|activity [&id=&q=&type=&days=&limit=&before=]
-// POST { op, ... }   create / update / delete:
-//   user_create { email, name?, role?, credits? }   account with no password: they sign in with Google or reset the password
+// GET  ?section=overview|users|user|sites|activity|reports [&id=&q=&type=&days=&limit=&before=]
+// POST { op, ... }   create / update / delete (owner requirement 2026-12-10: full CRUD for admins):
+//   user_create { email, name?, role?, credits? }   account with no password: Google sign in, or a set password link (user_password_link)
 //   user_update { id, name?, role?, credits?, disabled? }
-//   user_delete { id }                               removes the account and its sessions, unlinks its websites (activity kept)
-//   site_link   { site_id, email }                   links the website to that account
+//   user_email  { id, email, notify? }               change the login email (references follow, other sessions end)
+//   user_password_link { id, notify? }               one-time link to set a password, 24 hours
+//   user_sessions_end  { id }                        sign the account out everywhere
+//   user_delete { id, reassign_email?, dry_run? }    removes the account and its sessions; its websites move to
+//                                                    reassign_email or stay unlinked (activity kept)
+//   site_link   { site_id, email }                   links the website to that account (plugin access rules apply)
 //   site_unlink { site_id }
 //   site_disconnect { site_id }                      stops the plugin connection (data kept; the site can connect again)
+//   site_delete { site_id, dry_run? }                deletes a disconnected website record (history kept and counted)
+//   report_delete { id }                             deletes a saved SEO report
 //   activity_delete { ids: [] } | { before: ISO date }
+// Guards (src/lib/auth/adminUsers.js): rank (only a key admin changes a key admin), no self delete, disable or
+// demote, the last admin stays, only a key admin grants or removes key admin.
 // Every change is itself written to the activity log.
 import { NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
@@ -16,6 +24,14 @@ import { DEFAULT_CREDITS, logActivity, norm, publicUser } from "@/lib/auth/users
 import { isKeyAdmin, keysCol, keyState } from "@/lib/plugin/apiKeys";
 import { getCollection } from "@/lib/cache/mongo";
 import { getBudgets } from "@/lib/plugin/budget";
+import { revokeSites } from "@/lib/plugin/sites";
+import { mailConfigured } from "@/lib/auth/mailer";
+import { costPerUser } from "@/lib/cost/adminLedger";
+import { DEFAULT_CADENCE, isCadence } from "@/lib/refresh/allowance";
+import {
+  changeUserEmail, createPasswordLink, deleteReport, deleteSite, deleteUser, endSessions, guardTarget,
+  adminEmailProblem, keyAdminAddress, keyAdminByServer, linkRuleProblem, listReports, rankOf, roleKey, sameOrigin, signInFacts,
+} from "@/lib/auth/adminUsers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -30,10 +46,15 @@ async function admin(req) {
   if (!found) return { error: json({ error: "Please log in first." }, 401) };
   const u = found.user;
   if ((u.role || "user") !== "admin" && !isKeyAdmin(u)) return { error: json({ error: "Admins only." }, 403) };
-  return { user: u };
+  return { user: u, sid };
 }
+const origin = (req) => String(process.env.APP_URL || "").trim().replace(/\/$/, "") || new URL(req.url).origin;
+const out = (r) => (r.ok ? json(r) : json({ error: r.error }, r.status || 400));
 
 const userIdQuery = (id) => { const o = oid(id); return o ? { _id: o } : { _id: String(id) }; };
+// REF-05: the user's refresh permission (admin only, never in publicUser). REF-06: real spend from the cost ledger.
+const permOf = (u) => ({ cadence: isCadence(u.refresh_permission?.cadence) ? u.refresh_permission.cadence : DEFAULT_CADENCE,
+  set: isCadence(u.refresh_permission?.cadence), set_by: u.refresh_permission?.set_by || null, set_at: u.refresh_permission?.set_at || null });
 
 async function siteRows(filter = {}) {
   const sites = await (await getCollection("plugin_sites")).find(filter).sort({ created_at: -1 }).limit(2000).toArray();
@@ -133,25 +154,44 @@ export async function GET(req) {
     const users = await uc.find(filter, { projection: { passwordHash: 0, passwordSalt: 0 } }).sort({ createdAt: -1 }).limit(1000).toArray();
     const counts = Object.fromEntries((await ac.aggregate([{ $group: { _id: "$userId", n: { $sum: 1 }, last: { $max: "$at" } } }]).toArray()).map((r) => [String(r._id), r]));
     const sites = await (await getCollection("plugin_sites")).find({ linked_user_id: { $ne: null } }, { projection: { linked_user_id: 1, host: 1 } }).toArray();
-    return json({ ok: true, me: String(a.user._id), users: users.map((u) => ({
-      ...publicUser(u), key_admin: isKeyAdmin(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled, created_by: u.created_by || null,
+    const costs = await costPerUser(users.map((u) => String(u._id))).catch(() => ({}));
+    return json({ ok: true, me: String(a.user._id), me_key_admin: isKeyAdmin(a.user), users: users.map((u) => ({
+      refresh_permission: permOf(u), cost: costs[String(u._id)] || { month_usd: 0, all_usd: 0, month_unknown: 0, all_unknown: 0, pulls: 0 },
+      ...publicUser(u), key_admin: rankOf(u) === 2, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled, created_by: u.created_by || null,
       events: counts[String(u._id)]?.n || 0, last_active: counts[String(u._id)]?.last || null,
       sites: sites.filter((s) => s.linked_user_id === String(u._id)).map((s) => s.host),
     })) });
   }
 
   if (section === "user") {
-    const u = await uc.findOne(userIdQuery(sp.get("id")), { projection: { passwordHash: 0, passwordSalt: 0 } });
-    if (!u) return json({ error: "User not found." }, 404);
+    const full = await uc.findOne(userIdQuery(sp.get("id")), { projection: { passwordSalt: 0 } });
+    if (!full) return json({ error: "User not found." }, 404);
+    const facts = signInFacts(full); // only whether a password exists, never the hash
+    const { passwordHash: _h, ...u } = full;
     const [activity, sessions, sites] = await Promise.all([
       ac.find({ userId: String(u._id) }).sort({ at: -1 }).limit(500).toArray(),
       (await sessionsCol())?.find({ userId: { $in: [String(u._id), u._id] } }, { projection: { _id: 0, createdAt: 1, expiresAt: 1, ua: 1, ip: 1, lastSeenAt: 1 } }).sort({ createdAt: -1 }).limit(20).toArray() ?? [],
       siteRows({ linked_user_id: String(u._id) }),
     ]);
-    return json({ ok: true, is_me: String(u._id) === String(a.user._id), user: { ...publicUser(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled }, activity: activity.map(act), sessions, sites });
+    return json({
+      ok: true, is_me: String(u._id) === String(a.user._id),
+      user: { ...publicUser(u), createdAt: u.createdAt, lastLoginAt: u.lastLoginAt, disabled: !!u.disabled, sign_in: facts,
+        refresh_permission: permOf(u), cost: (await costPerUser([String(u._id)]).catch(() => ({})))[String(u._id)] || { month_usd: 0, all_usd: 0, month_unknown: 0, all_unknown: 0, pulls: 0 },
+        email_changed_at: u.email_changed_at || null, previous_emails: (u.previous_emails || []).slice(-5) },
+      // What the signed in admin may do here (the server checks again on every change).
+      can: { manage: rankOf(u) <= rankOf(a.user), key_admin: isKeyAdmin(a.user) },
+      mail_configured: mailConfigured(),
+      activity: activity.map(act), sessions, sites,
+    });
   }
 
   if (section === "sites") return json({ ok: true, sites: await siteRows() });
+
+  if (section === "reports") {
+    const reports = await listReports(sp.get("q") || "").catch(() => null);
+    if (!reports) return json({ error: "Reports could not be read. Try again in a minute." }, 503);
+    return json({ ok: true, reports });
+  }
 
   if (section === "activity") {
     const f = {};
@@ -171,6 +211,7 @@ export async function GET(req) {
 const act = (x) => ({ id: String(x._id), userId: x.userId, email: x.email, type: x.type, detail: x.detail, path: x.path, ua: x.ua || null, ip: x.ip || null, at: x.at });
 
 export async function POST(req) {
+  if (!sameOrigin(req)) return json({ error: "This change must come from the DoctorFizz admin console." }, 403);
   const a = await admin(req);
   if (a.error) return a.error;
   const me = a.user;
@@ -178,20 +219,30 @@ export async function POST(req) {
   const op = String(body.op || "");
   const uc = await usersCol();
   const sc = await getCollection("plugin_sites");
+  if (!uc || !sc) return json({ error: "Database unavailable." }, 503);
   const log = (detail) => logActivity({ userId: me._id, email: me.email, type: "admin", detail: `${op}: ${detail}`.slice(0, 300), path: "/admin", ua: req.headers.get("user-agent") });
+
+  const ua = req.headers.get("user-agent");
 
   if (op === "user_create") {
     const email = norm(body.email);
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json({ error: "Enter a valid email." }, 400);
-    if (await uc.findOne({ email })) return json({ error: "An account with this email already exists." }, 409);
+    if (adminEmailProblem(email)) return json({ error: adminEmailProblem(email) }, 400);
+    // An address in PLUGIN_KEY_ADMINS makes the new account a key admin: only a key admin may create it.
+    if (keyAdminAddress(email) && !isKeyAdmin(me)) return json({ error: "This address is a key admin address in the server settings. Only a key admin can create it." }, 403);
+    if (await uc.findOne({ email: { $regex: `^${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } })) return json({ error: "An account with this email already exists." }, 409);
     const wantKeyAdmin = body.role === "key_admin";
     if (wantKeyAdmin && !isKeyAdmin(me)) return json({ error: "Only a key admin can appoint another key admin." }, 403);
     const role = body.role === "admin" || wantKeyAdmin ? "admin" : "user";
-    const credits = Number.isFinite(Number(body.credits)) ? Math.max(0, Math.floor(Number(body.credits))) : DEFAULT_CREDITS;
+    const blank = body.credits == null || String(body.credits).trim() === ""; // empty field = the default, not 0
+    const credits = !blank && Number.isFinite(Number(body.credits)) ? Math.max(0, Math.floor(Number(body.credits))) : DEFAULT_CREDITS;
     const now = new Date();
     const doc = { email, name: String(body.name || "").trim().slice(0, 80) || email.split("@")[0], passwordSalt: null, passwordHash: null, provider: "admin",
       googleId: null, avatar: null, role, plugin_key_admin: wantKeyAdmin, credits, newsletter: false, createdAt: now, updatedAt: now, lastLoginAt: null, created_by: norm(me.email) };
-    const r = await uc.insertOne(doc);
+    let r;
+    try { r = await uc.insertOne(doc); } catch (e) {
+      if (String(e?.code) === "11000") return json({ error: "An account with this email already exists." }, 409);
+      throw e;
+    }
     await log(`${email} (${wantKeyAdmin ? "key admin" : role}, ${credits} credits)`);
     return json({ ok: true, id: String(r.insertedId) });
   }
@@ -200,48 +251,55 @@ export async function POST(req) {
     const q = userIdQuery(body.id);
     const u = await uc.findOne(q);
     if (!u) return json({ error: "User not found." }, 404);
+    const self = String(u._id) === String(me._id);
     const set = { updatedAt: new Date() };
     const changes = [];
-    if (body.name != null) { set.name = String(body.name).trim().slice(0, 80) || u.name; changes.push(`name ${set.name}`); }
+    const deny = async (action) => guardTarget(me, u, action);
+    if (body.name != null) {
+      const name = String(body.name).trim().slice(0, 80) || u.name;
+      if (name !== u.name) { set.name = name; changes.push(`name ${name}`); }
+    }
     if (body.role === "user" || body.role === "admin" || body.role === "key_admin") {
-      const self = String(u._id) === String(me._id);
-      const wantKeyAdmin = body.role === "key_admin";
-      if (self && body.role === "user") return json({ error: "You cannot remove your own admin role." }, 400);
-      // Key admin = admin who can also create, extend and revoke plugin API keys.
-      // Only an existing key admin may grant or take it away.
-      if (wantKeyAdmin !== (u.plugin_key_admin === true)) {
-        if (!isKeyAdmin(me)) return json({ error: "Only a key admin can appoint or remove a key admin." }, 403);
-        if (self && !wantKeyAdmin) return json({ error: "You cannot remove your own key admin access." }, 400);
+      const cur = roleKey(u);
+      if (body.role !== cur) {
+        const wantKeyAdmin = body.role === "key_admin";
+        // Key admin = admin who can also create, extend and revoke plugin API keys.
+        // Only an existing key admin may grant or take it away.
+        if ((wantKeyAdmin || cur === "key_admin") && !isKeyAdmin(me)) return json({ error: "Only a key admin can appoint or remove a key admin." }, 403);
+        if (self && cur === "key_admin") return json({ error: "You cannot remove your own key admin access." }, 400);
+        if (cur === "key_admin" && keyAdminByServer(u)) return json({ error: "This account is a key admin through the server settings (PLUGIN_KEY_ADMINS). Change it there." }, 400);
+        const g = await deny(body.role === "user" ? "demote" : "edit");
+        if (g) return json({ error: g }, 403);
+        set.role = wantKeyAdmin ? "admin" : body.role;
         set.plugin_key_admin = wantKeyAdmin;
+        changes.push(`role ${wantKeyAdmin ? "key admin" : body.role} (was ${cur.replace("_", " ")})`);
       }
-      set.role = wantKeyAdmin ? "admin" : body.role; changes.push(`role ${wantKeyAdmin ? "key admin" : body.role}`);
     }
-    if (body.credits != null) {
+    if (body.credits != null && body.credits !== "") {
       if (!Number.isFinite(Number(body.credits))) return json({ error: "Credits must be a number." }, 400);
-      set.credits = Math.max(0, Math.floor(Number(body.credits))); changes.push(`credits ${set.credits}`);
+      const credits = Math.max(0, Math.floor(Number(body.credits)));
+      if (credits !== u.credits) { set.credits = credits; changes.push(`credits ${credits}`); }
     }
-    if (body.disabled != null) {
-      if (String(u._id) === String(me._id)) return json({ error: "You cannot disable your own account." }, 400);
+    if (body.disabled != null && !!body.disabled !== !!u.disabled) {
+      const g = await deny(body.disabled ? "disable" : "edit");
+      if (g) return json({ error: g }, self ? 400 : 403);
       set.disabled = !!body.disabled; changes.push(body.disabled ? "disabled" : "enabled");
-      if (body.disabled) await (await sessionsCol())?.deleteMany({ userId: { $in: [String(u._id), u._id] } });
     }
     if (changes.length === 0) return json({ error: "Nothing to change." }, 400);
+    const g = await deny("edit");
+    if (g) return json({ error: g }, 403);
     await uc.updateOne(q, { $set: set });
+    if (set.disabled) await (await sessionsCol())?.deleteMany({ userId: { $in: [String(u._id), u._id] } });
     await log(`${u.email}: ${changes.join(", ")}`);
     return json({ ok: true });
   }
 
-  if (op === "user_delete") {
-    const q = userIdQuery(body.id);
-    const u = await uc.findOne(q);
-    if (!u) return json({ error: "User not found." }, 404);
-    if (String(u._id) === String(me._id)) return json({ error: "You cannot delete your own account." }, 400);
-    await (await sessionsCol())?.deleteMany({ userId: { $in: [String(u._id), u._id] } });
-    const un = await sc.updateMany({ linked_user_id: String(u._id) }, { $unset: { linked_user_id: "", linked_email: "", linked_at: "" }, $set: { unlinked_at: new Date(), unlinked_by: norm(me.email) } });
-    await uc.deleteOne(q);
-    await log(`${u.email} deleted, ${un.modifiedCount} website(s) unlinked`);
-    return json({ ok: true, unlinked: un.modifiedCount });
-  }
+  if (op === "user_email") return out(await changeUserEmail({ me, meSessionId: a.sid, id: body.id, email: body.email, notify: !!body.notify, ua }));
+  if (op === "user_password_link") return out(await createPasswordLink({ me, id: body.id, origin: origin(req), notify: !!body.notify, ua }));
+  if (op === "user_sessions_end") return out(await endSessions({ me, meSessionId: a.sid, id: body.id, ua }));
+  if (op === "user_delete") return out(await deleteUser({ me, id: body.id, reassignEmail: body.reassign_email || "", dryRun: !!body.dry_run, ua }));
+  if (op === "site_delete") return out(await deleteSite({ me, siteId: body.site_id, dryRun: !!body.dry_run, ua }));
+  if (op === "report_delete") return out(await deleteReport({ me, id: body.id, ua }));
 
   if (op === "site_link" || op === "site_unlink" || op === "site_disconnect") {
     const site = await sc.findOne({ site_id: String(body.site_id || "") });
@@ -249,6 +307,10 @@ export async function POST(req) {
     if (op === "site_link") {
       const u = await uc.findOne({ email: norm(body.email) });
       if (!u) return json({ error: "No account with that email. Create the user first." }, 404);
+      if (u.disabled) return json({ error: `${u.email} is disabled. Enable it first.` }, 400);
+      if (site.linked_user_id === String(u._id)) return json({ error: `${site.host} is already linked to ${u.email}.` }, 400);
+      const p = await linkRuleProblem(u, [site]);
+      if (p) return json({ error: p }, 409);
       await sc.updateOne({ _id: site._id }, { $set: { linked_user_id: String(u._id), linked_email: norm(u.email), linked_at: new Date(), linked_by: norm(me.email) } });
       await log(`${site.host} linked to ${u.email}${site.linked_email ? ` (was ${site.linked_email})` : ""}`);
       return json({ ok: true });
@@ -258,7 +320,11 @@ export async function POST(req) {
       await log(`${site.host} unlinked from ${site.linked_email || "nobody"}`);
       return json({ ok: true });
     }
-    await sc.updateOne({ _id: site._id }, { $set: { status: "disconnected", disconnected_at: new Date(), disconnected_by: `admin:${norm(me.email)}` } });
+    // Same meaning as "Disconnect" in the Plugin API keys panel: revoked, signing secret removed. The plugin
+    // connects again with a valid key; the website's data stays.
+    if (site.status !== "connected") return json({ error: `${site.host} is not connected.` }, 400);
+    await revokeSites({ site_id: site.site_id }, "admin");
+    await sc.updateOne({ _id: site._id }, { $set: { disconnected_at: new Date(), disconnected_by: `admin:${norm(me.email)}` } });
     await log(`${site.host} plugin connection stopped`);
     return json({ ok: true });
   }

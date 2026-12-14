@@ -43,6 +43,8 @@ const CLAUDE_PRICES = {
   "claude-haiku-4-5":  [1, 5],
 };
 
+// DEPRECATED for cost reporting (REF-06): ignores cache tokens and web search, and prices unknown models as Sonnet.
+// The real ledger is ve_cost_events (src/lib/cost/*). Kept only for the legacy usage_log estimates view.
 export function claudeCostUSD(model, inTok = 0, outTok = 0) {
   const [pi, po] = CLAUDE_PRICES[model] || CLAUDE_PRICES["claude-sonnet-4-6"];
   return (Number(inTok) * pi + Number(outTok) * po) / 1e6;

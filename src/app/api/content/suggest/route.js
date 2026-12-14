@@ -13,6 +13,7 @@ import { getSiteProfile, getKeywordsFromProfile } from "@/lib/claude/pipeline";
 import { claudeChat } from "@/lib/claude/client";
 import { normalizeHost } from "@/lib/perplexity/utils";
 
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
 export const runtime = "nodejs";
 export const maxDuration = 120;
 
@@ -134,6 +135,8 @@ TASK: Propose exactly ${count} blog topic ideas. Return STRICT JSON:
       },
     });
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     return NextResponse.json({ ok: false, error: e?.message || "Suggestion failed" }, { status: 500 });
   }
 }

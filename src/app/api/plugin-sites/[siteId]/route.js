@@ -9,6 +9,7 @@ import { getVisibleSite, renewalsCol, sessionUser, siteLiveness } from "@/lib/pl
 import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { buildDashboard } from "@/lib/plugin/dashboard";
 import { refreshState } from "@/lib/plugin/refreshPolicy";
+import { clientDashboard } from "@/lib/cost/clientSafe";
 import { PENDING, isOtherSite, verificationInfo } from "@/lib/plugin/siteVerify";
 
 export const runtime = "nodejs";
@@ -52,6 +53,7 @@ export async function GET(req, { params }) {
     // Refresh allowance and window for this person; costs and history only for the admin.
     refreshState(found.site, admin).catch(() => null),
   ]);
-  const data = admin ? { ...rest, limits, refresh } : { ...rest, refresh }; // cost figures are for the DoctorFizz admin only
+  // Cost figures, estimates and the refresh cadence are for the DoctorFizz admin only (REF-05/06).
+  const data = admin ? { ...rest, limits, refresh } : clientDashboard({ ...rest, refresh });
   return NextResponse.json({ data: { ...data, status: found.site.status, ...lv, key_state: state } }, { headers: noStore });
 }

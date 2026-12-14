@@ -1,11 +1,11 @@
 """The only way the engine calls DataForSEO. Every call checks this website's
 monthly limit first and writes the real charge (the response's own `cost`) to
-ve_cost_ledger afterwards. Credentials stay on the VPS."""
+ve_cost_ledger (caps) and ve_cost_events (REF-06 ledger, with the task id) afterwards. Credentials stay on the VPS."""
 from __future__ import annotations
 
 import httpx
 
-from . import budget, config
+from . import budget, config, cost_events
 
 API = "https://api.dataforseo.com/v3"
 
@@ -18,20 +18,56 @@ def configured() -> bool:
     return bool(config.DATAFORSEO_LOGIN and config.DATAFORSEO_PASSWORD)
 
 
-def post(endpoint: str, task: dict, *, host: str, site_id: str, job_id, estimate: float) -> dict:
+def _units(task: dict) -> dict:
+    """What one task asked for (kept on the cost event so a charge can be explained)."""
+    u = {"tasks": 1}
+    if isinstance(task.get("keywords"), list):
+        u["keywords"] = len(task["keywords"])
+    for k in ("limit", "depth"):
+        if isinstance(task.get(k), int):
+            u[k] = task[k]
+    if isinstance(task.get("target"), (str, list)):
+        u["targets"] = len(task["target"]) if isinstance(task["target"], list) else 1
+    if task.get("keyword"):
+        u["keywords"] = 1
+    return u
+
+
+def post(endpoint: str, task: dict, *, host: str, site_id: str, job_id, estimate: float, part: str | None = None,
+         units: dict | None = None) -> dict:
+    """One task, one POST. The real charge (the task's own cost, else the response's) goes to ve_cost_ledger for the
+    caps and to ve_cost_events (REF-06) with the DataForSEO task id and the units asked for. A call with no JSON
+    answer is still recorded, with an unknown cost (never a guessed one)."""
     if not configured():
         raise DfsError("DataForSEO credentials are not set on the engine.")
     budget.reserve(host, estimate)  # the monthly check, counting calls still in flight
+    part = part or cost_events.dfs_part(endpoint)
+    u = {**_units(task), **(units or {})}
     try:
         try:
             r = httpx.post(f"{API}/{endpoint}", json=[task], auth=(config.DATAFORSEO_LOGIN, config.DATAFORSEO_PASSWORD), timeout=120)
         except httpx.HTTPError as e:
+            cost_events.record_event(part=part, provider="dataforseo", endpoint=endpoint, units=u, real_cost_usd=None,
+                                     cost_source="unmetered", ok=False, error=f"no_answer:{type(e).__name__}", host=host, site_id=site_id)
             raise DfsError(f"DataForSEO did not answer ({type(e).__name__}).") from e
         try:
             data = r.json()
         except ValueError as e:
+            cost_events.record_event(part=part, provider="dataforseo", endpoint=endpoint, units=u, real_cost_usd=None,
+                                     cost_source="unmetered", ok=False, http_status=r.status_code, error="no_json",
+                                     host=host, site_id=site_id)
             raise DfsError(f"DataForSEO returned HTTP {r.status_code} with no JSON.") from e
         budget.record(host, site_id, float(data.get("cost") or 0), endpoint, job_id)
+        t0 = (data.get("tasks") or [{}])[0] or {}
+        cost = t0.get("cost") if isinstance(t0.get("cost"), (int, float)) else data.get("cost")
+        ok = r.status_code == 200 and data.get("status_code") == 20000 and t0.get("status_code") == 20000
+        if isinstance(t0.get("result_count"), int):
+            u["items_returned"] = t0["result_count"]
+        cost_events.record_event(part=part, provider="dataforseo", endpoint=endpoint, units=u,
+                                 provider_request_id=t0.get("id"), real_cost_usd=cost,
+                                 cost_source="provider_reported" if isinstance(cost, (int, float)) else "unmetered",
+                                 ok=ok, http_status=r.status_code,
+                                 error=None if ok else f"{t0.get('status_code') or data.get('status_code')}", host=host, site_id=site_id)
     finally:
         budget.release(host, estimate)
     if r.status_code != 200 or data.get("status_code") != 20000:

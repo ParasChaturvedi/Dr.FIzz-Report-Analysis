@@ -10,6 +10,7 @@ import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { buildDashboard } from "@/lib/plugin/dashboard";
 import { buildReportPdf } from "@/lib/plugin/reportPdf";
 import { logActivity } from "@/lib/auth/users";
+import { clientDashboard } from "@/lib/cost/clientSafe";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,8 +30,8 @@ export async function GET(req) {
 
   let pdf;
   try {
-    const { limits, ...data } = await buildDashboard(found.site, found.key);
-    pdf = buildReportPdf(data);
+    // REF-05/06: the PDF is a client deliverable for everyone: the client view (no job cost, estimate or money note).
+    pdf = buildReportPdf(clientDashboard(await buildDashboard(found.site, found.key)));
   } catch (e) {
     console.error("[report-pdf]", e?.message || e);
     return json({ error: "Could not build the PDF. Try again in a minute." }, 500);

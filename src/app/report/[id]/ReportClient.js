@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import dynamic from "next/dynamic";
 import DownloadReportModal from "@/app/components/report/DownloadReportModal";
+import ReportRefreshButton from "@/app/components/report/ReportRefreshButton";
 
 const WebsiteReport     = dynamic(() => import("@/app/components/report/deck/DeckReportLive"), { ssr: false });
 const PageReport        = dynamic(() => import("@/app/components/report/PageReport"),    { ssr: false });
@@ -181,6 +182,13 @@ export default function ReportClient({ id }) {
           (WebsiteReport / PageReport), NOT on this wrapper — duplicate ids are
           invalid HTML and break getElementById/PDF capture. Keep this wrapper
           id-free so exactly one #report-content (the real report) survives. */}
+      {/* Monthly Claude limit reached while this report was built: the data sections are real, the AI write-up
+          sections are empty on purpose (never filler text). */}
+      {data?.aiStatus?.paused && (
+        <div role="status" className="mx-auto my-3 max-w-3xl rounded-xl px-4 py-3 text-sm" style={{ background: "#FFF7ED", border: "1px solid #FED7AA", color: "#9A3412" }}>
+          {data.aiStatus.message || "AI write-up paused: monthly AI budget reached"}. The numbers in this report are real; the written strategy sections will fill in when the report is run again after the budget resets.
+        </div>
+      )}
       <div className="min-w-0 overflow-x-auto">
         {/* Website reports render via WebsiteReport — the reference-deck design (18
             sections, DOCTORFIZZ branding, flat orange). It now also renders the full
@@ -194,7 +202,9 @@ export default function ReportClient({ id }) {
       </div>
 
       {/* Sticky bottom bar — responsive layout for mobile */}
-      <div className="fixed bottom-0 left-0 right-0 z-50 flex items-center justify-center gap-2 sm:gap-4 py-3 sm:py-4 px-3 sm:px-6 bg-white border-t border-gray-200 shadow-lg">
+      <div className="fixed bottom-0 left-0 right-0 z-50 flex flex-wrap items-center justify-center gap-2 sm:gap-4 py-3 sm:py-4 px-3 sm:px-6 bg-white border-t border-gray-200 shadow-lg">
+        {/* REF-05: data date + Refresh (enabled only when the user's refresh permission allows it). */}
+        <ReportRefreshButton host={String(data?.domain || "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0]} />
         <button
           onClick={() => setShowModal(true)}
           className="flex items-center gap-1.5 sm:gap-2 px-4 sm:px-6 py-2.5 sm:py-3 rounded-full border-2 border-[#d45427] text-[#d45427] font-semibold text-xs sm:text-sm hover:bg-[#d45427] hover:text-white transition-colors whitespace-nowrap"

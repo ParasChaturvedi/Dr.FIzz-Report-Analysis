@@ -6,6 +6,7 @@ import { NextResponse } from "next/server";
 import { claudeChatStream } from "@/lib/claude/client";
 import { extractJsonObjectLoose } from "@/lib/perplexity/utils";
 
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
@@ -333,6 +334,8 @@ export async function POST(req) {
       { status: 200 }
     );
   } catch (err) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(err)) return NextResponse.json({ ok: false, error: err.message, ai_paused: true }, { status: 503 });
     console.error("[ai/analyze] error:", err);
     return NextResponse.json(
       { error: err?.message || "AI analysis failed" },

@@ -50,7 +50,7 @@ import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
-import { ANALYZE_COUNTRIES, enqueueAnalyze, enqueuePull, jobStatus } from "@/lib/plugin/engineJobs";
+import { ANALYZE_COUNTRIES, enqueuePull, jobStatus } from "@/lib/plugin/engineJobs";
 import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBingUrls } from "@/lib/plugin/bingSite";
 import { connectClarity, disconnectClarity, getClarityConn, pullClarity } from "@/lib/plugin/claritySite";
 import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
@@ -60,7 +60,8 @@ import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContaine
 import { markRequested } from "@/lib/plugin/applyFollowup";
 import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
 import { DECIDABLE, DECISIONS, decisionUpdate } from "@/lib/plugin/recDecision";
-import { ALLOWANCES, refreshState, requestRefresh, setRefreshAllowance } from "@/lib/plugin/refreshPolicy";
+import { ALLOWANCES, adminAnalyze, refreshState, requestRefresh, setRefreshAllowance } from "@/lib/plugin/refreshPolicy";
+import { clientJob, clientRefresh, clientSkipped } from "@/lib/cost/clientSafe";
 import { setAutoFeedback } from "@/lib/plugin/refreshCore";
 
 export const runtime = "nodejs";
@@ -172,9 +173,10 @@ async function handle(req, user, body) {
     if (!isKeyAdmin(user)) {
       const r = await requestRefresh(found.site, { isAdmin: false, by: `app:${String(user.email || "").toLowerCase()}`, location_name: loc });
       return r.ok ? json({ ok: true, job_id: r.job_id, already: false, next_allowed_at: r.next_allowed_at })
-        : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: r.skipped || [] }, r.status || 400);
+        : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: clientSkipped(r.skipped) }, r.status || 400);
     }
-    const r = await enqueueAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, reason: "manual", location_name: loc });
+    // Admin run (REF-06): an admin_manual cost pull and a ve_refresh_audit record, then the job.
+    const r = await adminAnalyze(found.site, { by: `app:${String(user.email || "").toLowerCase()}`, location_name: loc });
     return r.ok ? json({ ok: true, job_id: r.job_id, already: r.already }) : json({ error: r.error }, 503);
   }
   if (action === "job_status") {
@@ -182,7 +184,8 @@ async function handle(req, user, body) {
     const found = await getVisibleSite(user, String(body.site_id || ""));
     if (!found) return json({ error: "Website not found." }, 404);
     const job = await jobStatus(found.site.site_id, body.job_id);
-    return job ? json({ ok: true, job }) : json({ error: "Job not found." }, 404);
+    // REF-06: a client never sees the job's cost figures, estimates or money notes.
+    return job ? json({ ok: true, job: isKeyAdmin(user) ? job : clientJob(job) }) : json({ error: "Job not found." }, 404);
   }
   if (action === "feedback_auto") {
     const found = await getVisibleSite(user, String(body.site_id || ""));
@@ -197,19 +200,25 @@ async function handle(req, user, body) {
     if (!found) return json({ error: "Website not found." }, 404);
     const admin = isKeyAdmin(user);
     const by = `app:${String(user.email || "").toLowerCase()}`;
-    if (action === "refresh_state") return json({ ok: true, refresh: await refreshState(found.site, admin) });
+    if (action === "refresh_state") {
+      const st = await refreshState(found.site, admin);
+      return json({ ok: true, refresh: admin ? st : clientRefresh(st) });
+    }
     if (action === "refresh_allowance") {
-      if (!admin) return json({ error: "Only the DoctorFizz admin can change the refresh allowance." }, 403);
-      const allowance = String(body.allowance || "");
-      if (!ALLOWANCES.some((a) => a.key === allowance)) return json({ error: "Choose Monthly, Every 2 weeks, Weekly or Daily." }, 400);
+      // REF-05: the per website override of the user's refresh permission. Admin only; "user" (or empty) clears it.
+      if (!admin) return json({ error: "Only the DoctorFizz admin can change this." }, 403);
+      const raw = body.allowance == null ? "user" : String(body.allowance);
+      const allowance = raw === "" || raw === "user" ? null : raw;
+      if (allowance && !ALLOWANCES.some((a) => a.key === allowance)) return json({ error: "Choose Use the user's setting, Monthly, Every 2 weeks, Weekly or Daily." }, 400);
       const r = await setRefreshAllowance(found.site, allowance, by);
       return r.ok ? json({ ...r, refresh: await refreshState(found.site, true) }) : json({ error: r.error }, 400);
     }
     if (keyState(found.key) !== "active") return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
     if (!siteLiveness(found.site).live) return json({ error: isOtherSite(found.site) ? "Verify this website first." : "The plugin on this website is not connected." }, 409);
     const r = await requestRefresh(found.site, { isAdmin: admin, by });
-    return r.ok ? json({ ok: true, job_id: r.job_id, next_allowed_at: r.next_allowed_at, estimate: r.estimate })
-      : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: r.skipped || [] }, r.status || 400);
+    // REF-05/06: a client gets no estimate and skipped parts by name only; the admin keeps both.
+    return r.ok ? json({ ok: true, job_id: r.job_id, next_allowed_at: r.next_allowed_at, ...(admin ? { estimate: r.estimate } : {}) })
+      : json({ error: r.error, next_allowed_at: r.next_allowed_at || null, skipped: admin ? r.skipped || [] : clientSkipped(r.skipped) }, r.status || 400);
   }
   if (action.startsWith("bing_") || action === "csv_import") {
     const found = await getVisibleSite(user, String(body.site_id || ""));

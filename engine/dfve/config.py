@@ -32,11 +32,13 @@ DATA_DIR = Path(os.environ.get("DFVE_DATA_DIR", "/var/lib/dfve"))
 
 # Must match src/lib/plugin/budget.js (DEFAULT_CAP_USD).
 DEFAULT_CAP_USD = 10.0
-# Monthly Claude (Anthropic) limit per website, and across all websites together (ENG-07). A ve_cost_caps doc
-# {host, provider: "anthropic", cost_cap_usd} overrides the site limit; host "*" overrides the global one.
-# The site default equals DEFAULT_CAP_USD so the app's getBudget(host, "anthropic") shows the same cap.
-DEFAULT_CLAUDE_CAP_USD = float(os.environ.get("DFVE_CLAUDE_CAP_USD", "10"))
-CLAUDE_GLOBAL_CAP_USD = float(os.environ.get("DFVE_CLAUDE_GLOBAL_CAP_USD", "300"))
+# Monthly Claude (Anthropic) limit per website, and across all websites together (ENG-07; owner 2026-12-14: keep
+# Claude spend small). A ve_cost_caps doc {host, provider: "anthropic", cost_cap_usd} overrides the site limit, host
+# "*site*" overrides the per website default, host "*" overrides the global one. The global limit is shared with the
+# app (src/lib/cost/claudeCap.js reads and writes the same ve_cost_caps / ve_cost_ledger / ve_budget_holds).
+# Must match src/lib/cost/claudeCap.js (CLAUDE_SITE_CAP_DEFAULT_USD, CLAUDE_GLOBAL_CAP_DEFAULT_USD).
+DEFAULT_CLAUDE_CAP_USD = float(os.environ.get("DFVE_CLAUDE_CAP_USD", "3"))
+CLAUDE_GLOBAL_CAP_USD = float(os.environ.get("DFVE_CLAUDE_GLOBAL_CAP_USD", "8"))
 
 LEASE_SECONDS = 300
 HEARTBEAT_SECONDS = 60

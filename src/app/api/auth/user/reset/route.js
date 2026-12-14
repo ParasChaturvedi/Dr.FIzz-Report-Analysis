@@ -19,8 +19,12 @@ export async function POST(req) {
   const col = await getCollection("password_resets");
   if (!col) return NextResponse.json({ error: "Service unavailable." }, { status: 503 });
 
-  const rec = await col.findOne({ token });
-  if (!rec || rec.used || (rec.expiresAt && new Date(rec.expiresAt) < new Date())) {
+  // Claim the link in one step so two requests cannot both use it.
+  const rec = await col.findOneAndUpdate(
+    { token: String(token), used: { $ne: true }, expiresAt: { $gt: new Date() } },
+    { $set: { used: true, usedAt: new Date() } }
+  );
+  if (!rec) {
     return NextResponse.json({ error: "This reset link is invalid or has expired." }, { status: 400 });
   }
 
@@ -32,8 +36,11 @@ export async function POST(req) {
     const { ObjectId } = await import("mongodb");
     let q;
     try { q = { _id: new ObjectId(String(rec.userId)) }; } catch { q = { _id: rec.userId }; }
-    await u.updateOne(q, { $set: { passwordSalt: salt, passwordHash: hash, updatedAt: new Date() } });
-    await col.updateOne({ token }, { $set: { used: true, usedAt: new Date() } });
+    // An account created in the admin console or through Google now also has a password.
+    const cur = await u.findOne(q, { projection: { provider: 1 } });
+    if (!cur) return NextResponse.json({ error: "This reset link is invalid or has expired." }, { status: 400 });
+    const provider = cur?.provider === "google" || cur?.provider === "both" ? "both" : "email";
+    await u.updateOne(q, { $set: { passwordSalt: salt, passwordHash: hash, provider, updatedAt: new Date() } });
   } catch {
     return NextResponse.json({ error: "Could not reset password." }, { status: 500 });
   }

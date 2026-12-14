@@ -139,7 +139,9 @@ export default function StepSlideGeoPrompts({
       for (const camp of CAMPAIGNS) {
         for (const p of (_byCluster[camp] || []).slice().sort(_rank).slice(0, PER_CAMPAIGN_MIN)) auto.push(p.prompt_id);
       }
-      setSelected(new Set(auto));
+      // D3: a refresh reuses the stored set; keep the prompts that were approved last time.
+      const kept = Array.isArray(data.approved_prompt_ids) ? data.approved_prompt_ids.filter((id) => list.some((p) => p.prompt_id === id)) : [];
+      setSelected(new Set(kept.length ? kept : auto));
       setPct(100);
       setTimeout(() => setLoading(false), 250);
     };

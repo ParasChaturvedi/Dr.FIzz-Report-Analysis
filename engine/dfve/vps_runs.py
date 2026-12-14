@@ -44,7 +44,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config
+from . import config, cost_events
 
 log = logging.getLogger("dfve")
 
@@ -315,7 +315,68 @@ def ask_vps(engine: str, prompt: str, location: dict | None = None) -> dict:
     payload = {"engine": engine, "prompt": prompt,
                "location": {"country_iso": (location or {}).get("country_iso"), "location_name": (location or {}).get("location_name")},
                "lock_wait_ms": int(config.VPS_LOCK_WAIT_SECONDS * 1000)}
-    return parse_result(engine, call_cli(payload), location)
+    data = call_cli(payload)
+    usd = record_claude_usage(engine, data)
+    record_proxy_bytes(engine, data)
+    r = parse_result(engine, data, location)
+    if usd is not None:
+        r["cost_usd"] = usd
+    return r
+
+
+def record_claude_usage(engine: str, data) -> float | None:
+    """REF-06: the VPS Claude engine calls the Anthropic API (paid). When the CLI result carries the message usage
+    (usage, model, request_id: printed by scripts/geo-run-one.mjs), it is written to ve_cost_ledger (the Claude caps)
+    and ve_cost_events (part claude_geo_answer, token usage x price). A run that reached the API but reported no usage
+    is still recorded, with an unknown cost, so the spend is visible and never guessed. Returns the USD when known.
+    Never raises."""
+    if engine != "claude" or not isinstance(data, dict):
+        return None
+    usage = data.get("usage")
+    if not usage and not data.get("ok"):
+        return None  # the run never reached the API (lock busy, bad input): nothing was paid
+    try:
+        from . import budget, paid_cache
+        model = str(data.get("model") or "")
+        c = paid_cache._ctx.get() or {}
+        if not usage:
+            cost_events.record_event(part="claude_geo_answer", provider="anthropic", endpoint=f"messages:{model or 'unknown'}",
+                                     units={"model": model or None, "tokens": None, "source": "vps"}, real_cost_usd=None,
+                                     cost_source="unmetered", error="usage_not_reported", host=c.get("host"), site_id=c.get("site_id"))
+            return None
+        usd = paid_cache.claude_usd(model, usage)
+        if usd:
+            budget.record(c.get("host") or "", c.get("site_id"), usd, f"{model}:geo_answer_vps", c.get("job_id"), provider="anthropic")
+        cost_events.record_claude({"usage": usage, "id": data.get("request_id")}, model, "geo_answer", usd=usd,
+                                  host=c.get("host"), site_id=c.get("site_id"))
+        return usd if model in paid_cache.CLAUDE_PRICES else None
+    except Exception as e:  # noqa: BLE001
+        log.warning("VPS Claude cost not recorded: %s", type(e).__name__)
+        return None
+
+
+def record_proxy_bytes(engine: str, data) -> dict | None:
+    """REF-06: a browser engine routed through the residential proxy (billed per GB) moves bytes; the CLI prints them
+    as proxy_bytes (scripts/geo-run-one.mjs, measured per finished request in Chrome). Written to ve_cost_events as
+    part proxy_bandwidth, units.bytes, priced by prices/units.json proxy usd_per_unit (USD per GB) when the owner has
+    set it, else cost null ("unknown"). No bytes (direct engine, API engine) writes nothing. Never raises."""
+    if not isinstance(data, dict):
+        return None
+    b = data.get("proxy_bytes")
+    if not isinstance(b, (int, float)) or isinstance(b, bool) or b <= 0:
+        return None
+    try:
+        from . import paid_cache
+        rate, version = cost_events.unit_rate("proxy")
+        usd = round(b / 1e9 * rate, 6) if rate is not None else None
+        c = paid_cache._ctx.get() or {}
+        return cost_events.record_event(part="proxy_bandwidth", provider="proxy", endpoint=f"geo:{engine}",
+                                        units={"bytes": int(b), "engine": engine, "source": "vps"}, real_cost_usd=usd,
+                                        cost_source="bytes_x_rate", price_ref=version if usd is not None else None,
+                                        host=c.get("host"), site_id=c.get("site_id"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("VPS proxy bytes not recorded: %s", type(e).__name__)
+        return None
 
 
 # ── A pass over many prompts ─────────────────────────────────────────────────
@@ -397,7 +458,7 @@ def run_queue(items: list, location: dict | None, on_result, on_failure, progres
                 break
 
     with ThreadPoolExecutor(max_workers=max(1, min(config.VPS_CONCURRENCY, len(by_engine) or 1))) as pool:
-        list(pool.map(engine_worker, list(by_engine)))
+        list(pool.map(cost_events.run_in_scope(engine_worker), list(by_engine)))
     return stats
 
 

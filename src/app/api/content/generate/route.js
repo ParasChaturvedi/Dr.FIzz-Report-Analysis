@@ -15,6 +15,7 @@
 import { NextResponse } from "next/server";
 import { claudeChatStream } from "@/lib/claude/client";
 
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
@@ -170,6 +171,8 @@ export async function POST(req) {
       },
     });
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     return NextResponse.json({ ok: false, error: e?.message || "Content generation failed" }, { status: 500 });
   }
 }

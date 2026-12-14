@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from . import budget, dataforseo, profile
+from . import budget, cost_events, dataforseo, profile
 from .db import col
 from .llm_runs import month_start, next_month_start, week_start
 
@@ -116,6 +116,7 @@ def run(site: dict, job_id, refresh_since: datetime | None = None) -> dict:
                   (d["created_at"] if d["created_at"].tzinfo else d["created_at"].replace(tzinfo=timezone.utc)) >= cut]
     done = {_tkey(d.get("target")) for d in stored if d.get("status") in ("ok", "empty")}
     if stored and all(d.get("status") in ("ok", "empty") for d in stored):
+        cost_events.mark_cached("llm_mentions", max((d.get("created_at") for d in stored if d.get("created_at")), default=None))
         return {"status": "ok", "written": 0, "cached": True, "note": None}
     prof = profile.latest(site_id)
     loc, lang = main_location(site_id, prof)
@@ -127,6 +128,7 @@ def run(site: dict, job_id, refresh_since: datetime | None = None) -> dict:
     todo = [t for t in targets(site, prof) if (_tkey(t) in errored if retry else _tkey(t) not in done)]
     if not todo:
         if stored:
+            cost_events.mark_cached("llm_mentions", max((d.get("created_at") for d in stored if d.get("created_at")), default=None))
             return {"status": "ok", "written": 0, "cached": True, "note": None}
         return {"status": "skipped", "note": "LLM mentions skipped: no brand domain, brand name or competitor to look up."}
     left = float(budget.get_budget(host)["left"])

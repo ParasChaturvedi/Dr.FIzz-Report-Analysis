@@ -1,6 +1,6 @@
 """Monthly paid-data limits per website. Same rules as src/lib/plugin/budget.js:
 cap = the ve_cost_caps doc for the bare host and provider, else the provider default
-(DataForSEO DEFAULT_CAP_USD, Claude DEFAULT_CLAUDE_CAP_USD); spent = the sum of real
+(DataForSEO DEFAULT_CAP_USD, Claude the "*site*" doc else DEFAULT_CLAUDE_CAP_USD); spent = the sum of real
 charges in ve_cost_ledger since the 1st of this month (UTC).
 
 Claude (provider "anthropic", ENG-07) also has a global monthly limit across all
@@ -28,11 +28,15 @@ def month_start(now: datetime | None = None) -> datetime:
 
 
 GLOBAL = "*"  # ve_cost_caps host of the all-sites Claude limit
+SITE_DEFAULT = "*site*"  # ve_cost_caps host of the admin's per website Claude default (app: claudeCap.SITE_DEFAULT_HOST)
 PROVIDER_LABEL = {"dataforseo": "DataForSEO", "anthropic": "Claude"}
 
 
 def default_cap(provider: str) -> float:
-    return config.DEFAULT_CLAUDE_CAP_USD if provider == "anthropic" else config.DEFAULT_CAP_USD
+    if provider == "anthropic":
+        doc = col("ve_cost_caps").find_one({"host": SITE_DEFAULT, "provider": provider})
+        return float(doc["cost_cap_usd"]) if doc else config.DEFAULT_CLAUDE_CAP_USD
+    return config.DEFAULT_CAP_USD
 
 
 def get_budget(host: str, provider: str = "dataforseo") -> dict:

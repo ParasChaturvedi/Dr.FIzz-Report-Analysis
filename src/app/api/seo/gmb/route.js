@@ -9,8 +9,11 @@ import { loadMarketplaceDirectories } from "@/lib/seo/geo/marketplace-source";
 import { getOrFetch } from "@/lib/cache/mongo";
 import { logUsage } from "@/lib/cache/usage";
 import { locationNameForCountry } from "@/lib/seo/market";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { dfsFetch } from "@/lib/cost/dfs"; // REF-06: real DataForSEO cost per task into the ledger
 
 export const runtime    = "nodejs";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 export const maxDuration = 300; // allows the inline live GEO scan to run on a cache miss
 
 const DIRECTORIES = [
@@ -40,7 +43,7 @@ function getAuth() {
 }
 
 async function dfsPost(endpoint, payload, auth) {
-  const res = await fetch(`https://api.dataforseo.com/v3/${endpoint}`, {
+  const res = await dfsFetch(`https://api.dataforseo.com/v3/${endpoint}`, {
     method: "POST",
     headers: { Authorization: auth, "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -600,7 +603,7 @@ export async function checkGmb(domain, businessName = "", location = "India", op
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json();
     const { domain, businessName, location, skipDirectories, countryCode } = body;
@@ -620,7 +623,12 @@ export async function POST(request) {
     await logUsage({ domain, api: "gmb", costUSD: cached ? 0 : (skipDirectories ? 0.015 : 0.03), cached });
     return NextResponse.json(result);
   } catch (err) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(err)) return NextResponse.json({ ok: false, error: err.message, ai_paused: true }, { status: 503 });
     console.error("[gmb] Error:", err);
     return NextResponse.json({ error: err?.message || "GMB check failed" }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

@@ -17,7 +17,7 @@ from contextlib import nullcontext
 
 from datetime import datetime, timezone
 
-from . import bing_ranks, budget, config, llm_mentions, llm_runs, measure, paid_cache, refresh, shortlist, target
+from . import bing_ranks, budget, config, cost_events, llm_mentions, llm_runs, measure, paid_cache, refresh, shortlist, target
 from .db import col
 
 BUILDS = "ve_shortlist_builds"  # {site_id, built_at, month_start, reason}: when the engine last rebuilt the shortlist
@@ -80,17 +80,21 @@ def run(job: dict, lease) -> dict:
     kw, ps = None, None
     try:
         due, why_due = shortlist_due(site_id)
-        if reuse:
+        if repull:
+            # D3 (owner decision 2026-12-11): a re-pull refresh pulls keyword ideas and keyword overview again too, so
+            # the shortlist is rebuilt on fresh metrics; only the prompt set is reused (it is never rebuilt here).
+            due, why_due = True, "rebuilt for the refresh (fresh keyword ideas and overview; the prompt set is reused)"
+            notes.append("Refresh: keyword ideas, keyword overview, LLM mentions, Bing ranks and one extra AI answer pass "
+                         "are pulled again; the prompt set is kept so the AI answers stay comparable.")
+        elif reuse:
             due, why_due = False, "kept for the refresh (the keyword and prompt sets are reused)"
-            if repull:
-                notes.append("Refresh: the keyword shortlist and prompt set are kept, so keyword ideas and keyword overview "
-                             "metrics are not pulled again; LLM mentions, Bing ranks and one extra AI answer pass are.")
         if due:
             lease.progress("shortlist", "scoring keywords")
-            sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
+            with paid_cache.refresh_scope(since) if repull else nullcontext():
+                sl = shortlist.build_shortlist(site, dfs, gsc, brand, job["_id"])
             notes += sl["notes"]
             kw = shortlist.save_keyword_set(site_id, sl["items"], sl["locations"], sl["weights"], sl["weights_version"],
-                                            sl["shortlist_note"], sl["notes"]) if sl["items"] else None
+                                            sl["shortlist_note"], sl["notes"], refresh_metrics=repull) if sl["items"] else None
             if sl["shortlist_note"]:
                 notes.append(sl["shortlist_note"])
             if kw:
@@ -184,10 +188,10 @@ def run(job: dict, lease) -> dict:
     except Exception as e:  # noqa: BLE001
         logging.getLogger("dfve").error("baseline failed: %s", traceback.format_exc())
         notes.append(f"The baseline was not saved: {type(e).__name__}.")
-    return {"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
+    return cost_events.client_safe({"keyword_set": kw and {"version": kw["version"], "items": len(kw["items"]), "keywords": kw.get("keyword_count")}, "prompt_set": ps and {"version": ps["version"], "count": ps.get("count")},
             "targets": targets, "baseline": baseline, "ai_runs": runs, "llm_mentions": mentions, "bing_ranks": bing, "report": report, "notes": notes, "budget": budget.get_budget(site.get("host") or ""),
             "claude_budget": budget.get_budget(site.get("host") or "", "anthropic"),
             **({"refresh": {"repull": repull, "refresh_job_id": refresh_job_id, "reuse_prompt_set": reuse,
                             "keyword_set_version": kw and kw["version"], "prompt_set_version": ps and ps["version"],
                             **({} if repull else {"reason": "This refresh reused this month's paid data (no re-pull)."})}}
-               if is_refresh else {})}
+               if is_refresh else {})})

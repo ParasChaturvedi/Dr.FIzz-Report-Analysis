@@ -7,8 +7,10 @@
 import { getOrFetch, putCached } from "@/lib/cache/mongo";
 import { logUsage } from "@/lib/cache/usage";
 import { CRAWL_ENGINE_VERSION } from "@/lib/crawl/engineVersion";
+import { dfsFetch } from "@/lib/cost/dfs"; // REF-06: real DataForSEO cost per task into the ledger
 
 export const runtime    = "nodejs";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 export const maxDuration = 300;   // Vercel Pro ceiling
 
 const FETCH_TIMEOUT_MS  = 10000;
@@ -37,7 +39,7 @@ async function fetchIndexedPageCount(host) {
   const auth = dfsAuth();
   if (!auth) return null;
   try {
-    const res = await fetch("https://api.dataforseo.com/v3/serp/google/organic/live/advanced", {
+    const res = await dfsFetch("https://api.dataforseo.com/v3/serp/google/organic/live/advanced", {
       method:  "POST",
       headers: { Authorization: auth, "Content-Type": "application/json" },
       body:    JSON.stringify([{
@@ -48,7 +50,7 @@ async function fetchIndexedPageCount(host) {
         depth:         10,
       }]),
       signal: AbortSignal.timeout(20000),
-    });
+    }, { part: "report_indexed_count" });
     if (!res.ok) return null;
     const data = await res.json();
     const result = data?.tasks?.[0]?.result?.[0];
@@ -1070,7 +1072,7 @@ export async function crawlDomain(domain, keywords = []) {
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json();
     const { domain, keywords = [] } = body;
@@ -1107,3 +1109,6 @@ export async function POST(request) {
     return Response.json({ error: err?.message || "crawl failed" }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

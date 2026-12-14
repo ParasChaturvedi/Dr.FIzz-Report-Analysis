@@ -1,0 +1,16 @@
+{
+  "version": "anthropic-2026-12-10",
+  "currency": "USD",
+  "unit": "per million tokens",
+  "source": "Anthropic first party list prices (claude-api skill model table cached 2026-11-03, checked 2026-12-10). Cache writes are the 5 minute rate (1.25x input); cache reads 0.05x input on Opus 5.5 and 0.1x input on Haiku 5.5.",
+  "models": {
+    "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.20},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_write": 0.125, "cache_read": 0.01,
+                         "long": {"over_tokens": 100000, "input": 0.50, "output": 2.50, "cache_write": 0.625, "cache_read": 0.05}}
+  },
+  "server_tools_usd_per_request": {
+    "web_search_requests": 0.01,
+    "web_fetch_requests": 0.0,
+    "code_execution_requests": 0.0
+  }
+}

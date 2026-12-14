@@ -2262,7 +2262,7 @@ function RunAnalysisCard({ d, busy, onRun, canRun }) {
   const job = d.engine?.job;
   const running = job && ["queued", "running"].includes(job.status);
   // For a client a new analysis is a data refresh: held by the refresh allowance the admin set (checked on the server too).
-  const held = d.refresh && !d.refresh.cost && !d.refresh.can_refresh && !running;
+  const held = d.refresh && d.refresh.allowance === undefined && !d.refresh.can_refresh && !running; // client view only
   return (
     <Card>
       <div className="flex flex-wrap items-start gap-4 justify-between">
@@ -2974,8 +2974,8 @@ function useNow(active) {
   }, [active]);
   return now;
 }
-const REFRESH_EVENT = { allowance_changed: "Allowance changed", refresh_queued: "Refresh started", refresh_refused: "Refresh refused" };
-const allowanceLabel = (rf, k) => rf?.allowances?.find((a) => a.key === k)?.label || k;
+const REFRESH_EVENT = { allowance_changed: "Website override changed", refresh_queued: "Refresh started", refresh_refused: "Refresh refused", admin_analyze_queued: "Admin analysis started" };
+const allowanceLabel = (rf, k) => (k === "user" ? "the user's setting" : rf?.allowances?.find((a) => a.key === k)?.label || k);
 
 // "Refresh data" for the client and the admin, with the disabled state and countdown from the server.
 function RefreshDataButton({ rf, siteId, act, reload, canRun, onError }) {
@@ -2985,13 +2985,14 @@ function RefreshDataButton({ rf, siteId, act, reload, canRun, onError }) {
   const now = useNow(!!next);
   if (!rf || !canRun) return null;
   const waiting = next && next > now;
-  // Only a timed allowance opens again by itself; on Monthly the client waits for the automatic refresh.
-  const timed = !!rf.allowances?.find((a) => a.key === rf.allowance)?.days;
-  const disabled = busy || rf.running || !rf.can_refresh && (!timed || !next || waiting);
+  // REF-05: driven by next_allowed_at only. The client never gets the cadence; the button opens again by itself
+  // when the date passes.
+  const disabled = busy || rf.running || !rf.can_refresh && (!next || waiting);
   const descId = `${String(siteId).replace(/[^a-zA-Z0-9_-]/g, "")}-refresh-desc`;
+  const isAdminView = rf.allowance !== undefined; // only the admin payload carries the cadence
   const hint = rf.running ? "A refresh or analysis is running. This page updates when it finishes."
-    : rf.can_refresh || (timed && next && !waiting) ? (rf.engine_repull ? "Pulls the paid data again and reruns the measurement. The prompt set is kept." : "Reruns the crawl, checks and measurement. Paid data stays this month's cached pull until the engine update for refreshes is live.")
-    : waiting ? `Next refresh possible in ${untilText(next - now)}.`
+    : rf.can_refresh || (next && !waiting) ? (!isAdminView || rf.engine_repull ? "Pulls the data again and reruns the measurement." : "Reruns the crawl, checks and measurement. Paid data stays this month's cached pull until the engine update for refreshes is live.")
+    : waiting ? `Next refresh possible from ${new Date(next).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST.`
     : rf.blocked_reason || "";
   const run = async () => {
     setBusy(true); setMsg(null);
@@ -3039,12 +3040,16 @@ function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
   if (!rf?.cost) return null;
   const c = rf.cost;
   const b = c.budgets || {};
+  // REF-05: the refresh permission is set per user in the admin console Users area. This is the optional override
+  // for this website only; "Use the user's setting" clears it.
+  const current = rf.site_override || "user";
   const set = async (key) => {
-    if (key === rf.allowance || saving) return;
+    if (key === current || saving) return;
     setSaving(key); setErr("");
     try { await act({ action: "refresh_allowance", site_id: siteId, allowance: key }); reload(); } catch (e) { setErr(e.message); }
     setSaving(null);
   };
+  const userLabel = allowanceLabel(rf, rf.user_cadence || "monthly");
   const row = (o) => c.by_allowance.find((x) => x.key === o.key);
   const over = (x) => x && (x.over_cap.dataforseo || x.over_cap.anthropic);
   return (
@@ -3053,14 +3058,20 @@ function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
         <IconChip icon={Clock3} />
         <div className="min-w-0" style={{ flex: 1 }}>
           <h4 className="dfs-title" style={{ margin: 0 }}>Client data refresh</h4>
-          <div className="dfs-muted dfs-prose" style={{ marginTop: 4 }}>Data is pulled fresh once a month and cached; every reader (this page, the PDF, the WordPress dashboard) reads the cache. Choose how often the client may refresh it from their dashboard. You can always refresh. A refresh keeps the prompt set, pulls the data again and reruns the measurement. The monthly limits below still apply: a refresh that would pass one is refused whole.</div>
+          <div className="dfs-muted dfs-prose" style={{ marginTop: 4 }}>Data is pulled fresh once a month and cached; every reader (this page, the PDF, the WordPress dashboard) reads the cache. How often the client may refresh is set per user in the admin console (Users, Refresh permission){rf.user_email ? `: ${rf.user_email} is on ${userLabel}` : ": this website has no linked user, so it is on Monthly"}. Override it for this website only below. You can always refresh. A refresh keeps the prompt set, pulls the data again and reruns the measurement. The monthly limits below still apply: a refresh that would pass one is refused whole.</div>
+          <div className="dfs-caption" style={{ marginTop: 6 }}>In effect: {allowanceLabel(rf, rf.allowance)} ({rf.allowance_source === "site" ? "override for this website" : rf.allowance_source === "user" ? "the user's setting" : "default"}).</div>
         </div>
       </div>
-      <div className="dfs-seg" role="group" aria-label="Client refresh allowance" style={{ marginTop: 14 }}>
+      <div className="dfs-seg" role="group" aria-label="Override for this website" style={{ marginTop: 14 }}>
+        <button type="button" aria-pressed={current === "user"} onClick={() => set("user")} disabled={!!saving}
+          style={{ minHeight: 44, display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", lineHeight: "16px" }}>
+          <span>{saving === "user" ? "Saving..." : "Use the user's setting"}</span>
+          <span style={{ fontSize: 12, fontWeight: 500, color: "var(--dfs-text-muted)" }}>{userLabel}</span>
+        </button>
         {rf.allowances.map((o) => {
           const x = row(o);
           return (
-            <button key={o.key} type="button" aria-pressed={rf.allowance === o.key} onClick={() => set(o.key)} disabled={!!saving}
+            <button key={o.key} type="button" aria-pressed={current === o.key} onClick={() => set(o.key)} disabled={!!saving}
               aria-label={`${o.label}: about ${money(x?.month_usd)} a month${over(x) ? ", over a monthly limit" : ""}`} style={{ minHeight: 44, display: "inline-flex", flexDirection: "column", alignItems: "flex-start", justifyContent: "center", lineHeight: "16px" }}>
               <span>{saving === o.key ? "Saving..." : o.label}</span>
               <span className="dfs-num" style={{ fontSize: 12, fontWeight: 500, color: over(x) ? "var(--dfs-warn-fg)" : "var(--dfs-text-muted)" }}>{money(x?.month_usd)} a month{c.refresh.incomplete || c.cycle.incomplete ? " or more" : ""}</span>
@@ -3081,15 +3092,15 @@ function RefreshAllowanceCard({ rf, siteId, act, reload, canRun }) {
         ))} />
       </div>
       <div className="dfs-muted dfs-prose" style={{ marginTop: 8 }}>
-        Estimates from the engine's real per call prices and this website's own counts. The automatic monthly cycle runs every prompt {c.prices.runs_per_month} times; a refresh runs each prompt once. Most a month counts the automatic cycle plus the most client refreshes the window allows.
+        Estimates from the engine's real per call prices and this website's own counts. The automatic monthly cycle runs every planned prompt {c.prices.runs_per_month} times; a refresh runs each prompt once. Only the AI engines routed through DataForSEO are paid per answer; engines on the VPS browser cost $0 apart from proxy bandwidth. {c.inputs?.ai_routes_source === "plan" ? "Routes and prompt counts come from this month's plan." : "No plan is stored for this month yet, so the engine's default routes are used."} Most a month counts the automatic cycle plus the most client refreshes the window allows.
         {(c.refresh.incomplete || c.cycle.incomplete) ? " Parts marked unknown are not in the totals yet, so the real cost can be higher." : ""}
       </div>
       <Disclosure summary={`One refresh, part by part: about ${money(c.refresh.total)}`} className="mt-3">
         <Table caption="Cost of one refresh by part" minWidth={480} head={["Part", "Provider", "Estimate", "Based on"]} rows={c.refresh.parts.map((p) => (
           <tr key={p.key}>
             <td className={td} style={{ fontWeight: 600 }}>{p.label}</td>
-            <td className={td}>{p.provider === "anthropic" ? "Claude" : "DataForSEO"}</td>
-            <td className={td}><span className="dfs-num">{money(p.usd)}</span></td>
+            <td className={td}>{p.provider === "anthropic" ? "Claude" : p.provider === "vps" ? "VPS" : "DataForSEO"}</td>
+            <td className={td}><span className="dfs-num">{p.provider === "vps" ? "VPS: $0 (proxy bandwidth)" : money(p.usd)}</span></td>
             <td className={td} style={{ color: "var(--dfs-text-muted)" }}>{p.detail}{p.key === "claude" && c.inputs?.claude_month ? ` (${c.inputs.claude_month})` : ""}</td>
           </tr>
         ))} />
@@ -3326,7 +3337,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
               {d.plugin_update?.update_required ? <Pill tone="bad">Update required</Pill> : d.plugin_update?.update_available ? <Pill tone="warn">Update to {d.plugin_update.latest}</Pill> : null}</span>}</dd></div>
           {!byUrl && <div><dt className="dfs-caption">Last seen</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{when(d.site.last_seen_at)}</dd></div>}
           {!byUrl && <div><dt className="dfs-caption">Pages</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}><span className="dfs-num">{inv.total == null ? "not synced yet" : inv.total}</span>{inv.synced_at ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}>, synced {when(inv.synced_at)}</span> : ""}</dd></div>}
-          <div><dt className="dfs-caption">Data</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{d.refresh?.label || d.data_stamp?.label || "No data pulled yet."}{d.refresh && !isAdmin ? <span style={{ fontWeight: 400, color: "var(--dfs-text-muted)" }}> Refresh allowance: {allowanceLabel(d.refresh, d.refresh.allowance)}.</span> : null}</dd></div>
+          <div><dt className="dfs-caption">Data</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{d.refresh?.label || d.data_stamp?.label || "No data pulled yet."}</dd></div>
           {d.key?.expires_at && <div><dt className="dfs-caption">Access until</dt><dd style={{ marginTop: 4, fontSize: 14, fontWeight: 600 }}>{soon ? <Pill tone="warn" dot>Access ends {date(d.key.expires_at)}</Pill> : date(d.key.expires_at)}</dd></div>}
         </dl>
         {!byUrl && d.plugin_update?.note && (d.plugin_update.update_required || d.plugin_update.update_available) ? <div id={`${idBase}-plugin-note`} className="dfs-caption" style={{ marginTop: 8, color: d.plugin_update.update_required ? "var(--dfs-bad-fg)" : undefined }}>{d.plugin_update.note} This website runs plugin {d.plugin_update.current}.</div> : null}

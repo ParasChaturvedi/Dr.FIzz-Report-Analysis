@@ -25,6 +25,18 @@ export function roleFor(email) {
   return adminEmails().has(norm(email)) ? "admin" : "user";
 }
 
+// An address that the server settings make admin (ADMIN_EMAILS) or key admin (PLUGIN_KEY_ADMINS).
+export function serverPrivileged(email) {
+  const e = norm(email);
+  return !!e && (adminEmails().has(e) || isKeyAdmin({ email: e }));
+}
+// Sign up has no email check, so such an address, once an admin moved an account off it (admin console,
+// change login email), must not open a NEW account: that account would get the admin power for free.
+async function reservedAddress(col, e) {
+  if (!serverPrivileged(e)) return false;
+  return !!(await col.findOne({ "previous_emails.email": e }, { projection: { _id: 1 } }));
+}
+
 export const DEFAULT_CREDITS = Number(process.env.DEFAULT_USER_CREDITS || 100);
 const ADMIN_CREDITS = 999999;
 
@@ -40,6 +52,7 @@ export async function createEmailUser({ email, password, name, newsletter }) {
   const e = norm(email);
   const existing = await u.findOne({ email: e });
   if (existing) return { error: "exists" };
+  if (await reservedAddress(u, e)) return { error: "exists" };
   const { salt, hash } = hashPassword(password);
   const now = new Date();
   const role = roleFor(e);
@@ -80,7 +93,11 @@ export async function upsertGoogleUser({ email, name, googleId, avatar }) {
   if (!u) throw new Error("DB unavailable");
   const e = norm(email);
   const now = new Date();
-  const existing = await u.findOne({ email: e });
+  // The linked Google account id comes first: an admin may change the login email of an
+  // account (admin console), and the person keeps signing in with the same Google account.
+  // Only then the email, as before.
+  let existing = googleId ? await u.findOne({ googleId: String(googleId) }) : null;
+  if (!existing) existing = await u.findOne({ email: e });
   if (existing) {
     const provider = existing.provider === "email" ? "both" : existing.provider || "google";
     await u.updateOne(
@@ -97,6 +114,11 @@ export async function upsertGoogleUser({ email, name, googleId, avatar }) {
       }
     );
     return { ...existing, provider, lastLoginAt: now, avatar: avatar || existing.avatar || null };
+  }
+  if (await reservedAddress(u, e)) {
+    const err = new Error("This address belonged to an account whose login email was changed.");
+    err.code = "reserved";
+    throw err;
   }
   const role = roleFor(e);
   const doc = {

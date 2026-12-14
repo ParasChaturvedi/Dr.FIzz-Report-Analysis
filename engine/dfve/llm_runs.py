@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from . import budget, config, dataforseo
+from . import budget, config, cost_events, dataforseo
 from .db import col
 
 log = logging.getLogger("dfve")
@@ -384,7 +384,8 @@ def ask(engine: str, prompt: str, *, host: str, site_id: str, job_id, location: 
             raise  # a timeout or another error is not a refused country: never relabel it
         # The country code was refused (Claude takes only some countries): ask again without it, and say so.
         body.pop(param, None)
-        t = dataforseo.post(f"ai_optimization/{se}/llm_responses/live", body, host=host, site_id=site_id, job_id=job_id, estimate=est)
+        t = dataforseo.post(f"ai_optimization/{se}/llm_responses/live", body, host=host, site_id=site_id, job_id=job_id, estimate=est,
+                            units={"retry": True, "retry_reason": "country refused"})
         loc["location_note"] = f"DataForSEO refused country {iso} for this engine ({str(ex)[:120]}), so the run has no location"
     res = (t.get("result") or [{}])[0] or {}
     text, urls, seen = [], [], False
@@ -803,8 +804,10 @@ def run(site: dict, prompt_set_version: int, job_id, progress=None, refresh_job_
         return
 
     if dfs_todo:
+        # run_in_scope: pool threads keep the job's cost scope and Claude site context (REF-06), so the answers and
+        # any Claude call made while saving them are ledgered against this pull and counted in the site's caps.
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for i, _ in enumerate(pool.map(one, dfs_todo)):
+            for i, _ in enumerate(pool.map(cost_events.run_in_scope(one), dfs_todo)):
                 if progress and i % 8 == 0:
                     progress("ai_answers", f"{i + 1} of {len(dfs_todo)} AI answers")
 

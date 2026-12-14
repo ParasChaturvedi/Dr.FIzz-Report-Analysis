@@ -153,6 +153,33 @@ def test_estimate_uses_engine_prices(db, monkeypatch):
     assert est["total"] == round(est["dataforseo"] + est["anthropic"], 4)
 
 
+
+def test_estimate_prices_only_dataforseo_engines_of_this_months_plan(db, monkeypatch):
+    """Since 2026-12-10 ChatGPT, Gemini, Google AI Overviews and Perplexity run on the VPS: a stored plan's engine_plan
+    routes are what the refresh pass really runs, so only its DataForSEO engines (Claude, Google AI Mode) are priced,
+    the same way refreshCore.js costInputs reads the plan for the Sites page estimate."""
+    monkeypatch.setattr(dataforseo, "configured", lambda: True)
+    _seed_geo()
+    # routing at estimate time must not matter once the plan is stored
+    monkeypatch.setattr(llm_runs, "engine_routes", lambda engines: {e: "dataforseo" for e in engines})
+    ids = [p["_id"] for p in col("ve_prompts").find({"site_id": SID})]
+    vps = {"via": "vps", "prompt_ids": ids, "runs_planned": 3}
+    col(llm_runs.MONTH_PLANS).insert_one({
+        "site_id": SID, "prompt_set_version": 1, "month_start": llm_runs.month_start(), "prompt_ids": ids, "runs_planned": 3,
+        "engines": list(llm_runs.ALL_ENGINES), "passes": [],
+        "engine_plan": {"chatgpt": vps, "gemini": vps, "perplexity": vps, "google_aio": vps,
+                        "claude": {"via": "dataforseo", "prompt_ids": ids[:1], "runs_planned": 3},
+                        "google_ai_mode": {"via": "dataforseo", "prompt_ids": ids[:1], "runs_planned": 3}}})
+    plan = refresh.ai_plan(SITE, 1)
+    assert plan["source"] == "this month's plan"
+    assert plan["dataforseo_calls"] == {"claude": 1, "google_ai_mode": 1}
+    assert plan["answers"] == 4 * 2 + 2  # VPS answers still need brand extraction
+    est = refresh.estimate(SITE, 1)
+    parts = {p["key"]: p for p in est["parts"]}
+    assert parts["ai_runs"]["usd"] == round(llm_runs.ALL_ENGINES["claude"][2] + llm_runs.ALL_ENGINES["google_ai_mode"][2], 4)
+    assert parts["ai_runs"]["count"] == 2
+
+
 # ---------------- REF-01 analyze ----------------
 
 def _analyze_setup(monkeypatch, fake_site, tmp_path):
@@ -200,7 +227,8 @@ def test_analyze_repull_pulls_ranked_keywords_again_and_passes_flags(db, fake_si
     job = _job({"refresh": True, "repull": True, "refresh_role": "admin", "reuse_prompt_set": True})
     r = analyze.run(job, Lease())
     assert len(calls) == 2 and r["dataforseo"]["cached"] is False and r["refresh"]["repull"] is True
-    assert r["refresh"]["estimate"]["dataforseo"] > 0
+    # REF-05/06: the estimate is admin only (result.internal), never in the client part of the result.
+    assert "estimate" not in r["refresh"] and r["internal"]["refresh.estimate"]["dataforseo"] > 0
     gp = queued[-1][1]["payload"]
     assert gp == {"refresh": True, "repull": True, "refresh_job_id": str(job["_id"]), "reuse_prompt_set": True,
                   "refresh_role": "admin", "refresh_since": job["created_at"]}
@@ -221,9 +249,11 @@ def test_analyze_refused_refresh_makes_no_paid_call(db, fake_site, monkeypatch, 
     job = _job({"refresh": True, "repull": True, "reuse_prompt_set": True})
     r = analyze.run(job, Lease())
     assert calls == [] and written == [] and queued == [], "no DataForSEO pull, no Claude copy, no geo job"
-    assert r["refresh"]["refused"] is True and r["refresh"]["message"].startswith("Refresh not started.")
-    assert r["refresh"]["skipped"] and r["pages"] >= 4, "the free crawl still ran"
-    assert any("free checks still ran" in n for n in r["notes"])
+    assert r["refresh"]["refused"] is True and r["refresh"]["message"] == refresh.CLIENT_REFUSED
+    # The admin message (amounts and limits) is kept in result.internal; nothing the client sees names money.
+    assert r["internal"]["refresh.admin_message"].startswith("Refresh not started.") and "$" in r["internal"]["refresh.admin_message"]
+    assert r["refresh"]["skipped"] and all("usd" not in s for s in r["refresh"]["skipped"]) and r["pages"] >= 4, "the free crawl still ran"
+    assert any("free checks still ran" in n for n in r["notes"]) and not any("$" in n for n in r["notes"])
     assert col("ve_refresh_audit").count_documents({"site_id": SID, "event": "refresh_refused", "job_id": str(job["_id"])}) == 1
 
 
@@ -240,7 +270,7 @@ class Fake:
             out[k] = out.get(k, 0) + 1
         return out
 
-    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate):
+    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate, **_):
         self.calls.append((endpoint, dict(task)))
         if "llm_mentions" in endpoint:
             return {"cost": 0.1, "result": [{"aggregated_metrics": {"total": {"mentions": 3, "ai_search_volume": 40}}}]}
@@ -300,7 +330,20 @@ def test_geo_repull_refetches_each_paid_kind_once_and_adds_one_refresh_pass(db, 
     payload = {"refresh": True, "repull": True, "refresh_job_id": str(analyze_id), "reuse_prompt_set": True,
                "refresh_since": datetime.now(timezone.utc)}
     job = {"_id": ObjectId(), "site_id": SID, "payload": payload}
+    # D3 (2026-12-11): a re-pull refresh rebuilds the shortlist on freshly pulled keyword ideas and overview (inside the
+    # refresh scope, so the month's cached ones count as misses); the prompt set is still reused.
+    rebuilt = []
+    kw_items = [{"keyword": "best bookkeeping", "location": "India", "volume": 90, "metrics_fetched_at": datetime.now(timezone.utc)},
+                {"keyword": "cheap bookkeeping", "location": "India", "volume": 30, "metrics_fetched_at": datetime.now(timezone.utc)}]
+
+    def build(*a, **k):
+        rebuilt.append((paid_cache.refresh_since("dfs_keyword_ideas"), paid_cache.refresh_since("dfs_keyword_overview")))
+        return {"notes": [], "items": kw_items, "locations": ["India"], "weights": None, "weights_version": None, "shortlist_note": None}
+    monkeypatch.setattr(shortlist, "build_shortlist", build)
     out = geo.run(job, Lease())
+    assert len(rebuilt) == 1 and all(x is not None for x in rebuilt[0]), "keyword ideas and overview are re-pulled"
+    ks = col("ve_keyword_sets").find_one({"site_id": SID})
+    assert ks["version"] == 1 and ks["items"][0]["volume"] == 90 and ks.get("metrics_refreshed_at"), "same keywords: fresh metrics, same version"
     after = fake.kinds()
     assert {k: after[k] - before[k] for k in after} == {"mentions": 4, "bing": 2, "ai": 2 * len(engines)}, "each paid kind once"
     assert out["prompt_set"]["version"] == 1 and out["keyword_set"]["version"] == 1
@@ -342,3 +385,39 @@ def test_geo_refresh_without_repull_reuses_everything(db, monkeypatch):
     assert len(fake.calls) == n, "no paid call: this month's data is reused"
     assert out["refresh"]["repull"] is False and "reused" in out["refresh"]["reason"]
     assert col("ve_platform_runs").count_documents({"site_id": SID, "refresh_pass": True}) == 0
+
+
+# ---------------- REF-06: cost pull of a refresh, D3 copy re-pull ----------------
+
+def test_analyze_passes_its_cost_pull_to_the_geo_job_and_marks_cached_parts(db, fake_site, monkeypatch, tmp_path):
+    from dfve import cost_events
+    calls, queued = _analyze_setup(monkeypatch, fake_site, tmp_path)
+    analyze.run(_job({}), Lease())  # this month's ranked keywords
+    job = _job({"refresh": True, "reuse_prompt_set": True})
+    sc = cost_events.pull_for_job(job, site={})
+    try:
+        with cost_events.cost_scope(sc):
+            r = analyze.run(job, Lease())
+        gp = queued[-1][1]["payload"]
+        assert gp["pull_id"] == sc["pull_id"] == f"refresh:{job['_id']}" and gp["trigger"] == "refresh"
+        assert r["dataforseo"]["cached"] is True and "cost_usd" not in r["dataforseo"]
+        p = col(cost_events.PULLS).find_one({"_id": sc["pull_id"]})
+        assert "ranked_keywords" in p["cached_parts"], "served from cache is shown as a $0 part"
+    finally:
+        col(cost_events.PULLS).delete_many({"_id": sc["pull_id"]})
+
+
+def test_repull_refresh_writes_the_suggested_text_again(db, monkeypatch):
+    """D3 (2026-12-11): a re-pull refresh re-pulls ALL paid data, the suggested text included: inside the refresh scope
+    with COPY_REFRESH_KINDS, copy written before the refresh started is a miss and the month's copy run gate is open."""
+    since = datetime.now(timezone.utc)
+    old = since - timedelta(hours=1)
+    paid_cache.put(SID, HOST, "claude_copy", "h1", status="ok", data={"text": "old text"}, now=old)
+    paid_cache.put(SID, HOST, "claude_copy_run", "month", status="ok", data={"runs": 4, "backlog": 0}, now=old)
+    assert paid_cache.get(SID, "claude_copy", "h1")["data"]["text"] == "old text"
+    with paid_cache.refresh_scope(since, paid_cache.COPY_REFRESH_KINDS):
+        assert paid_cache.get(SID, "claude_copy", "h1") is None and paid_cache.get(SID, "claude_copy_run", "month") is None
+        assert paid_cache.get(SID, "dfs_keyword_ideas", "x") is None
+    with paid_cache.refresh_scope(since):  # the geo job's scope leaves the copy alone
+        assert paid_cache.get(SID, "claude_copy", "h1")["data"]["text"] == "old text"
+    assert "claude_prompt_set" not in paid_cache.COPY_REFRESH_KINDS | paid_cache.REFRESH_KINDS, "the prompt set is reused"

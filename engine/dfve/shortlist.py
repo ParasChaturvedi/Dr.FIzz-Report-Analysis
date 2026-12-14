@@ -21,7 +21,7 @@ import math
 import re
 from datetime import datetime, timezone
 
-from . import budget, config, dataforseo, paid_cache
+from . import budget, config, cost_events, dataforseo, paid_cache
 from .db import col
 
 DEFAULT_WEIGHTS = {"relevance": 0.35, "volume": 0.25, "winnability": 0.25, "intent": 0.15}
@@ -260,6 +260,7 @@ def top_up(site: dict, items: list, services: list[str], brand: list[str], locat
     if hit:
         r = {"items": (hit.get("data") or {}).get("items") or []}
         fetched_at = hit["fetched_at"]
+        cost_events.mark_cached("keyword_ideas", fetched_at)
     else:
         try:
             r = dataforseo.keyword_ideas(seeds, location, language, host=host, site_id=site.get("site_id") or "", job_id=job_id)
@@ -332,6 +333,8 @@ def enrich_metrics(site: dict, items: list, locations: list[str], ranked_locatio
             hit = paid_cache.get(site_id, "dfs_keyword_overview", ok_)
             known = {m["keyword"]: m for m in ((hit or {}).get("data") or {}).get("keywords") or []}
             ask = [r["keyword"] for r in need if r["keyword"] not in known]
+            if hit and not ask:
+                cost_events.mark_cached("keyword_overview", hit.get("fetched_at"))
             why = None
             if ask and not dataforseo.configured():
                 why = "DataForSEO is not set up on the engine."
@@ -344,7 +347,8 @@ def enrich_metrics(site: dict, items: list, locations: list[str], ranked_locatio
                         known[k] = {**(got.get(k) or {"keyword": k}), "keyword": k, "no_data": k not in got, "fetched_at": now}
                     data = {"keywords": list(known.values())}
                     if hit:
-                        paid_cache.update_data(site_id, "dfs_keyword_overview", ok_, data)
+                        paid_cache.update_data(site_id, "dfs_keyword_overview", ok_, data,
+                                               add_cost_usd=res.get("cost_usd"))
                     else:
                         paid_cache.put(site_id, host, "dfs_keyword_overview", ok_, inputs={"location": loc, "language": language},
                                        status="ok", data=data, cost_usd=res.get("cost_usd"), job_id=job_id, now=now)
@@ -432,8 +436,9 @@ def build_shortlist(site: dict, dfs: dict | None, gsc: dict | None, brand: list[
 
 
 def save_keyword_set(site_id: str, items: list, locations=None, weights: dict | None = None, weights_version: int | None = None,
-                     note: str | None = None, metrics_notes: list | None = None) -> dict | None:
-    """A new version when the keywords, their locations or the weights changed."""
+                     note: str | None = None, metrics_notes: list | None = None, refresh_metrics: bool = False) -> dict | None:
+    """A new version when the keywords, their locations or the weights changed. With refresh_metrics (a re-pull
+    refresh, D3) an unchanged set keeps its version but takes the freshly pulled metrics and their fetch date."""
     if len(items) < 1:
         return None
     if isinstance(locations, str):
@@ -442,6 +447,13 @@ def save_keyword_set(site_id: str, items: list, locations=None, weights: dict | 
     last = c.find_one({"site_id": site_id}, sort=[("version", -1)])
     sig = [(i["keyword"], i.get("location")) for i in items]
     if last and [(i["keyword"], i.get("location")) for i in last.get("items", [])] == sig and last.get("weights_version") == weights_version:
+        if refresh_metrics:
+            stamps = [paid_cache._aware(i.get("metrics_fetched_at")) for i in items if i.get("metrics_fetched_at")]
+            upd = {"items": items, "metrics_notes": metrics_notes or [], "metrics_refreshed_at": _now(),
+                   "metrics_fetched_at": max(stamps) if stamps else last.get("metrics_fetched_at"),
+                   "metrics_month": paid_cache.month_label(budget.month_start(max(stamps))) if stamps else last.get("metrics_month")}
+            c.update_one({"_id": last["_id"]}, {"$set": upd})
+            return {**last, **upd}
         return last
     doc = {"site_id": site_id, "version": (last["version"] + 1) if last else 1, "created_at": _now(), "weights": weights or DEFAULT_WEIGHTS,
            "weights_version": weights_version, "locations": [l for l in (locations or []) if l], "items": items,

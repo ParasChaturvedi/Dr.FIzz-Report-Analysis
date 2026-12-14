@@ -5,6 +5,7 @@
 // Planning only — no engine execution, no Browserless. Same GEO_ADMIN_SECRET guard.
 // ─────────────────────────────────────────────────────────────────────────────
 import { regenerateGeoPrompts } from "@/lib/seo/geo/promptService";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -15,7 +16,7 @@ function authed(req) {
   return (req.headers.get("x-geo-admin-secret") || "") === secret;
 }
 
-export async function POST(req) {
+async function POST_handler(req) {
   if (!authed(req)) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
@@ -28,3 +29,6 @@ export async function POST(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

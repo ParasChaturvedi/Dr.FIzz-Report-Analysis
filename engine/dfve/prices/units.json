@@ -1,0 +1,10 @@
+{
+  "version": "units-unset",
+  "note": "Contract rates for providers that do not report a cost per call. Empty until the owner supplies the contract rates (decision D8): until then these events record their units (rows, bytes, calls) with real_cost_usd null and are shown as 'unknown (rate not set)', never a guessed number. Fill a rate as a number in USD per unit and bump version.",
+  "rates": {
+    "moz": {"unit": "row", "usd_per_unit": null},
+    "apyhub": {"unit": "atom", "usd_per_unit": null},
+    "proxy": {"unit": "gb", "usd_per_unit": null},
+    "rapidapi": {"unit": "call", "usd_per_unit": null}
+  }
+}

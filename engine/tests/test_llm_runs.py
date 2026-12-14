@@ -149,7 +149,7 @@ class FakeDfs:
         self.calls = []
         self.refuse_country = refuse_country
 
-    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate):
+    def __call__(self, endpoint, task, *, host, site_id, job_id, estimate, **_):
         self.calls.append((endpoint, dict(task)))
         if self.refuse_country and task.get("web_search_country_iso_code") == self.refuse_country and "claude" in endpoint:
             raise dataforseo.DfsError("DataForSEO task error 40501: Invalid Field: 'web_search_country_iso_code'.")

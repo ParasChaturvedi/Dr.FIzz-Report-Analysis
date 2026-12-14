@@ -14,6 +14,12 @@
 //      answer (signup_wall, login_wall, challenge, incomplete_answer, parse_failed).
 //
 // Selectors were calibrated against real pages captured on the VPS on 2026-12-10.
+//
+// 3. Private mode (owner rule 2026-12-10): every prompt runs in a temporary chat, incognito, a
+//    logged-out page or a stateless search, so no answer is shaped by earlier prompts, history,
+//    memory or personalization. readPrivacySignals(doc, spec) reads the page state before the
+//    prompt is typed (in page, self-contained) and privateModeVerdict(engine, signals) decides the
+//    private_mode, or "not_private" when it cannot be confirmed (the prompt is then not asked).
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Interface text that means "no answer was really shown". Matched on the page text OUTSIDE the
@@ -45,6 +51,10 @@ export const ENGINE_SPECS = {
     ignoreVisibility: true,
     completeClosest: '[data-complete="true"]',
     ownDomains: ["google.com", "google.co.in", "gstatic.com", "googleusercontent.com", "googleapis.com"],
+    privacy: {
+      loggedInSel: 'a[aria-label^="Google Account"],a[href*="accounts.google.com/SignOutOptions"]',
+      loggedOutSel: 'a[href*="accounts.google.com/ServiceLogin"]',
+    },
   },
   gemini: {
     engine: "gemini",
@@ -60,6 +70,16 @@ export const ENGINE_SPECS = {
     completeSel: 'copy-button, button[aria-label="Copy"], message-actions',
     stopSel: 'button[aria-label="Stop response"],button[aria-label="Stop generating"],button[data-test-id="stop-button"]',
     ownDomains: ["google.com", "gstatic.com", "googleusercontent.com", "googleapis.com"],
+    // Logged out (the stored Google session is expired): a "Sign in" button and no account avatar.
+    // Logged in: a temporary chat is required (its notice says it will not appear in recent chats).
+    privacy: {
+      priorTurnSel: "user-query",
+      loggedOutButtonRx: "^sign in$",
+      loggedInSel: 'a[aria-label^="Google Account"]',
+      privateTextRx: "temporary chat[\\s\\S]{0,200}(won.t|will not) (appear|be saved)|(won.t|will not) (appear|be saved)[\\s\\S]{0,120}temporary chat",
+      privateButtonRx: "^(turn off |exit |close )temporary chat",
+      enableButtonRx: "^temporary chat$",
+    },
   },
   chatgpt: {
     engine: "chatgpt",
@@ -75,6 +95,17 @@ export const ENGINE_SPECS = {
     completeAttr: "data-message-complete",
     stopSel: 'button[data-testid="stop-button"],button[aria-label="Stop streaming"],button[aria-label*="Stop generating" i]',
     ownDomains: ["chatgpt.com", "openai.com", "oaiusercontent.com", "oaistatic.com"],
+    // Logged out: "Log in" / "Sign up for free" buttons (no account, no memory, no history).
+    // Logged in: the prompt must run in a Temporary Chat (?temporary-chat=true), whose start screen
+    // says it will not appear in history or use/update memory.
+    privacy: {
+      priorTurnSel: '[data-message-author-role="user"]',
+      loggedOutButtonRx: "^(log in|sign up for free|sign up)$",
+      loggedInSel: '[data-testid="accounts-profile-button"],[data-testid="profile-button"]',
+      privateTextRx: "temporary chat[\\s\\S]{0,300}(won.t|will not) appear in (your )?history|(won.t|will not) appear in (your )?history[\\s\\S]{0,200}memory",
+      privateButtonRx: "^turn off temporary chat",
+      privateUrlRx: "[?&]temporary-chat=true",
+    },
   },
   perplexity: {
     engine: "perplexity",
@@ -83,11 +114,31 @@ export const ENGINE_SPECS = {
     pick: "longest",
     minRootText: 1,
     textSels: [],
-    dropSel: '[data-testid*="citation" i] .sr-only',
+    // Inline source chips ("tallysolutions +1") are not answer text; their URL is read from
+    // data-pplx-citation-url (the chip often has no <a> at all on the logged-in page).
+    dropSel: '[data-testid*="citation" i] .sr-only,[data-pplx-citation-url],[data-testid="trusted-citation-check"]',
     linkScope: "root",
+    citeAttr: "data-pplx-citation-url",
     extraLinkSels: ['[data-testid*="source" i] a[href]', 'div:has(> [data-testid="sources-list"]) a[href]'],
+    // The answer's action bar renders once the answer is finished.
+    completeDocSel: 'button[aria-label="Helpful"],button[aria-label="Not helpful"],button[aria-label="Fork"]',
     stopSel: 'button[aria-label*="Stop" i]',
+    // The full source list ("10 sources") is the thread's Links tab; the collector opens it once the
+    // answer is complete and reads it with extractSourcesPanel (the answer node is gone on that tab).
+    sourcesTabRx: "^links$",
+    answerTabRx: "^answer$",
+    sourcesPanelSel: '[role="tabpanel"] a[href]',
     ownDomains: ["perplexity.ai", "pplx.ai"],
+    // Logged in (bot account): Incognito ("You're incognito", the toggle then reads "Exit incognito").
+    // The toggle lives in the page session only: a new page starts non-incognito, so it is switched on
+    // for every prompt. Logged out: "Sign in"/"Sign up" buttons (no account at all).
+    privacy: {
+      priorTurnSel: '[id^="markdown-content"],div.prose',
+      loggedOutButtonRx: "^(sign in|sign up|log in|sign in or create an account)$",
+      privateButtonRx: "^exit incognito$",
+      privateTextRx: "you(?:'|’)re incognito",
+      enableButtonRx: "^use incognito",
+    },
   },
 };
 
@@ -155,12 +206,22 @@ export function extractAnswerDom(doc, spec) {
     links.push({ url: abs, title: title.slice(0, 300) });
   };
   if (root) q(spec.linkScope === "text" ? textRoot : root, "a[href]").forEach(pushLink);
+  if (root && spec.citeAttr) {
+    q(root, "[" + spec.citeAttr + "]").forEach(function (el) {
+      var u = el.getAttribute(spec.citeAttr) || "";
+      if (!/^https?:/i.test(u)) return;
+      var lab = q(el, "[aria-label]").map(function (n) { return n.getAttribute("aria-label") || ""; }).filter(function (t) { return t && !/^trusted domain$/i.test(t); })[0];
+      var title = String(lab || el.textContent || "").replace(/\+\d+\s*$/, "").replace(/\s+/g, " ").trim();
+      links.push({ url: u, title: title.slice(0, 300) });
+    });
+  }
   (spec.extraLinkSels || []).forEach(function (sel) { q(doc, sel).forEach(pushLink); });
 
   var complete = false;
   if (root && spec.completeAttr) complete = root.hasAttribute(spec.completeAttr) && root.getAttribute(spec.completeAttr) !== "false";
   if (root && !complete && spec.completeClosest) complete = !!root.closest(spec.completeClosest) || q(root, spec.completeClosest).length > 0;
   if (root && !complete && spec.completeSel) complete = q(root, spec.completeSel).length > 0;
+  if (root && !complete && spec.completeDocSel) complete = q(doc, spec.completeDocSel).length > 0;
   var generating = false;
   if (spec.stopSel) generating = q(doc, spec.stopSel).some(function (b) { return !invisible(b); });
 
@@ -174,6 +235,70 @@ export function extractAnswerDom(doc, spec) {
 // Playwright form: one expression string, so the function travels as source text.
 export function inPageExpression(spec) {
   return "(" + extractAnswerDom.toString() + ")(document, " + JSON.stringify(spec) + ")";
+}
+
+// The engine's separate source list (Perplexity's Links tab): [{url, title}]. Self-contained like
+// extractAnswerDom. A card holds the site name, the URL and the page title; the title is its first
+// text line that is neither the URL nor the bare site name.
+export function extractSourcesPanel(doc, spec) {
+  var out = [];
+  if (!spec.sourcesPanelSel) return out;
+  var base = doc.baseURI && /^https?:/.test(doc.baseURI) ? doc.baseURI : spec.base;
+  var nodes; try { nodes = Array.prototype.slice.call(doc.querySelectorAll(spec.sourcesPanelSel)); } catch (e) { nodes = []; }
+  nodes.forEach(function (a) {
+    var href = a.getAttribute("href") || "";
+    if (!href || /^(#|javascript:|mailto:|tel:)/i.test(href)) return;
+    var abs; try { abs = new URL(href, base).href; } catch (e) { return; }
+    var leaves = [];
+    var walk = function (n) {
+      if (n.nodeType === 3) { var t = String(n.textContent || "").replace(/\s+/g, " ").trim(); if (t) leaves.push(t); return; }
+      if (n.nodeType !== 1 || /^(SCRIPT|STYLE|SVG|svg|IMG)$/.test(n.tagName)) return;
+      for (var c = n.firstChild; c; c = c.nextSibling) walk(c);
+    };
+    walk(a);
+    var host = ""; try { host = new URL(abs).hostname.replace(/^www\./, ""); } catch (e) {}
+    var title = leaves.filter(function (t) { return !/^https?:\/\//i.test(t) && t.length > 3 && host.indexOf(t.toLowerCase()) !== 0 && t.toLowerCase() !== host; })[0] || a.getAttribute("aria-label") || "";
+    out.push({ url: abs, title: String(title).slice(0, 300) });
+  });
+  return out.slice(0, 100);
+}
+
+export function sourcesPanelExpression(spec) {
+  return "(" + extractSourcesPanel.toString() + ")(document, " + JSON.stringify(spec) + ")";
+}
+
+// Page state that decides the private mode, read BEFORE the prompt is typed. Self-contained.
+//   loggedOutUi: the page shows log-in / sign-up controls (no account in use)
+//   loggedInUi:  the page shows the account control
+//   privateUi:   the engine's own temporary / incognito marker is on
+//   priorTurns:  earlier prompts or answers visible in this chat (must be 0)
+export function readPrivacySignals(doc, spec) {
+  var p = spec.privacy || {};
+  var q = function (sel) { if (!sel) return []; try { return Array.prototype.slice.call(doc.querySelectorAll(sel)); } catch (e) { return []; } };
+  var win = doc.defaultView;
+  var shown = function (el) {
+    if (typeof el.checkVisibility === "function") return el.checkVisibility({ visibilityProperty: true });
+    try { var st = win && win.getComputedStyle ? win.getComputedStyle(el) : null; return !st || (st.display !== "none" && st.visibility !== "hidden"); } catch (e) { return true; }
+  };
+  var label = function (el) { return String(el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim(); };
+  var controls = q('button,a,[role="button"],[role="menuitem"]').filter(shown);
+  var anyLabel = function (rx) { if (!rx) return false; var r = new RegExp(rx, "i"); return controls.some(function (el) { return r.test(label(el)); }); };
+  var anySel = function (sel) { return q(sel).some(shown); };
+  var bodyText = String((doc.body && (doc.body.innerText || doc.body.textContent)) || "").replace(/\s+/g, " ");
+  var url = String((doc.location && doc.location.href) || "");
+  return {
+    loggedOutUi: anyLabel(p.loggedOutButtonRx) || anySel(p.loggedOutSel),
+    loggedInUi: anySel(p.loggedInSel),
+    privateUi: anyLabel(p.privateButtonRx) || (p.privateTextRx ? new RegExp(p.privateTextRx, "i").test(bodyText) : false),
+    canEnable: anyLabel(p.enableButtonRx),
+    priorTurns: q(p.priorTurnSel).filter(function (e) { return String(e.textContent || "").trim().length > 0; }).length,
+    onPrivateUrl: p.privateUrlRx ? new RegExp(p.privateUrlRx, "i").test(url) : false,
+    url: url.slice(0, 300),
+  };
+}
+
+export function privacyExpression(spec) {
+  return "(" + readPrivacySignals.toString() + ")(document, " + JSON.stringify(spec) + ")";
 }
 
 // ── 2. Node side ─────────────────────────────────────────────────────────────
@@ -301,4 +426,48 @@ export function finalizeExtraction(engine, raw, { prompt = "", resolved = {}, fi
   if (unresolved) parse_confidence = Math.min(parse_confidence, 0.7);
   if (wall) parse_confidence = Math.min(parse_confidence, 0.6);
   return { answerText: text.slice(0, 8000), citation_details: citation_details.slice(0, 50), parse_confidence };
+}
+
+// ── 3. Private-mode verdict (plain Node) ─────────────────────────────────────
+export const PRIVATE_MODES = ["temporary", "incognito", "logged_out", "stateless"];
+
+// Logged-in state from the page controls first (what the chat actually runs as), then the engine's
+// session endpoint (apiUser) when the page is ambiguous. null = cannot tell.
+// opts.apiSession: apiUser came from the engine's own session endpoint (chatgpt, perplexity). Then a
+// "Log in"/"Sign up" control on the page never outweighs an account the endpoint reports: an upsell
+// button on a logged-in page must not pass as logged out (fail closed: null).
+export function resolveLoggedIn({ loggedOutUi = false, loggedInUi = false } = {}, apiUser = null, { apiSession = false } = {}) {
+  if (loggedInUi && !loggedOutUi) return true;
+  if (loggedOutUi && !loggedInUi) return apiSession && apiUser === true ? null : false;
+  return typeof apiUser === "boolean" ? apiUser : null;
+}
+
+// signals: readPrivacySignals() output plus loggedIn (resolveLoggedIn). Returns
+// { ok:true, private_mode } or { ok:false, error_code:"not_private", reason }.
+export function privateModeVerdict(engine, s = {}) {
+  const no = (reason) => ({ ok: false, error_code: "not_private", reason });
+  if (Number(s.priorTurns) > 0) return no("earlier prompts or answers are visible in this chat");
+  const li = s.loggedIn;
+  switch (engine) {
+    case "aioverviews":
+      // Google Search is per query; only a signed-in Google account adds history/personalization.
+      if (li === true) return no("a Google account is signed in on the search page");
+      return li === false ? { ok: true, private_mode: "stateless" } : no("could not tell whether a Google account is signed in");
+    case "claude":
+      return { ok: true, private_mode: "stateless" }; // API request: no account memory or history
+    case "chatgpt":
+      if (li === false) return { ok: true, private_mode: "logged_out" };
+      if (li === true) return s.onPrivateUrl && s.privateUi ? { ok: true, private_mode: "temporary" } : no("Temporary Chat could not be confirmed on the logged-in page");
+      return no("could not tell whether the page is logged in");
+    case "perplexity":
+      if (s.privateUi) return { ok: true, private_mode: "incognito" };
+      if (li === false) return { ok: true, private_mode: "logged_out" };
+      return no("Incognito could not be confirmed on the logged-in page");
+    case "gemini":
+      if (li === false) return { ok: true, private_mode: "logged_out" };
+      if (li === true) return s.privateUi ? { ok: true, private_mode: "temporary" } : no("Temporary chat could not be confirmed on the logged-in page");
+      return no("could not tell whether the page is logged in");
+    default:
+      return no(`no private-mode check for ${engine}`);
+  }
 }

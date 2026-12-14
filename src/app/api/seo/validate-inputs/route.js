@@ -18,6 +18,8 @@
 import { collectPublicSignals } from "@/lib/perplexity/publicSignals";
 import { claudeChat } from "@/lib/claude/client";
 import { extractJsonObjectLoose } from "@/lib/perplexity/utils";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -37,7 +39,7 @@ function competitorList(cd) {
   return arr.map((c) => String(typeof c === "string" ? c : c?.name || c?.domain || c?.brand || "").trim()).filter(Boolean).slice(0, 12);
 }
 
-export async function POST(req) {
+async function POST_handler(req) {
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
 
@@ -126,6 +128,9 @@ Only raise issues you are reasonably confident about. If everything is consisten
       counts: { total: issues.length, high: issues.filter((i) => i.severity === "high").length, medium: issues.filter((i) => i.severity === "medium").length, low: issues.filter((i) => i.severity === "low").length },
     });
   } catch (e) {
-    return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 200 });
+    return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200), ...(isClaudeCapError(e) ? { ai_paused: true } : {}) }, { status: 200 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

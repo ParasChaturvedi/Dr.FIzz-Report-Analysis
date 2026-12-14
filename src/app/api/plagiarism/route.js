@@ -2,6 +2,7 @@
 import { NextResponse } from "next/server";
 import { checkPlagiarismWithClaude } from "@/lib/claude/pipeline";
 
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
 export const runtime = "nodejs";
 
 function clampPct(n) {
@@ -92,6 +93,8 @@ export async function POST(req) {
       { status: 200 }
     );
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     return NextResponse.json(
       { error: e?.message || "Failed to check plagiarism" },
       { status: 500 }

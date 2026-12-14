@@ -1,12 +1,13 @@
 // src/app/api/seo/onpage-audit/route.js
 import { NextResponse } from "next/server";
 import { fetchOnPageAudit } from "@/lib/seo/dataforseo";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime = "nodejs";
 // Allow up to 60 seconds for this slow audit
 export const maxDuration = 60;
 
-export async function POST(request) {
+async function POST_handler(request) {
   try {
     const body = await request.json().catch(() => ({}));
     const { domain } = body || {};
@@ -31,3 +32,6 @@ export async function POST(request) {
     return NextResponse.json({ ok: false, error: err?.message || "Audit failed" }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

@@ -17,7 +17,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, apply_followup, clarity_pull, config, geo, google_pull, jobs, paid_cache, ranks, recheck, ui_check
+from . import analyze, apply_followup, clarity_pull, config, cost_events, geo, google_pull, jobs, paid_cache, ranks, recheck, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
@@ -148,18 +148,48 @@ def work_one(worker_id: str) -> bool:
     if not job:
         return False
     log.info("job %s %s site=%s attempt=%s", job["_id"], job["type"], job["site_id"], job["attempts"])
+    scope = stamp_cost_scope(job)
     with jobs.Lease(job, worker_id) as lease:
         try:
-            # Claude calls made by this job are written to the cost ledger for its site.
-            with paid_cache.claude_context(job["site_id"], job.get("host") or "", job["_id"]):
+            # Paid calls made by this job are written to the cost ledgers for its site: ve_cost_ledger (caps) through
+            # the Claude site context, and ve_cost_events / ve_cost_pulls (REF-06) through the cost scope.
+            with cost_events.cost_scope(scope), paid_cache.claude_context(job["site_id"], job.get("host") or "", job["_id"]):
                 result = HANDLERS[job["type"]](job, lease)
         except Exception as e:  # noqa: BLE001 - recorded on the job, then retried
             log.error("job %s failed: %s", job["_id"], traceback.format_exc())
             jobs.fail(job, worker_id, f"{type(e).__name__}: {e}", retry=True)
+            if scope and job.get("attempts", 0) >= config.MAX_ATTEMPTS:
+                cost_events.close_if_done(scope["pull_id"], job["_id"])
             return True
+    # Clients never see a cost (REF-05/06): money fields of the result go to result.internal (admin only).
+    result = cost_events.client_safe(result)
     jobs.finish(job, worker_id, result)
+    if scope:
+        cost_events.close_if_done(scope["pull_id"], job["_id"])
     log.info("job %s done %s", job["_id"], result)
     return True
+
+
+def stamp_cost_scope(job: dict) -> dict | None:
+    """The job's cost scope (cost_events.pull_for_job), written onto its payload (pull_id, trigger, user) so a job it
+    queues again (inventory wait, retries) and the geo job after it join the same pull. Never raises."""
+    try:
+        scope = cost_events.pull_for_job(job)
+    except Exception as e:  # noqa: BLE001
+        log.warning("cost scope not set for job %s: %s", job.get("_id"), type(e).__name__)
+        return None
+    try:
+        fields = cost_events.payload_fields(scope)
+        p = job.get("payload")
+        new = {k: v for k, v in fields.items() if (p or {}).get(k) != v}
+        if new:
+            # A job queued with no payload object gets one (a $set into a null payload would fail).
+            upd = {f"payload.{k}": v for k, v in new.items()} if isinstance(p, dict) else {"payload": dict(new)}
+            col("ve_jobs").update_one({"_id": job["_id"]}, {"$set": upd})
+            job["payload"] = {**(p or {}), **new}
+    except Exception as e:  # noqa: BLE001
+        log.warning("cost scope not stamped on job %s: %s", job.get("_id"), type(e).__name__)
+    return scope
 
 
 def main() -> None:
@@ -185,6 +215,7 @@ def main() -> None:
         if not a.no_schedule and time.time() - last_sched > SCHEDULE_EVERY and jobs.try_lock(SCHEDULER_LOCK, worker_id, SCHEDULE_EVERY * 2):
             try:
                 jobs.reap()
+                cost_events.close_stale()
                 q = schedule()
                 if q:
                     log.info("queued %s analysis job(s)", q)

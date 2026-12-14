@@ -20,7 +20,12 @@ prices (the same ones the calls reserve):
 and is compared with budget.get_budget(host, "dataforseo"), get_budget(host, "anthropic") and
 get_global_budget("anthropic"), counting money held by calls in flight (budget.held_usd). When any limit would
 be passed the WHOLE refresh is refused: no paid call at all, the job result carries {refresh: {refused: true,
-message, skipped}} and one ve_refresh_audit doc is written in the shape refreshCore.js uses."""
+message, skipped}} and one ve_refresh_audit doc is written in the shape refreshCore.js uses.
+
+Owner decision D3 (2026-12-11): a re-pull refresh re-pulls ALL paid data (ranked keywords, keyword ideas and overview,
+LLM mentions, Bing ranks, one extra AI answer pass, and the suggested text); only the prompt set is reused, so the AI
+answers stay comparable. Each refresh's real spend is in ve_cost_pulls (cost_events.py), pull id refresh:<job id>
+unless the app gave one. Messages with amounts are admin only: clients get client_message (REF-05)."""
 from __future__ import annotations
 
 import math
@@ -35,6 +40,7 @@ AUDIT = "ve_refresh_audit"
 DEFAULT_ANSWER_CHARS = 6000
 EXTRACT_PROMPT_CHARS = 600  # the extraction instruction around the answers
 EXTRACT_MAX_TOKENS = 8000   # llm_runs.extract_brands_status max_tokens
+CLIENT_REFUSED = "Refresh not started: it is temporarily unavailable. Nothing paid was pulled and the current data stays."
 
 
 def _now() -> datetime:
@@ -181,12 +187,14 @@ def check(host: str, est: dict, now: datetime | None = None) -> dict:
         over("anthropic", budget.get_budget(h, "anthropic"), budget.held_usd({"host": h, "provider": "anthropic"}), h)
         over("anthropic", budget.get_global_budget("anthropic"), budget.held_usd({"provider": "anthropic"}), "all websites")
     if not lines:
-        return {"ok": True, "message": None, "skipped": [], "lines": []}
+        return {"ok": True, "message": None, "client_message": None, "skipped": [], "lines": []}
     listed = ", ".join(f"{s['label']} (about {_usd(s['usd'])})" for s in skipped) or "all paid parts"
     reset = paid_cache.next_month_start(now)
     msg = (f"Refresh not started. {' '.join(lines)} If it ran now these parts would be skipped: {listed}. "
            f"Nothing paid was pulled and the current data stays. The limit resets on {_day(reset)}, or the admin can raise it.")
-    return {"ok": False, "message": msg, "skipped": skipped, "lines": lines}
+    # Two messages (REF-05): message (amounts, limits, skipped parts) is for the admin and the audit only; clients get
+    # client_message, which names no amount, no limit and no cadence.
+    return {"ok": False, "message": msg, "client_message": CLIENT_REFUSED, "skipped": skipped, "lines": lines}
 
 
 def gate(site: dict, job: dict, now: datetime | None = None) -> dict:
@@ -197,7 +205,8 @@ def gate(site: dict, job: dict, now: datetime | None = None) -> dict:
     host = budget.bare_host(site.get("host") or site.get("site_url") or "")
     est = estimate(site, _prompt_set_version(site["site_id"], payload), now)
     res = check(host, est, now)
-    out = {"ok": res["ok"], "estimate": est, "message": res["message"], "skipped": res["skipped"]}
+    out = {"ok": res["ok"], "estimate": est, "message": res["message"], "client_message": res["client_message"],
+           "skipped": res["skipped"]}
     if not res["ok"]:
         col(AUDIT).insert_one({"site_id": site["site_id"], "host": host, "event": "refresh_refused", "at": now, "by": "engine",
                                "role": "engine", "job_id": str(job.get("_id")) if job.get("_id") is not None else None,

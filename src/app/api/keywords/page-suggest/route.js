@@ -4,6 +4,8 @@ import { getKeywordsForPage } from "@/lib/claude/pipeline";
 import { normalizeHost } from "@/lib/perplexity/utils";
 import { claudeChat } from "@/lib/claude/client";
 import { extractJsonObjectLoose } from "@/lib/perplexity/utils";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime = "nodejs";
 
@@ -138,7 +140,7 @@ For EACH keyword, return example pages (blogs/pages) with url/title/snippet.
   return out;
 }
 
-export async function POST(req) {
+async function POST_handler(req) {
   try {
     const body = await req.json().catch(() => ({}));
 
@@ -223,9 +225,14 @@ export async function POST(req) {
       { status: 200 }
     );
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     return NextResponse.json(
       { error: e?.message || "Page keyword suggest failed" },
       { status: 500 }
     );
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

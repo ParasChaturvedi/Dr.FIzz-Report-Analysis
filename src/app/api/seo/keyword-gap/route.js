@@ -8,8 +8,10 @@ import { getCached, putCached } from "@/lib/cache/mongo";
 import { logUsage } from "@/lib/cache/usage";
 import { locationNameForCountry } from "@/lib/seo/market";
 import { extractGeography } from "@/lib/seo/doctor-fizz-logic";
+import { dfsFetch } from "@/lib/cost/dfs"; // REF-06: real DataForSEO cost per task into the ledger
 
 export const runtime    = "nodejs";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 export const maxDuration = 120;   // several sequential DataForSEO calls (+ place-based volume); headroom so a slow chain still reaches putCached
 
 function getAuth() {
@@ -20,7 +22,7 @@ function getAuth() {
 }
 
 async function dfsPost(endpoint, payload, auth) {
-  const res = await fetch(`https://api.dataforseo.com/v3/${endpoint}`, {
+  const res = await dfsFetch(`https://api.dataforseo.com/v3/${endpoint}`, {
     method:  "POST",
     headers: { Authorization: auth, "Content-Type": "application/json" },
     body:    JSON.stringify(payload),
@@ -281,7 +283,7 @@ function buildLocationCandidates(seeds, locationName, countryCode) {
 }
 
 // ── Main keyword gap analysis ─────────────────────────────────────────────────
-export async function POST(request) {
+async function POST_handler(request) {
   const auth = getAuth();
   if (!auth) {
     return NextResponse.json({ error: "DataForSEO credentials not configured" }, { status: 500 });
@@ -446,3 +448,6 @@ export async function POST(request) {
   await logUsage({ domain: target, api: "keyword-gap", costUSD: 0.23, cached: false });
   return NextResponse.json(out);
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

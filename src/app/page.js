@@ -18,6 +18,7 @@ import SitesPanel from "./components/admin/SitesPanel";
 import AdminConsole from "./components/admin/AdminConsole";
 import { useAuthUser } from "./components/auth/authContext";
 import { prefetchOpportunitiesAndContent } from "@/lib/prefetch-opportunities";
+import { ensureReportPull, installPullHeaders } from "@/lib/cost/clientPull";
 
 /* ---------- Mobile-only compact steps: 3 / 2 with dotted connectors ---------- */
 function MobileStepsThreeTwo({ currentStep }) {
@@ -312,6 +313,9 @@ export default function Home() {
     if (typeof currentStep === "number" && currentStep < 6) setCurrentStep((s) => s + 1);
   };
 
+  // REF-06: report API calls of this tab carry the run's pull id.
+  useEffect(() => { installPullHeaders(); }, []);
+
   const handleBackStep = () => {
     if (currentStep === "5b") return setCurrentStep(6);
     if (typeof currentStep === "number" && currentStep > 1) setCurrentStep((s) => s - 1);
@@ -334,6 +338,9 @@ export default function Home() {
     } catch {}
 
     clearBootstrapCache();
+
+    // REF-06: this run's own cost pull; every report call of this website carries its id (x-df-pull).
+    if (cleanWebsite) ensureReportPull(cleanWebsite).catch(() => {});
 
     setIsInfoOpen(true);
     setIsPinned(true);

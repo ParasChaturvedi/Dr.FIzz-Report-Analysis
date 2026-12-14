@@ -3,6 +3,8 @@ import { NextResponse } from "next/server";
 import { getSiteProfile, getKeywordsFromProfile, getCompetitorsFromProfile } from "@/lib/claude/pipeline";
 import { normalizeHost } from "@/lib/perplexity/utils";
 import { cacheGet, cacheSet } from "@/lib/perplexity/cache";
+import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime     = "nodejs";
 export const maxDuration = 120; // Vercel: Claude bootstrap can take ~60-90s
@@ -13,7 +15,7 @@ function makeKey(domain, industry, location) {
     .join("|");
 }
 
-export async function POST(req) {
+async function POST_handler(req) {
   try {
     const body = await req.json().catch(() => ({}));
     const domain = normalizeHost(body.domain || body.site || body.url || "");
@@ -51,6 +53,8 @@ export async function POST(req) {
     cacheSet(`bootstrap:${cacheKey}`, payload);
     return NextResponse.json(payload);
   } catch (e) {
+    // Monthly Claude limit reached: say so plainly (the UI shows this message), never a made up answer.
+    if (isClaudeCapError(e)) return NextResponse.json({ ok: false, error: e.message, ai_paused: true }, { status: 503 });
     // Perplexity / upstream fetches may be aborted in dev (Fast Refresh / server restart) or by timeouts.
     // Treat AbortError as a retriable timeout instead of an internal server error.
     const msg = String(e?.message || "");
@@ -72,3 +76,6 @@ export async function POST(req) {
     return NextResponse.json({ error: clientMsg }, { status: 500 });
   }
 }
+
+// REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
+export const POST = withReportCost(POST_handler);

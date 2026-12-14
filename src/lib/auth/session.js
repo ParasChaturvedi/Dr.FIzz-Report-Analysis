@@ -34,6 +34,7 @@ export async function ensureAuthIndexes() {
   try {
     const u = await usersCol();
     if (u) await u.createIndex({ email: 1 }, { unique: true });
+    if (u) await u.createIndex({ googleId: 1 }, { sparse: true }).catch(() => {}); // Google sign in by account id
     const s = await sessionsCol();
     if (s) {
       await s.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // auto-cleanup expired sessions

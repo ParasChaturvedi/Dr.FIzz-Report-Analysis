@@ -11,9 +11,10 @@ from datetime import datetime, timezone
 
 from bson import ObjectId
 
+from contextlib import nullcontext as _nullcontext
 from datetime import timedelta
 
-from . import budget, config, copywriter, crawl, dataforseo, families, google_pull, paid_cache, profile, rec_merge, refresh, rules, scoring, signals
+from . import budget, config, copywriter, cost_events, crawl, dataforseo, families, google_pull, paid_cache, profile, rec_merge, refresh, rules, scoring, signals
 from .db import col
 
 # WordPress timezone / locale → DataForSEO location. If neither tells us the
@@ -118,6 +119,7 @@ def monthly_copy(site_id: str, host: str, want: list[dict], job: dict, lease, al
                 copy[str(it["key"])] = hit["data"]["text"]
                 at[str(it["key"])] = hit["fetched_at"]
                 reused += 1
+                cost_events.mark_cached("claude_copy", hit["fetched_at"])
             continue  # written (or rejected by the checks) earlier this month: no new call
         todo.append(it)
     info = {"written_now": 0, "reused_from_cache": reused, "deferred": 0, "backlog": 0, "claude_called": False, "backlog_keys": set()}
@@ -256,8 +258,10 @@ def run(job: dict, lease) -> dict:
                 refresh_info.update(estimate=est, parts=g["estimate"]["parts"])
             else:
                 no_paid = True
-                refresh_info = {"repull": False, "refused": True, "message": g["message"], "skipped": g["skipped"], "estimate": est}
-                notes.append(f"{g['message']} The crawl and the free checks still ran; no paid data was pulled, no suggested text "
+                # REF-05: the client message names no amount; the admin message (amounts, limits) ends up in result.internal.
+                refresh_info = {"repull": False, "refused": True, "message": g["client_message"], "admin_message": g["message"],
+                                "skipped": g["skipped"], "estimate": est}
+                notes.append(f"{g['client_message']} The crawl and the free checks still ran; no paid data was pulled, no suggested text "
                              "was written, and the AI answer pass was not queued.")
 
     # 1. crawl
@@ -299,6 +303,7 @@ def run(job: dict, lease) -> dict:
         if cached:
             keywords = cached.get("items") or []
             at = cached["created_at"] if cached["created_at"].tzinfo else cached["created_at"].replace(tzinfo=timezone.utc)
+            cost_events.mark_cached("ranked_keywords", at)
             dfs = {"status": "ok", "error": None, "row_count": cached.get("row_count"), "location_name": loc, "cost_usd": 0,
                    "cached": True, "fetched_at": at, "month_start": ms, "snapshot_id": str(cached["_id"]),
                    "note": f"Ranked keywords in {loc} pulled {at.date().isoformat()} (monthly); reused from the database, no new DataForSEO call."}
@@ -315,7 +320,9 @@ def run(job: dict, lease) -> dict:
                 keywords = r["items"]
                 snap.update(status="ok", error=None, row_count=len(keywords), total_count=r["total_count"], items=keywords, cost_usd=r["cost_usd"])
             except budget.CapReached as e:
-                snap.update(status="capped", error=str(e))
+                # The snapshot error is shown to clients (Data sources): no amounts there; the admin text is kept apart.
+                snap.update(status="capped", error="Keyword data was not pulled: this month's paid data limit for this website is reached.",
+                            error_admin=str(e))
             except dataforseo.DfsError as e:
                 snap.update(status="error", error=str(e))
         if not cached:
@@ -623,7 +630,9 @@ def run(job: dict, lease) -> dict:
         want.append({**item, "impact": sum(m["impact"] for m in g["members"])})
     want = sorted(want + long_items, key=lambda it: -it["impact"])  # stable: equal impact keeps the finding order
     kinds = {str(it["key"]): copywriter.item_kind(it) for it in want}
-    copy, copy_at, deferred, copy_info, copy_note = monthly_copy(site_id, host, want, job, lease, allow_call=not no_paid)
+    # D3 (2026-12-11): a re-pull refresh writes the suggested text again too (only the prompt set is reused).
+    with paid_cache.refresh_scope(refresh.since(job), paid_cache.COPY_REFRESH_KINDS) if repull else _nullcontext():
+        copy, copy_at, deferred, copy_info, copy_note = monthly_copy(site_id, host, want, job, lease, allow_call=not no_paid)
     backlog_keys = copy_info.pop("backlog_keys", set())
     if copy_note:
         notes.append(copy_note)
@@ -698,15 +707,22 @@ def run(job: dict, lease) -> dict:
     # one extra AI pass. A refused refresh queues no geo job: the weekly geo job runs as usual.
     from . import jobs
     if not no_paid:
-        geo_payload = {}
+        # REF-06: the geo job's spend joins this job's cost pull (same pull id, trigger and user).
+        cost_fields = cost_events.payload_fields()
+        geo_payload = dict(cost_fields)
         if rmode["refresh"]:
-            geo_payload = {"refresh": True, "repull": repull, "refresh_job_id": str(job["_id"]),
+            geo_payload = {**cost_fields, "refresh": True, "repull": repull, "refresh_job_id": str(job["_id"]),
                            "reuse_prompt_set": rmode["reuse_prompt_set"], "refresh_role": rmode["role"],
                            "refresh_since": refresh.since(job)}
         g_job = jobs.enqueue("geo", site_id, host, payload=geo_payload, requested_by="engine",
                              reason=f"after analyze {job['_id']}" + ("" if c["status"] == "ok" else f" (crawl {c['status']})"))
         # A geo job already queued (not running) takes the refresh flags, so the refresh is not lost behind it.
-        if geo_payload and (g_job.get("payload") or {}).get("refresh_job_id") != geo_payload["refresh_job_id"]:
+        g_job = g_job or {}
+        gp = g_job.get("payload") or {}
+        if cost_fields and not rmode["refresh"] and not gp.get("pull_id") and g_job.get("status") == "queued":
+            col("ve_jobs").update_one({"_id": g_job["_id"], "status": "queued", "payload.pull_id": {"$exists": False}},
+                                      {"$set": {f"payload.{k}": v for k, v in cost_fields.items()}})
+        if rmode["refresh"] and gp.get("refresh_job_id") != geo_payload["refresh_job_id"]:
             hit = col("ve_jobs").update_one({"_id": g_job["_id"], "status": "queued"},
                                             {"$set": {f"payload.{k}": v for k, v in geo_payload.items()}}).modified_count
             if not hit:  # the geo job already started: it runs without the refresh flags, so say so
@@ -714,11 +730,12 @@ def run(job: dict, lease) -> dict:
                              "were not run again; the next geo job runs as usual.")
                 if refresh_info is not None:
                     refresh_info["geo_queued"] = False
+                    refresh_info["geo_running_job_id"] = str(g_job["_id"])
 
-    return {"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
+    return cost_events.client_safe({"crawl_id": str(crawl_id), "crawl_status": c["status"], "crawl_error": c["error"], "pages": len(ok_pages), "fetched": len(pages),
             "findings": len(findings), "new_recommendations": len(docs), "merged": merge, "resolved": resolved, "reraised": reraised, "suggested_text": len(copy),
             "verified": verified, "applied_not_fixed": not_fixed, "linked_to_inventory": linked,
             "copy": {**copy_info, "backfilled": backfilled, "month": ms_label},
             "dataforseo": dfs, "google": gres, "data_used": {"search_console": bool(gsc_snap), "bing": bool(c["status"] == "ok" and latest_snapshot("ve_bing_snapshots", site_id)), "ga4": bool(ga4_snap), "wordpress_items": len(inv_items)}, "notes": notes, "ruleset_version": rv,
             "families": fam["status"], "family_findings": len(fam["findings"]),
-            "findings_dropped_no_evidence": dropped_ev, **({"refresh": refresh_info} if refresh_info is not None else {})}
+            "findings_dropped_no_evidence": dropped_ev, **({"refresh": refresh_info} if refresh_info is not None else {})})

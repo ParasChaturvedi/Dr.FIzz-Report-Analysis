@@ -24,7 +24,7 @@ from xml.etree import ElementTree
 import httpx
 from bs4 import BeautifulSoup
 
-from . import config, ruleset
+from . import config, cost_events, ruleset
 
 SITEMAP_PATHS = ["/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"]
 FEED_PATHS = ["/feed/", "/rss.xml"]
@@ -915,7 +915,7 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
         pages = [home]
         todo = [u for u in queue if u != base]
         with ThreadPoolExecutor(max_workers=config.CRAWL_WORKERS) as ex:
-            for i, p in enumerate(ex.map(lambda u: fetch_page(c, u, host), todo), 1):
+            for i, p in enumerate(ex.map(cost_events.run_in_scope(lambda u: fetch_page(c, u, host)), todo), 1):
                 p["in_sitemap"] = p["url"] in set(disc["sitemap_urls"])
                 pages.append(p)
                 if progress and i % 25 == 0:
@@ -945,7 +945,7 @@ def crawl_site(site_url: str, max_pages: int = config.MAX_PAGES, progress=None) 
             if progress:
                 progress("crawl", f"checking {len(targets)} linked URLs")
             with ThreadPoolExecutor(max_workers=config.CRAWL_WORKERS) as ex:
-                for u, res in zip(targets, ex.map(lambda u: head_final(c, u), targets)):
+                for u, res in zip(targets, ex.map(cost_events.run_in_scope(lambda u: head_final(c, u)), targets)):
                     link_status[u] = res[0]
                     link_checked[u] = res
         for p in pages:

@@ -9,14 +9,20 @@
 // that website until the next month.
 import { getCollection } from "@/lib/cache/mongo";
 import { bareHost } from "@/lib/plugin/apiKeys";
+import { CLAUDE_GLOBAL_CAP_DEFAULT_USD, CLAUDE_SITE_CAP_DEFAULT_USD, SITE_DEFAULT_HOST, globalDefaultUsd, siteDefaultUsd } from "@/lib/cost/claudeCap";
 
 export const DEFAULT_CAP_USD = 10; // Paras, 2026-12-07
 export const MAX_CAP_USD = 1000;
-// Claude (provider "anthropic") also has one monthly limit across every website (ENG-07): the ve_cost_caps doc
-// with host "*", else this default. Mirrors engine/dfve/config.py CLAUDE_GLOBAL_CAP_USD (and its
-// DFVE_CLAUDE_GLOBAL_CAP_USD default); scripts/test-claude-budget.mjs fails when they drift.
-export const CLAUDE_GLOBAL_CAP_USD = 300;
+// Claude (provider "anthropic") has one monthly limit across every website, app and engine together (ENG-07, owner
+// 2026-12-14): the ve_cost_caps doc with host "*", else env CLAUDE_GLOBAL_CAP_USD, else this default. A website's
+// Claude limit: its own ve_cost_caps doc, else the "*site*" doc (the admin's per website default), else env
+// CLAUDE_SITE_CAP_USD, else DEFAULT_CLAUDE_CAP_USD. Mirrors engine/dfve/config.py CLAUDE_GLOBAL_CAP_USD /
+// DEFAULT_CLAUDE_CAP_USD and engine/dfve/budget.py; scripts/test-claude-budget.mjs fails when they drift.
+// The app enforces it before every Claude call in src/lib/cost/claudeCap.js.
+export const CLAUDE_GLOBAL_CAP_USD = CLAUDE_GLOBAL_CAP_DEFAULT_USD; // 8
+export const DEFAULT_CLAUDE_CAP_USD = CLAUDE_SITE_CAP_DEFAULT_USD;  // 3
 export const GLOBAL_HOST = "*";
+export { SITE_DEFAULT_HOST };
 
 const capsCol = () => getCollection("ve_cost_caps");     // { host, provider, cost_cap_usd, updated_by, updated_at }
 const ledgerCol = () => getCollection("ve_cost_ledger"); // { host, site_id, provider, usd, endpoint, job_id, at } (engine writes)
@@ -30,6 +36,9 @@ export async function getBudgets(hosts, provider = "dataforseo") {
   const out = new Map();
   const [cc, lc] = await Promise.all([capsCol(), ledgerCol()]);
   const caps = cc && list.length ? await cc.find({ host: { $in: list }, provider }).toArray() : [];
+  // Claude: the admin's per website default ("*site*") when the website has no limit of its own.
+  const siteDefaultDoc = provider === "anthropic" && cc ? await cc.findOne({ host: SITE_DEFAULT_HOST, provider }) : null;
+  const providerDefault = provider === "anthropic" ? (siteDefaultDoc ? Number(siteDefaultDoc.cost_cap_usd) : siteDefaultUsd()) : DEFAULT_CAP_USD;
   // One pass: this month's spend and the all-time total per website.
   const since = monthStart();
   const spentRows = lc && list.length
@@ -47,7 +56,7 @@ export async function getBudgets(hosts, provider = "dataforseo") {
   const totalBy = new Map(spentRows.map((r) => [r._id, r.total]));
   for (const host of list) {
     const c = capBy.get(host);
-    const cap = c ? Number(c.cost_cap_usd) : DEFAULT_CAP_USD;
+    const cap = c ? Number(c.cost_cap_usd) : providerDefault;
     const spent = Math.round((spentBy.get(host) || 0) * 100) / 100;
     out.set(host, {
       host,
@@ -77,7 +86,7 @@ export async function globalBudgetOf(cc, lc, provider = "anthropic", now = new D
     { $match: { provider, at: { $gte: monthStart(now) } } },
     { $group: { _id: null, usd: { $sum: "$usd" } } },
   ]).toArray() : [];
-  const cap = c ? Number(c.cost_cap_usd) : CLAUDE_GLOBAL_CAP_USD;
+  const cap = c ? Number(c.cost_cap_usd) : globalDefaultUsd();
   const spent = Math.round((rows[0]?.usd || 0) * 100) / 100;
   return { host: GLOBAL_HOST, provider, month: monthKey(now), cost_cap_usd: cap, is_default: !c, spent_usd: spent, capped: spent >= cap };
 }

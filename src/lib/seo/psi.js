@@ -1,5 +1,6 @@
 // src/lib/seo/psi.js
 import { getOrFetch } from "../cache/mongo";
+import { recordFree } from "../cost/providers.js";
 
 const PSI_API_KEY = process.env.PSI_API_KEY;
 
@@ -63,6 +64,8 @@ async function _fetchPsiForStrategyLive(url, strategy = "mobile") {
 
       if (res.ok) {
         data = await res.json();
+        // REF-06: PageSpeed Insights is free (key quota); a $0 event so the part shows in the pull.
+        await recordFree({ provider: "google_psi", part: "psi", endpoint: `runPagespeed:${strategy}`, units: { calls: 1 }, http_status: res.status });
         break;
       }
 

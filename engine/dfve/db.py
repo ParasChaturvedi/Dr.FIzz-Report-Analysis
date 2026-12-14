@@ -1,4 +1,5 @@
-"""Mongo access. The engine writes only ve_* collections; it reads plugin_sites and plugin_inventory."""
+"""Mongo access. The engine writes only ve_* collections; it reads plugin_sites, plugin_inventory and
+plugin_api_keys, and (REF-06 cost attribution, cost_events.resolve_user) a narrow read of users {_id, email}."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -55,5 +56,7 @@ def ensure_indexes() -> None:
     col("ve_bing_ranks").create_index([("site_id", ASCENDING), ("month_start", ASCENDING), ("keyword", ASCENDING), ("location", ASCENDING)], unique=True)
     col("ve_clarity_daily").create_index([("site_id", ASCENDING), ("device", ASCENDING), ("date", DESCENDING)])
     col("ve_clarity_pulls").create_index([("site_id", ASCENDING), ("project_id", ASCENDING), ("date", DESCENDING)])
-    from . import paid_cache
+    from . import cost_events, paid_cache
     paid_cache.ensure_indexes()
+    # REF-06 cost ledger: ve_cost_events (one doc per paid call) and ve_cost_pulls (one doc per pull).
+    cost_events.ensure_indexes()

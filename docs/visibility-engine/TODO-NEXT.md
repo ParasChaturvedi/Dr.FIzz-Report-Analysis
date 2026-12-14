@@ -266,3 +266,16 @@ Checked against plugin HEAD c747ef7. Detail and evidence: PLUGIN-REQUIREMENTS-AU
 - [x] ENG-21 Clarity pulls daily, automatically.
 - [x] G05 Merge identical recommendations (same site + url + field + proposed text) into one rec. DEPLOYED 2026-12-10 00958be; prod migration rec_merge --write ran: 1 site, 0 duplicate groups, nothing changed.
 - [ ] CANON-01 (plugin) Remove the duplicate canonical automatically: when WordPress core AND the theme/other code both print rel=canonical on a page, DoctorFizz removes core's extra one ONLY on pages where the duplicate check saw 2; never leave a page with zero canonicals; Owner map shows it as fixed; undo switch in settings. Start after plugin wave wf_56e5750f-1f1 finishes (file overlap risk).
+
+## REF-05 Per-user refresh permission (owner 2026-12-10)
+- [ ] The admin sets each USER's refresh permission (Daily / Weekly / Every 2 weeks / Monthly) in the Admin console Users tab; it applies to all of that user's sites (per-site override stays in the Sites panel).
+- [ ] Everything (plugin data, tool/report data, content, metrics, paid pulls) is cached for 1 month; a user can pull fresh values only as often as their permission allows; otherwise the cache is served.
+- [ ] Clients never see the allowance controls, cost table, or costs; they only see "Refresh data" (enabled when allowed, with the next allowed date) and the data date.
+- [ ] Audit that the main report tool (website report generation, not only the plugin dashboard) also follows the monthly cache + permission.
+- Start after admin-full-crud (wf_a4698c37-b87) and the refresh cost-estimate fix finish (same files).
+
+## REF-06 Admin cost ledger per client (owner 2026-12-10)
+- [ ] Admin only: for every first data pull and every refresh, show who (user, site), date and time (IST), what was pulled (each part: keywords, ranks, backlinks, LLM mentions, AI answer runs per engine, Bing, Claude copy, crawl), and the REAL cost of each part as the provider reported it (DataForSEO task cost, Claude token usage x price, Moz, proxy bandwidth bytes), plus the total. Per-user and per-site totals by month. Never shown to clients.
+- Build together with REF-05 after admin-full-crud finishes.
+- [x] REF-06b (built 2026-12-14, uncommitted; GET /api/admin/costs/anthropic + CostsPanel "Anthropic invoice check", tests scripts/test-cost-gaps.mjs) Anthropic invoice reconciliation: ANTHROPIC_ADMIN_KEY set in Vercel Production (2026-12-11, by Paras). Build after REF-05/06: admin-only monthly job/API reads the Anthropic Admin Usage and Cost API, compares to ledger Claude totals per month (and per model), shows the difference in the admin Costs view. Never log or return the key.
+- [x] REF-06c (verified 2026-12-14: stage on every report event, CostsPanel per report breakdown; tests scripts/test-cost-gaps.mjs) (owner 2026-12-11): every report cost event carries stage = onboarding step 1..6 (taxonomy, bootstrap, keywords, competitors, geo prompts, validate) or report stage (validation, crawl, seo, gmb, competitors, keyword_gap, competitor_audit, geo_scan, strategic_plan, analysis); admin Costs view shows a per-report breakdown step 1 to final report with totals. Verify in the REF-05/06 build result; add if missing.
