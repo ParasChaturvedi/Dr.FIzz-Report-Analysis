@@ -333,3 +333,7 @@ Source: TODO-NEXT.md "Phase C" and audit section 11.4 (101 rows). All plugin rep
 - VPS runner engine side (VPS-03): vps_runs.py, config.py, llm_runs.py, measure.py deployed; `python -m dfve.vps_runs capabilities` = google_aio, gemini; DFVE_VPS_CLAUDE not set (Claude stays off on the VPS). VPS-01 and VPS-02 still open.
 - App (Vercel prod dpl_CeeH1rw8hwZvfhawW4jbe4FwtL9T on app.doctorfizz.com): not_applicable decisions with reason (recDecision.js + decide routes), refresh allowance/state/refresh actions (refreshCore.js, refreshPolicy.js, SitesPanel), live-check crawl rules, PDF and shortlist edit fixes, first analysis waits for the plugin inventory. REF-01 to REF-04 remain open (engine refresh handling not built yet).
 - Not shipped here (owned by other work): src/lib/seo/geo/** (collector.js, engineLock.js, extractors.js), scripts/geo-run-one.mjs, scripts/test-geo-extractors.mjs, scripts/fixtures/geo-extractors.
+
+## Deploy 2026-12-14 (9876096)
+- DEPLOYED 2026-12-14 9876096: admin full CRUD, refresh cost estimate fix, REF-05 per user refresh permission, REF-06 admin cost ledger (REF-06b Anthropic invoice reconciliation, REF-06c per stage costs), GEO private mode. App on Vercel (app.doctorfizz.com), engine on /opt/dfve-engine, GEO worker on /opt/drfizz. Live checks passed (admin and report APIs 401/405 signed out, engines google_aio, gemini, chatgpt, perplexity).
+- Open: Atlas cluster near the 500 collection cap (clean old drfizz_paritytest databases); on a reused prompt set a deselected prompt stays approved (by D3 design).
