@@ -1,0 +1,24 @@
+# Versioned facts table seed for India (TODO 5.3, compliance #14).
+#
+# Read on 14 Dec 2026 from the Income Tax Department page in source_url, which
+# states the AY 2026-27 figures (financial year from 1 Apr 2025). Earlier
+# versions are left out until an official page stating them is recorded;
+# nothing is estimated. Load with: .venv/bin/python -m dfve.facts seed
+#
+# The freshness family flags a page that states a superseded value next to one
+# of the fact's phrases, for human review only. It never edits a number.
+
+country: "in"
+country_names: ["India", "IN", "Bharat"]
+
+facts:
+  rebate_87a_new_regime_income_limit:
+    label: "Section 87A rebate income limit (new tax regime)"
+    unit: "INR"
+    phrases: ["87a", "section 87a", "rebate under section 87a"]
+    versions:
+      - version: 1
+        value: 1200000
+        note: "AY 2026-27, maximum rebate ₹60,000"
+        valid_from: "2025-04-01"
+        source_url: "https://www.incometax.gov.in/iec/foportal/help/individual/return-applicable-1"

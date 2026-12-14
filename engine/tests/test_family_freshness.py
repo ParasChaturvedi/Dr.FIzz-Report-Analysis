@@ -91,19 +91,19 @@ def test_facts_need_a_country(no_db_facts):
     a = page("https://s.com/a/", main_paragraphs=[{"text": "The National Living Wage is £11.44 an hour."}])
     res = freshness.evaluate(ctx([a], {"brand_name": "X"}))
     assert "freshness.fact_superseded" not in res["checked"] and not res["findings"]
-    res = freshness.evaluate(ctx([a], {"brand_name": "X", "locations": [{"country": "India"}]}))
-    assert "freshness.fact_superseded" not in res["checked"] and any("no facts table for India" in n for n in res["notes"])
+    res = freshness.evaluate(ctx([a], {"brand_name": "X", "locations": [{"country": "Brazil"}]}))
+    assert "freshness.fact_superseded" not in res["checked"] and any("no facts table for Brazil" in n for n in res["notes"])
 
 
 def test_seed_file_is_sourced_and_seeds_ve_facts():
     data = facts.load_files()["gb"]
     docs = facts.docs_from_file(data)
     assert docs and all(d["source_url"].startswith("https://www.gov.uk/") and d["valid_from"] and d["version"] for d in docs)
-    assert facts.country_code("United Kingdom") == "gb" and facts.country_code("India") is None
+    assert facts.country_code("United Kingdom") == "gb" and facts.country_code("Brazil") is None
     col(facts.COLLECTION).delete_many({"country": "gb"})
     try:
-        assert facts.seed() == {"gb": len(docs)}
-        assert facts.seed() == {"gb": len(docs)}, "seeding twice changes nothing"
+        assert facts.seed()["gb"] == len(docs)
+        assert facts.seed()["gb"] == len(docs), "seeding twice changes nothing"
         assert col(facts.COLLECTION).count_documents({"country": "gb"}) == len(docs)
         rows, src = facts.for_country("gb")
         assert src == "ve_facts" and len(rows) == len(docs)
@@ -111,7 +111,7 @@ def test_seed_file_is_sourced_and_seeds_ve_facts():
         assert tl["employer_ni_secondary_threshold"]["current"]["value"] == 5000
         assert tl["national_living_wage"]["current"]["value"] == 12.71
     finally:
-        col(facts.COLLECTION).delete_many({"country": "gb"})
+        col(facts.COLLECTION).delete_many({})
 
 
 def test_runs_through_framework(no_db_facts):
@@ -120,3 +120,37 @@ def test_runs_through_framework(no_db_facts):
     assert r["status"]["freshness"]["status"] == "ok"
     assert {f["rule_id"] for f in r["findings"]} == {"freshness.old_year", "freshness.fact_superseded"}
     assert all(f["apply_field"] is None for f in r["findings"])
+
+
+OFFICIAL = ("https://www.gov.uk/", "https://www.irs.gov/", "https://www.dol.gov/", "https://www.incometax.gov.in/")
+
+
+def test_every_seeded_market_is_sourced():
+    """Compliance #14: each market's facts carry an official source and a date; none are guessed."""
+    files = facts.load_files()
+    assert {"gb", "us", "in"} <= set(files)
+    for cc, data in files.items():
+        for d in facts.docs_from_file(data):
+            assert d["source_url"].startswith(OFFICIAL), (cc, d["key"], d["source_url"])
+            assert d["valid_from"] and d["version"] and d["unit"] in {"GBP", "USD", "INR", "percent"}
+    assert facts.country_code("United States") == "us" and facts.country_code("India") == "in"
+
+
+def test_us_standard_deduction_flagged_for_review(no_db_facts):
+    us = {"brand_name": "X", "locations": [{"country": "United States"}]}
+    a = page("https://s.com/a/", main_paragraphs=[{"text": "The standard deduction for single filers is $14,600."}])
+    ok = page("https://s.com/ok/", main_paragraphs=[{"text": "The standard deduction is $16,100 for 2026."}])
+    res = freshness.evaluate(ctx([a, ok], us))
+    f = by_key(res)
+    hits = f[("freshness.fact_superseded", a["url"])]["evidence"]["metrics"]["hits"]
+    assert [(h["key"], h["found"], h["current"]) for h in hits] == [("standard_deduction_single", "$14,600", "$16,100")]
+    assert ("freshness.fact_superseded", ok["url"]) not in f
+    assert not DASH.search(f[("freshness.fact_superseded", a["url"])]["problem"])
+
+
+def test_india_single_version_checks_but_flags_nothing(no_db_facts):
+    ind = {"brand_name": "X", "locations": [{"country": "India"}]}
+    a = page("https://s.com/a/", main_paragraphs=[{"text": "Under section 87A no tax is due up to ₹12,00,000."}])
+    res = freshness.evaluate(ctx([a], ind))
+    assert "freshness.fact_superseded" in res["checked"] and not by_key(res).get(("freshness.fact_superseded", a["url"]))
+    assert freshness._numbers("up to ₹12,00,000 and ₹7,00,000", "INR", ruleset.load()["families"]["freshness"]["thresholds"]) == [1200000.0, 700000.0]
