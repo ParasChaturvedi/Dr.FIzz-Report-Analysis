@@ -150,6 +150,25 @@ export function keyEventsText(t) {
   return `not known${reason ? `: ${reason}` : ""}`;
 }
 
+// Cover lines that must not contradict the pages that follow (QA F-07, 2026-12-14): a site with AI runs or a
+// weekly report never reads "no ... yet" just because an older record lacks the period or ruleset field.
+export function coverAiRuns(d) {
+  const aiP = d?.target?.ai_period || null;
+  if (aiP) {
+    const aiMonth = aiP.label || monthName(aiP.month_start || aiP.period);
+    return `${aiP.fallback_previous_month ? "cached from " : ""}${aiMonth || "unknown month"}, ${aiP.passes_done} of ${aiP.runs_planned} runs done`;
+  }
+  const n = (d?.target?.runs || []).length;
+  if (n) return `${n} AI answer run${n === 1 ? "" : "s"} recorded, month not tracked on these runs`;
+  return "no AI answer runs yet";
+}
+export function coverWeekRuleset(d) {
+  const cur = (d?.measure?.weeks || [])[0] || null;
+  const v = d?.measure?.ruleset_version || cur?.ruleset_version || null;
+  if (v) return v;
+  return cur ? "not recorded on this weekly report" : "no weekly report yet";
+}
+
 export function buildReportPdf(d, { now = new Date() } = {}) {
   const doc = new jsPDF({ unit: "pt", format: "a4", compress: true });
   const W = doc.internal.pageSize.getWidth();
@@ -229,11 +248,11 @@ export function buildReportPdf(d, { now = new Date() } = {}) {
   kv([
     ["Report date", fmtDate(now)],
     ["Week of", cur ? fmtDate(cur.week_start) : "no weekly report yet"],
-    ["AI engine runs", aiP ? `${aiP.fallback_previous_month ? "cached from " : ""}${aiMonth || "unknown month"}, ${aiP.passes_done} of ${aiP.runs_planned} runs done` : "no AI answer runs yet"],
+    ["AI engine runs", coverAiRuns(d)],
     ["Data date", d.data_stamp?.label || "not pulled yet"],
     ["Keyword data (DataForSEO)", d.analyze?.keywords?.paid ? `${d.analyze.keywords.paid.month_label}, pulled ${fmtDate(d.analyze.keywords.created_at)}, monthly` : "not pulled yet"],
     ["Ruleset (recommendations)", rulesetRecs || "no recommendations yet"],
-    ["Ruleset (weekly scores)", rulesetWeek || "no weekly report yet"],
+    ["Ruleset (weekly scores)", coverWeekRuleset(d)],
     ...(rulesetCrawl && rulesetCrawl !== rulesetRecs ? [["Ruleset (last crawl)", rulesetCrawl]] : []),
     ["Open recommendations", String(recs.length)],
     ["Website", d.site?.site_url || host],

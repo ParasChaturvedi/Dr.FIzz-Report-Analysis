@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
-import { buildReportPdf, provisionalText, runsText, aiCrawlerRows, keyEventsText, SCORE_METHOD_TEXT, OLD_METHOD_TEXT } from "../src/lib/plugin/reportPdf.js";
+import { buildReportPdf, coverAiRuns, coverWeekRuleset, provisionalText, runsText, aiCrawlerRows, keyEventsText, SCORE_METHOD_TEXT, OLD_METHOD_TEXT } from "../src/lib/plugin/reportPdf.js";
 
 const DASH = /[\u2013\u2014]/;
 
@@ -125,4 +125,13 @@ test("PDF when robots.txt was not read and there are no targets", () => {
   assert.ok(s.includes("No per target numbers for this week yet."));
   assert.ok(s.includes("score method changed, not compared"));
   assert.doesNotMatch(s, DASH);
+});
+
+test("cover lines do not contradict a site with runs and weekly reports (QA F-07)", () => {
+  const withData = { target: { ai_period: null, runs: [{}, {}] }, measure: { weeks: [{ week_start: "2026-12-07", seo: 31, geo: 37 }] } };
+  assert.equal(coverAiRuns(withData), "2 AI answer runs recorded, month not tracked on these runs");
+  assert.equal(coverWeekRuleset(withData), "not recorded on this weekly report");
+  assert.equal(coverAiRuns({}), "no AI answer runs yet");
+  assert.equal(coverWeekRuleset({}), "no weekly report yet");
+  assert.equal(coverWeekRuleset({ measure: { weeks: [{ ruleset_version: "r7" }] } }), "r7");
 });
