@@ -1,8 +1,10 @@
 {
-  "version": "0.4.1",
+  "version": "0.6.2",
   "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
+  "sha256": "bdcec8f62a6ef2786a861eae9e78f705fd40a8d7652393dd2b405bc04639e46d",
+  "signature": "/XEjMopr7B5K/lrFflCByJ4Xp3rzQXRMDT0cESKQvDVxCF7wmjKBD7HU8WtVEMKSsy6bzWlpXAC6Oh6F/FQRAg==",
   "requires": "5.8",
   "requires_php": "7.4",
-  "tested": "6.8",
-  "changelog": "<p>0.4.1: reports the new version to DoctorFizz right after an update. 0.4.0: the plugin now updates itself.</p>"
+  "tested": "6.9",
+  "changelog": "<p>0.6.2: signed updates. The plugin checks the package signature before installing an update.</p>"
 }
