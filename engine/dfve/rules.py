@@ -16,9 +16,14 @@ from collections import defaultdict
 
 from . import ruleset
 
-# Only plain text values: the plugin's apply sends one text value, so JSON valued copy (FAQ block, evidence block,
-# JSON-LD, llms.txt) is pasted by hand and never carries an apply.
-APPLY_FIELDS = {"seo_title": "0.4.0", "seo_description": "0.4.0", "answer_first": "0.7.0"}
+# From plugin 0.7.0 the FAQ block and the evidence block are applied from a structured value the plugin checks
+# strictly (faq_block: {"items": [{"question", "answer"}]}; evidence_block: {"claim_anchor", "source_text",
+# "source_url" https}). JSON-LD and llms.txt stay copy to paste by hand.
+APPLY_FIELDS = {"seo_title": "0.4.0", "seo_description": "0.4.0", "answer_first": "0.7.0",
+                "faq_block": "0.7.0", "evidence_block": "0.7.0"}
+# Copy kind -> plugin field, where the names differ.
+KIND_FIELD = {"faq": "faq_block"}
+FAQ_MAX, FAQ_Q_MAX, FAQ_A_MAX = 20, 300, 2000
 
 
 def _ver(v) -> tuple | None:
@@ -36,6 +41,54 @@ def can_apply(field: str | None, plugin_version: str | None = None) -> bool:
         return True
     have = _ver(plugin_version)
     return have is not None and have >= _ver(need)
+
+
+def _faq_items(text: str) -> list | None:
+    """The items of FAQ copy rendered as "Q: ...\nA: ..." blocks (copywriter.render), or None when it does not read
+    back cleanly or breaks the plugin's caps (the plugin refuses, never trims)."""
+    items = []
+    for block in [b for b in re.split(r"\n\s*\n", str(text or "").strip()) if b.strip()]:
+        m = re.match(r"^Q:\s*(.+?)\nA:\s*(.+)$", block.strip(), re.S)
+        if not m:
+            return None
+        q, a = " ".join(m.group(1).split()), " ".join(m.group(2).split())
+        if not q or not a or len(q) > FAQ_Q_MAX or len(a) > FAQ_A_MAX:
+            return None
+        items.append({"question": q, "answer": a})
+    return items if 0 < len(items) <= FAQ_MAX else None
+
+
+def _evidence(value) -> dict | None:
+    """An evidence block is 1-click only with a real cited source: claim_anchor, source_text and an https
+    source_url. Engine copy carries a bracketed placeholder source instead, so it stays copy to paste."""
+    if not isinstance(value, dict) or set(value) != {"claim_anchor", "source_text", "source_url"}:
+        return None
+    c, t, u = (str(value.get(k) or "").strip() for k in ("claim_anchor", "source_text", "source_url"))
+    if not c or not t or len(c) > 300 or len(t) > 300 or len(u) > 2000 or not u.lower().startswith("https://"):
+        return None
+    return {"claim_anchor": c, "source_text": t, "source_url": u}
+
+
+def apply_for(kind: str | None, copy, plugin_version: str | None = None) -> dict | None:
+    """The 1-click apply of a recommendation's copy ({"field", "value"}), or None when the site's plugin cannot
+    write it or the copy is not in a shape the plugin accepts."""
+    field = KIND_FIELD.get(kind or "", kind)
+    if not copy or not can_apply(field, plugin_version):
+        return None
+    if field == "faq_block":
+        if isinstance(copy, dict):
+            copy = "\n\n".join(f"Q: {x.get('question', '')}\nA: {x.get('answer', '')}" for x in copy.get("items") or [])
+        items = _faq_items(copy)
+        return {"field": field, "value": {"items": items}} if items else None
+    if field == "evidence_block":
+        if isinstance(copy, str):
+            try:
+                copy = json.loads(copy)
+            except ValueError:
+                return None
+        ev = _evidence(copy)
+        return {"field": field, "value": ev} if ev else None
+    return {"field": field, "value": copy} if isinstance(copy, str) else None
 
 
 RULESET = "rules/v1"  # kept for older readers; the stored stamp is ruleset.version()

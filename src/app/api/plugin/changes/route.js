@@ -14,7 +14,7 @@ import { authErrorBody, verifySignedRequest } from "@/lib/plugin/sites";
 import { VE, veCol } from "@/lib/plugin/dashboard";
 import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 import { afterChange } from "@/lib/plugin/applyFollowup";
-import { fieldAllowed, valueText } from "@/lib/plugin/applyFields";
+import { fieldAllowed, valueText, sameApplied, STRUCTURED_FIELDS } from "@/lib/plugin/applyFields";
 import { isSuiteRecord, validateSuiteRecord, suiteFields, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
 
 export const runtime = "nodejs";
@@ -23,9 +23,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const s = (v, n) => (v == null ? null : String(v).slice(0, n));
-// WordPress sanitises text (tags, extra whitespace, a lone < becomes &lt;), so compare normalised.
-const ENT = { "&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&#039;": "'", "&#39;": "'", "&nbsp;": " " };
-const norm = (v) => String(v ?? "").replace(/<[a-z\/!][^>]*>/gi, "").replace(/&(lt|gt|amp|quot|nbsp|#0?39);/g, (m) => ENT[m] ?? m).replace(/\s+/g, " ").trim();
+// Values are compared normalised (applyFields.sameApplied): WordPress sanitises text.
 // Same page: post IDs when both are known, else the URL path (host and
 // trailing slash ignored, since the plugin reports its own permalink).
 const pathOf = (u) => { try { return new URL(String(u)).pathname.replace(/\/+$/, "") || "/"; } catch { return null; } };
@@ -45,6 +43,8 @@ export async function POST(req) {
   const suite = isSuiteRecord(b);
   const fa = suite ? validateSuiteRecord(b) : fieldAllowed(b.field, b.action, v.site.meta?.plugin_version || null);
   if (!fa.ok) return NextResponse.json({ ok: false, error: fa.error }, { status: fa.status });
+  // A structured value (FAQ, evidence) is kept as its JSON text.
+  if (STRUCTURED_FIELDS.includes(b.field) && b.after && typeof b.after === "object") b.after = JSON.stringify(b.after);
   b.after = valueText(b.after);
   b.before = valueText(b.before);
   let recId = null;
@@ -74,14 +74,14 @@ export async function POST(req) {
       if (b.action === "applied" && rec.status === "applied") {
         // A retried record for a change that is already stored: accept once.
         const prev = await (await veCol(VE.changes)).findOne({ site_id: v.site.site_id, recommendation_id: String(recId), action: "applied" }, { sort: { at: -1 } });
-        if (prev && norm(prev.after) === norm(b.after)) return NextResponse.json({ ok: true, duplicate: true });
+        if (prev && sameApplied(b.field, prev.after, b.after)) return NextResponse.json({ ok: true, duplicate: true });
       }
       // A late record of an apply that was rolled back afterwards: still log it (history), checks below still apply.
       const late = b.action === "applied" && rec.status_event_at && eventAt < new Date(rec.status_event_at);
       if (rec.status !== "approved" && !late) return NextResponse.json({ ok: false, error: "Only approved recommendations can be applied." }, { status: 409 });
       const approvedField = rec.apply?.field || null;
       const approvedText = rec.apply?.value ?? rec.copy ?? null;
-      if (approvedField !== b.field || approvedText == null || norm(approvedText) !== norm(b.after)) {
+      if (approvedField !== b.field || approvedText == null || !sameApplied(b.field, approvedText, b.after)) {
         return NextResponse.json({ ok: false, error: "The text being applied is not the approved text." }, { status: 409 });
       }
     }
@@ -95,7 +95,7 @@ export async function POST(req) {
     url: s(b.url, 2048),
     field: b.field,
     before: s(b.before, 2000),
-    after: s(b.after, 2000),
+    after: s(b.after, STRUCTURED_FIELDS.includes(b.field) ? 60000 : 2000),
     by: `wordpress:${s(b.by, 120) || "unknown"}`,
     ...(suite ? suiteFields(b) : { source: "doctorfizz" }),
     note: s(b.note, 300),

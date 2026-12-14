@@ -96,8 +96,29 @@ def test_apply_allowlist():
     assert rules.can_apply("seo_title") and rules.can_apply("seo_description", None)
     assert not rules.can_apply("answer_first", None) and not rules.can_apply("answer_first", "0.6.2")
     assert rules.can_apply("answer_first", "0.7.0") and rules.can_apply("answer_first", "1.0")
-    for k in ("faq", "anchors", "evidence_block", "schema_jsonld", "llms_txt", None):
+    for k in ("faq_block", "evidence_block"):
+        assert rules.can_apply(k, "0.7.0") and not rules.can_apply(k, "0.6.2") and not rules.can_apply(k, None)
+    for k in ("anchors", "schema_jsonld", "llms_txt", None):
         assert not rules.can_apply(k, "9.9.9")
+
+
+def test_apply_for_faq_and_evidence():
+    faq = copywriter.render("faq", [{"q": "Do you ship abroad?", "a": "Yes, to 40 countries."}, {"q": "Is it free?", "a": "Over 50 pounds."}])
+    ap = rules.apply_for("faq", faq, "0.7.0")
+    assert ap == {"field": "faq_block", "value": {"items": [{"question": "Do you ship abroad?", "answer": "Yes, to 40 countries."},
+                                                            {"question": "Is it free?", "answer": "Over 50 pounds."}]}}
+    assert rules.apply_for("faq", faq, "0.6.2") is None and rules.apply_for("faq", faq, None) is None
+    assert rules.apply_for("faq", "Q: only a question", "0.7.0") is None
+    assert rules.apply_for("faq", f"Q: {'x' * 301}\nA: y", "0.7.0") is None
+    # Engine evidence copy has a placeholder source: never 1-click.
+    ev = copywriter.render("evidence_block", {"heading": "Facts", "items": ["Errors fall by 75%"], "source": "[add the source of this figure]"})
+    assert rules.apply_for("evidence_block", ev, "9.9.9") is None
+    cite = {"claim_anchor": "Rated 4.8 of 5", "source_text": "Trustpilot reviews", "source_url": "https://www.trustpilot.com/review/x.com"}
+    assert rules.apply_for("evidence_block", cite, "0.7.0") == {"field": "evidence_block", "value": cite}
+    assert rules.apply_for("evidence_block", {**cite, "source_url": "http://x.com"}, "0.7.0") is None
+    assert rules.apply_for("evidence_block", cite, "0.6.2") is None
+    assert rules.apply_for("answer_first", "We sell shoes.", "0.7.0") == {"field": "answer_first", "value": "We sell shoes."}
+    assert rules.apply_for("schema_jsonld", "{}", "9.9.9") is None
 
 
 def test_write_new_kinds_and_skip_when_capped(monkeypatch):

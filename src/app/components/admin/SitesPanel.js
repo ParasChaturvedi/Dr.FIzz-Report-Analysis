@@ -3012,8 +3012,17 @@ function RecRow({ r, d, busy, decide, siteId, reload }) {
   );
 }
 
-const CHANGE_FIELD_NAMES = { seo_title: "SEO title", seo_description: "Meta description", answer_first: "Answer first paragraph", redirect: "Redirect" };
+const CHANGE_FIELD_NAMES = { seo_title: "SEO title", seo_description: "Meta description", answer_first: "Answer first paragraph", faq_block: "FAQ block", evidence_block: "Evidence block", redirect: "Redirect" };
 const changeFieldName = (f) => CHANGE_FIELD_NAMES[f] || (f ? String(f).replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase()) : "Field");
+// A structured content value (FAQ, evidence block) shown as readable text; the before of a content insert is a page hash.
+function changeValueText(field, v) {
+  if (field !== "faq_block" && field !== "evidence_block") return v;
+  let o = null;
+  try { o = typeof v === "string" ? JSON.parse(v) : v; } catch { o = null; }
+  if (!o || typeof o !== "object") return /^[0-9a-f]{32,64}$/i.test(String(v || "")) ? `Page version ${String(v).slice(0, 12)}` : v;
+  if (field === "faq_block") return (o.items || []).map((x) => `Q: ${String(x.question || "").replace(/<[^>]*>/g, "")}\nA: ${String(x.answer || "").replace(/<[^>]*>/g, "")}`).join("\n\n");
+  return `${o.claim_anchor || ""}\nSource: ${o.source_text || ""} (${o.source_url || ""})`;
+}
 function ChangeRow({ c }) {
   const suite = isSuiteRecord(c);
   return (
@@ -3026,8 +3035,8 @@ function ChangeRow({ c }) {
         <a href={c.url} target="_blank" rel="noopener noreferrer" className="dfs-ext" style={{ fontSize: 13, wordBreak: "break-all" }}>{c.url}</a>
       </div>
       <div className="dfs-ba" style={{ marginTop: 10 }}>
-        <div><div className="dfs-caption" style={{ marginBottom: 2 }}>Before</div><div className="dfs-box">{c.before || "(empty)"}</div></div>
-        <div><div className="dfs-caption" style={{ marginBottom: 2 }}>After</div><div className="dfs-box" style={{ background: "var(--dfs-bg-accent-soft)" }}>{c.after || "(empty)"}</div></div>
+        <div><div className="dfs-caption" style={{ marginBottom: 2 }}>Before</div><div className="dfs-box" style={{ whiteSpace: "pre-wrap" }}>{changeValueText(c.field, c.before) || "(empty)"}</div></div>
+        <div><div className="dfs-caption" style={{ marginBottom: 2 }}>After</div><div className="dfs-box" style={{ background: "var(--dfs-bg-accent-soft)", whiteSpace: "pre-wrap" }}>{changeValueText(c.field, c.after) || "(empty)"}</div></div>
       </div>
       <div className="flex gap-6 flex-wrap" style={{ marginTop: 10 }}>
         {suite && !LIVE_CHECK_FIELDS.includes(c.field) ? null : <div><div className="dfs-caption" style={{ marginBottom: 2 }}>Live on the page</div><LiveCheckCell c={c} /></div>}

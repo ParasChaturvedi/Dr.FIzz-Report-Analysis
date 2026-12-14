@@ -551,10 +551,10 @@ def run(job: dict, lease) -> dict:
     # #9: the plugin version decides which copy kinds carry a 1-click apply (rules.APPLY_FIELDS).
     plugin_version = (site.get("meta") or {}).get("plugin_version")
 
-    def apply_field_of(f, kind):
+    def apply_of(f, kind, text):
         if f and f.get("apply_field"):
-            return f["apply_field"]
-        return kind if rules.can_apply(kind, plugin_version) else None
+            return {"field": f["apply_field"], "value": text} if text else None
+        return rules.apply_for(kind, text, plugin_version)
     # CONN-06: open recs made before the WordPress page list arrived get its post id now, and title or description
     # copy gets its 1-click apply.
     linked = 0
@@ -565,8 +565,9 @@ def run(job: dict, lease) -> dict:
         upd = {}
         if not r.get("post_id") and item.get("id"):
             upd["post_id"] = item["id"]
-        if not r.get("apply") and r.get("copy") and rules.can_apply(r.get("copy_kind"), plugin_version):
-            upd["apply"] = {"field": r["copy_kind"], "value": r["copy"]}
+        ap = rules.apply_for(r.get("copy_kind"), r.get("copy"), plugin_version) if not r.get("apply") and r.get("copy") else None
+        if ap:
+            upd["apply"] = ap
         if upd:
             rc.update_one({"_id": r["_id"], "status": r["status"]}, {"$set": upd})
             r.update(upd)
@@ -662,9 +663,8 @@ def run(job: dict, lease) -> dict:
         item = inv.get(_norm(f["url"]))
         upd = {**copy_fields(key)}
         if text:
-            fld = apply_field_of(f, kind)
-            upd.update(copy=text, copy_kind=kind,
-                       apply={"field": fld, "value": text} if (fld and item) else r.get("apply"))
+            ap = apply_of(f, kind, text) if item else None
+            upd.update(copy=text, copy_kind=kind, apply=ap or r.get("apply"))
             if item and not r.get("post_id"):
                 upd["post_id"] = item.get("id")
         if text or upd["copy_note"] != r.get("copy_note"):
@@ -696,7 +696,7 @@ def run(job: dict, lease) -> dict:
             "priority": f["priority"], "url": f["url"], "post_id": item.get("id") if item else None,
             "problem": f["problem"], "evidence": f["evidence"], "fix": f["fix"], "copy": text,
             "copy_kind": kind if text else None,
-            "apply": {"field": apply_field_of(f, kind), "value": text} if (apply_field_of(f, kind) and text and item) else None,
+            "apply": apply_of(f, kind, text) if (text and item) else None,
             "status": "proposed", "created_at": t, "source": "engine",
             # Optional rec fields (spec 5.10); None for the core rules.
             "query": f.get("query"), "prompt_id": f.get("prompt_id"), "competitor_source": f.get("competitor_source"),
