@@ -1269,11 +1269,22 @@ function PathTo100({ plan, k, title }) {
         {plan.current != null ? `Now ${plan.current}. ` : `${plan.reason || "No check of this score could run."} `}
         {plan.reachable != null ? (plan.reachable === 100 ? "Every check ran, so passing every step below reaches 100." : "Some checks did not run, so the most this report can show is 99 until they run.") : ""}
       </div>
+      {plan.by_fix_by && Object.keys(plan.by_fix_by).length > 0 ? (
+        <div className="flex flex-wrap gap-2" style={{ margin: "0 0 8px" }} aria-label={`${title}: who fixes how much`}>
+          {Object.entries(plan.by_fix_by).sort((a, b) => b[1].points - a[1].points).map(([f, g]) => (
+            <Pill key={f} tone={f === "plugin_auto" || f === "approve_apply" ? "ok" : f === "theme" ? "warn" : "idle"}>
+              {g.label || fixByText(f)}: {g.steps} {g.steps === 1 ? "step" : "steps"}, <span className="dfs-num">+{g.points}</span>, score {g.expected_score} once done
+            </Pill>
+          ))}
+          {plan.automatic_expected_score != null ? <span className="dfs-caption" style={{ alignSelf: "center" }}>Once every step the plugin applies passes (on its own or after approval), the score is {plan.automatic_expected_score}.</span> : null}
+        </div>
+      ) : null}
       {!steps.length ? (plan.current != null ? <div className="dfs-muted">Every check that ran passes.</div> : null) : (<>
         <Table caption={`${title}: steps`} minWidth={620} head={["#", "Check", "Part", "Points", "Who fixes it", "Score after this step"]} rows={shown.map((x, i) => (
           <tr key={`${x.rule_id}${i}`}>
             <td className={td}>{i + 1}</td>
-            <td className={td} style={{ maxWidth: 300 }}>{x.name || x.rule_id}{x.scope !== "site" && x.denominator ? <div className="dfs-caption">{x.failing} of {x.denominator} failing</div> : null}{x.open_recs ? <div className="dfs-caption">{x.open_recs} open {x.open_recs === 1 ? "recommendation" : "recommendations"}</div> : null}</td>
+            <td className={td} style={{ maxWidth: 300 }}>{x.name || x.rule_id}{x.scope !== "site" && x.denominator ? <div className="dfs-caption">{x.failing} of {x.denominator} failing</div> : null}{x.open_recs ? <div className="dfs-caption">{x.open_recs} open {x.open_recs === 1 ? "recommendation" : "recommendations"}</div> : null}
+              {x.evidence?.urls?.length ? <div className="dfs-caption" style={{ wordBreak: "break-all" }}>{x.evidence.urls.slice(0, 2).map((u) => <div key={u}>{isUrl(u) ? <a href={u} target="_blank" rel="noopener noreferrer" className="dfs-ext">{u}</a> : u}</div>)}{x.evidence.finding_count > 2 ? `${x.evidence.finding_count} findings in all` : null}</div> : null}</td>
             <td className={td}>{PART_NAMES[x.part] || x.part}</td>
             <td className={td}><span className="dfs-num" style={{ fontWeight: 600 }}>+{x.points}</span></td>
             <td className={td}>{x.fix_by === "theme" ? <Pill tone="warn">Theme fix</Pill> : fixByText(x.fix_by)}</td>
@@ -1735,6 +1746,9 @@ function DeltasTable({ deltas }) {
       {deltas.baseline ? `Baseline: ${periodText(deltas.baseline.period) || "unknown month"}${deltas.baseline.complete ? ", frozen" : ", not complete yet"}, keyword set v${deltas.baseline.keyword_set_version ?? "?"}, prompt set v${deltas.baseline.prompt_set_version ?? "?"}${deltas.baseline.search_week ? `; search numbers from the week of ${date(deltas.baseline.search_week)}` : ""}. ` : "No baseline frozen yet. "}
       {deltas.method || ""}
     </div>
+    {deltas.baseline_judgement?.label ? <div style={{ fontSize: 12, color: deltas.baseline_judgement.too_early ? "var(--dfs-warn-fg)" : "var(--dfs-text-muted)", marginTop: 4 }}>
+      Vs baseline: {deltas.baseline_judgement.label}. A change is judged on at least {deltas.baseline_judgement.weeks_needed || 4} weekly reports, not one.</div> : null}
+    {deltas.note ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", marginTop: 2 }}>{deltas.note}</div> : null}
   </>);
 }
 
@@ -1811,7 +1825,7 @@ function TargetMetricsTable({ rows, note }) {
         <option value="all">Keywords and prompts ({rows.length})</option><option value="keyword">Keywords only</option><option value="prompt">Prompts only</option>
       </select>
     </div>
-    <Table head={["Keyword or prompt", "Target page", "Cited by AI (month)", "Named by AI (month)", "Rank", "Bing rank (monthly)", "Search Console", "AI referral sessions", "GA4 key events", "CTR vs last week", "Vs baseline"]} rows={shown.map((x) => (
+    <Table head={["Keyword or prompt", "Target page", "Cited by AI (month)", "Named by AI (month)", "Rank", "Bing rank (monthly)", "Search Console", "AI referral sessions", "GA4 key events", "CTR vs last week", "Vs baseline", "Judged vs baseline"]} rows={shown.map((x) => (
       <tr key={x.id}>
         <td className={td} style={{ maxWidth: 280 }}><div style={{ fontSize: 12, color: "var(--dfs-text-muted)", textTransform: "uppercase", letterSpacing: 0.3 }}>{x.kind === "prompt" ? "Prompt" : "Keyword"}{x.location ? `, ${x.location}` : ""}</div>{x.text || x.key}</td>
         <td className={td} style={{ maxWidth: 220, wordBreak: "break-all" }}>{x.target_url ? <a href={x.target_url} target="_blank" rel="noopener noreferrer" style={{ color: "var(--dfs-text)" }}>{x.target_url}</a> : <span style={{ color: "var(--dfs-warn-fg)" }}>No page yet</span>}</td>
@@ -1826,9 +1840,32 @@ function TargetMetricsTable({ rows, note }) {
         <td className={td} style={{ minWidth: 240, maxWidth: 340 }}>{(x.deltas_vs_baseline || []).map((dl) => (
           <div key={dl.metric} style={{ fontSize: 12 }}><span style={{ color: "var(--dfs-text-muted)" }}>{metricName(dl.metric)}: </span><DeltaCell x={dl} small /></div>
         ))}</td>
+        <td className={td} style={{ minWidth: 200, maxWidth: 300 }}><TargetJudgement j={x.judgement} changes={x.changes} count={x.changes_count} /></td>
       </tr>
     ))} />
+    {rows.some((x) => x.judgement) ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", marginTop: 6 }}>{rows.find((x) => x.judgement)?.judgement?.method} {rows.find((x) => x.note)?.note || ""}</div> : null}
   </>);
+}
+
+// Per target verdict vs the baseline (engine measure_targets.target_judgement): too early until 4 weekly reports after
+// the baseline month (search) or a full month of AI passes (AI), then improved, worse or no clear change; plus the
+// changes applied on the target page, so each delta points at what changed and when.
+function TargetJudgement({ j, changes, count }) {
+  if (!j) return grey("not recorded in this report");
+  const part = (p, label) => !p ? null : (
+    <div style={{ fontSize: 12, marginTop: 2 }}>
+      <span style={{ color: "var(--dfs-text-muted)" }}>{label}: </span>
+      {p.verdict ? <Pill tone={VERDICT_TONE(p.verdict)}>{p.verdict}</Pill> : grey(p.reason_if_null || "not judged")}
+    </div>
+  );
+  return (<div>
+    {part(j.search, "Search")}
+    {part(j.ai, "AI answers")}
+    {changes?.length ? <div style={{ fontSize: 12, color: "var(--dfs-text-2)", marginTop: 4 }}>
+      {changes.slice(0, 3).map((c) => <div key={c.change_id}>{c.action === "rolled_back" ? "Rolled back" : "Changed"} {FIELD_NAMES[c.field] || c.field || "field"}, {date(c.at)}</div>)}
+      {count > 3 ? <div style={{ color: "var(--dfs-text-muted)" }}>{count - 3} more changes on this page</div> : null}
+    </div> : <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", marginTop: 4 }}>No change applied on this page in the last 26 weeks.</div>}
+  </div>);
 }
 
 const EVENT_NAMES = { weekly_report: "Weekly report", change_applied: "Change applied", change_rolled_back: "Change rolled back", ai_pass: "AI answer pass", baseline_frozen: "Baseline frozen", ruleset_changed: "Ruleset changed", score_method_changed: "Score method changed" };

@@ -42,7 +42,15 @@ changes from the app's ve_changes, frozen baselines, ruleset changes). Stored
 rather than built on read because the app and the PDF read one weekly report doc,
 and the PDF is a record of what that week's report said.
 
-Verdicts (ve_weekly_reports.change_verdicts): see verdict_for."""
+Verdicts (ve_weekly_reports.change_verdicts): see verdict_for.
+
+The 4 weekly runs rule (spec p.7, "judge a change on at least 4 weekly runs, not one"):
+  change_verdicts   per applied change, "too early (k of 4 weeks)" until 4 weekly reports came in after it.
+  target judgement  per target (ve_target_metrics.judgement, target_judgement): search side vs the baseline only
+                    after 4 weekly reports after the baseline month, AI side after a full month of AI passes after it;
+                    each target also carries the applied and rolled back changes on its page (changes, newest first).
+  headline deltas   deltas.baseline_judgement {weeks_after_baseline, too_early, label}.
+Every comparison carries CORRELATION_NOTE: a delta is correlation, not proof that a change caused it."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -306,7 +314,16 @@ def headline_deltas(site_id: str, doc: dict) -> dict:
             row.update(basis="shared_prompts", prompts_shared=cur_shared["prompts_shared"],
                        prompts_shared_measured=cur_shared["prompts_shared_measured"], all_prompts_value=get_metric(doc, m))
         base.append(row)
-    return {"vs_last_week": last, "vs_baseline": base,
+    # The 4 weekly runs rule (spec p.7) on the headline: deltas vs the baseline are shown every week, but a reading
+    # of them is only fair after 4 weekly reports after the baseline month.
+    after = baseline_after(b)
+    k = col("ve_weekly_reports").count_documents({"site_id": site_id, "week_start": {"$gte": after, "$lte": ws}}) if after is not None else 0
+    if after is not None and _aware(ws) >= after and not col("ve_weekly_reports").find_one({"site_id": site_id, "week_start": ws}, {"_id": 1}):
+        k += 1  # this week's report is being written
+    judged = {"weeks_after_baseline": k, "weeks_needed": VERDICT_WEEKS, "too_early": k < VERDICT_WEEKS,
+              "label": (None if not b else f"too early ({k} of {VERDICT_WEEKS} weeks)" if k < VERDICT_WEEKS
+                        else f"{k} weekly reports after the baseline month, enough to read the change")}
+    return {"vs_last_week": last, "vs_baseline": base, "baseline_judgement": judged, "note": CORRELATION_NOTE,
             "baseline": {"baseline_id": str(b["_id"]), "complete": bool(b.get("complete")), "period": b.get("period"),
                          "keyword_set_version": b.get("keyword_set_version"), "prompt_set_version": b.get("prompt_set_version"),
                          "search_week": brep["week_start"] if brep else None, **_version_flag(b, doc)} if b else None,
@@ -527,6 +544,14 @@ def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga
     last = tm.find_one({"site_id": site_id, "week_start": {"$lt": ws}}, {"week_start": 1}, sort=[("week_start", -1)])
     prev_tm = {(d["kind"], d["key"], d.get("location")): d for d in tm.find({"site_id": site_id, "week_start": last["week_start"]},
                                                                            {"kind": 1, "key": 1, "location": 1, "gsc": 1, "week_start": 1})} if last else {}
+    # Weeks after the baseline month per target (the 4 weekly runs rule) and the changes on each target page.
+    after = baseline_after(b)
+    hist: dict = {}
+    if after is not None:
+        for h in tm.find({"site_id": site_id, "week_start": {"$gte": after, "$lt": ws}},
+                         {"kind": 1, "key": 1, "location": 1, "rank": 1, "gsc": 1, "week_start": 1}).sort("week_start", 1):
+            hist.setdefault((h["kind"], h["key"], h.get("location")), []).append(h)
+    chg = _changes_by_url(site_id, ws - timedelta(weeks=TIMELINE_WEEKS))
     n = 0
     for t in targets:
         kind, key, loc, url = t["kind"], t["key"], t.get("location"), t.get("target_url")
@@ -589,7 +614,12 @@ def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga
             reason = ("no baseline has been frozen yet" if not b else "the baseline month does not have all its AI runs yet" if not b.get("complete")
                       else "no prompt for this target" if not pids else "the baseline has no answered run for this target" if not bai else None)
             dl.append(delta(m, (ai or {}).get(m), (bai or {}).get(m), ai_period.get("period"), blabel, cadence="monthly", reason=reason))
+        page_changes = chg.get(_norm(url), []) if url else []
+        last_applied = next((c["at"] for c in page_changes if c["action"] == "applied"), None)
+        judgement = target_judgement(b, kind, bkw.get((key, loc)) if kind == "keyword" else None, hist.get((kind, key, loc), []),
+                                     {"rank": rank, "gsc": gsc_m}, ai_period, dl, last_applied, ws)
         out = {"site_id": site_id, "week_start": ws, "kind": kind, "key": key, "location": loc, "text": t.get("text"), "target_url": url,
+               "judgement": judgement, "changes": page_changes[:10], "changes_count": len(page_changes), "note": CORRELATION_NOTE,
                "ctr_vs_last_week": ctr_vs(gsc_m, prev_tm.get((kind, key, loc)), _wk(ws), _wk(last["week_start"]) if last else None),
                "action": t.get("action"), "target_run_id": run_id, "ai_period": ai_period,
                "citations": {"per_engine": {e: {k: v[k] for k in ("runs", "cited_runs", "cited_label", "citation_rate")} for e, v in ai["per_engine"].items()},
@@ -605,6 +635,98 @@ def target_metrics(site: dict, doc: dict, runs: list[dict], gsc: dict | None, ga
     for r in runs:
         r.pop("_pid", None)
     return {"targets": n, "target_run_id": str(run_id)}
+
+
+TARGET_JUDGE_METHOD = (
+    "Each target is judged against the frozen baseline only after at least 4 weekly reports after the baseline month "
+    "(before that it is too early). Search: the rank checker rank is the mean of the last 4 weekly ranks; Search Console "
+    "clicks, position and CTR use this week's 28 day window; CTR is compared only when the position bucket is the same "
+    "on both sides. AI: the citation and mention rate of a full month of AI passes after the baseline month. "
+    "The noise thresholds are the same as for the change verdicts.")
+
+
+def baseline_after(b: dict | None):
+    """The first week that counts as after the baseline: the start of the month after the baseline month."""
+    if not b:
+        return None
+    m = _aware(b.get("month_start")) or llm_runs.month_start(_aware(b.get("created_at")))
+    return llm_runs.next_month_start(m) if m else None
+
+
+def _judge_or_null(metric, pre, post, better, reason=None):
+    if reason:
+        return {"metric": metric, "before": pre, "after": post, "change": None, "direction": None, "reason_if_null": reason}
+    return judge(metric, pre, post, better)
+
+
+def target_judgement(b: dict | None, kind: str, br: dict | None, history: list[dict], cur: dict, ai_period: dict,
+                     deltas: list[dict], last_change_at=None, ws=None) -> dict:
+    """Per target verdict vs the baseline (spec p.7: judge a change on at least 4 weekly runs, not one).
+    history: this target's ve_target_metrics docs of earlier weeks after the baseline month, oldest first.
+    cur: this week's values {rank, gsc}. Returns {search, ai, weeks_since_last_change, note, method}."""
+    after = baseline_after(b)
+    k = len(history) + (1 if b and ws is not None and after is not None and _aware(ws) >= after else 0)
+    s = {"weeks_after": min(k, VERDICT_WEEKS), "weeks_needed": VERDICT_WEEKS, "verdict": None, "metrics": [], "reason_if_null": None}
+    if not b:
+        s["reason_if_null"] = "no baseline has been frozen yet"
+    elif kind != "keyword":
+        s["reason_if_null"] = "the baseline holds Search Console and rank rows for keywords only, so a prompt is judged on AI answers"
+    elif not br:
+        s["reason_if_null"] = "the baseline has no row for this keyword"
+    elif k < VERDICT_WEEKS:
+        s["verdict"] = f"too early ({k} of {VERDICT_WEEKS} weeks)"
+    else:
+        last4 = [*(h.get("rank") or {} for h in history[-(VERDICT_WEEKS - 1):]), cur.get("rank") or {}]
+        rk = _mean([x.get("rank") for x in last4 if not x.get("error")])
+        rr = None if br.get("rank_source") == "rank_checker" else \
+            f"the baseline rank came from {br.get('rank_source') or 'nowhere'}, not the rank checker, so they do not compare"
+        g = cur.get("gsc") or {}
+        s["metrics"].append(_judge_or_null("rank", br.get("rank"), rk, "lower", rr))
+        s["metrics"].append(judge("gsc_clicks", br.get("gsc_clicks"), g.get("clicks")))
+        s["metrics"].append(judge("gsc_position", br.get("gsc_position"), g.get("position"), "lower"))
+        bb, cb = bucket(br.get("gsc_position")), g.get("bucket")
+        s["metrics"].append(_judge_or_null("gsc_ctr", br.get("gsc_ctr"), g.get("ctr"), "higher",
+                                           f"moved from {bb} to {cb}" if bb and cb and bb != cb else None))
+        s["verdict"] = combine(s["metrics"])
+        if s["verdict"] is None:
+            s["reason_if_null"] = "no rank or Search Console value on both sides"
+
+    a = {"months_after": 0, "months_needed": VERDICT_MONTHS, "verdict": None, "metrics": [], "reason_if_null": None,
+         "period": (ai_period or {}).get("period")}
+    am = _aware((ai_period or {}).get("month_start"))
+    rows = {x["metric"]: x for x in deltas if x.get("metric") in ("citation_rate", "mention_rate")}
+    full = (ai_period or {}).get("passes_done") is not None and (ai_period or {}).get("passes_done", 0) >= \
+        ((ai_period or {}).get("runs_planned") or llm_runs.RUNS_PER_MONTH)
+    if not b:
+        a["reason_if_null"] = "no baseline has been frozen yet"
+    elif not b.get("complete"):
+        a["reason_if_null"] = "the baseline month does not have all its AI runs yet"
+    elif any((r.get("reason_if_null") or "") == "no prompt for this target" for r in rows.values()):
+        a["reason_if_null"] = "no prompt for this target"
+    elif am is None or after is None or am < after or not full:
+        a["verdict"] = f"too early (0 of {VERDICT_MONTHS} full month)"
+    else:
+        a["months_after"] = 1
+        a["metrics"] = [judge(m, (rows.get(m) or {}).get("previous"), (rows.get(m) or {}).get("current")) for m in ("citation_rate", "mention_rate")]
+        a["verdict"] = combine(a["metrics"])
+        if a["verdict"] is None:
+            a["reason_if_null"] = next((r.get("reason_if_null") for r in rows.values() if r.get("reason_if_null")), None) or \
+                "no answered AI run for this target on one side"
+    wslc = None
+    if last_change_at is not None and ws is not None:
+        wslc = max(0, (_aware(ws) - llm_runs.week_start(_aware(last_change_at))).days // 7)
+    return {"search": s, "ai": a, "weeks_since_last_change": wslc, "note": CORRELATION_NOTE, "method": TARGET_JUDGE_METHOD}
+
+
+def _changes_by_url(site_id: str, since) -> dict:
+    """Applied and rolled back changes per normalised URL, newest first (the per target annotations)."""
+    out: dict = {}
+    for c in col("ve_changes").find({"site_id": site_id, "action": {"$in": ["applied", "rolled_back"]}, "at": {"$gte": since}},
+                                    {"before": 0, "after": 0}).sort("at", -1).limit(5000):
+        out.setdefault(_norm(c.get("url")), []).append(
+            {"action": c["action"], "at": _aware(c["at"]), "week_start": llm_runs.week_start(_aware(c["at"])), "field": c.get("field"),
+             "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"])})
+    return out
 
 
 def ctr_vs(cur: dict | None, prev_doc: dict | None, label_cur, label_prev) -> dict:
