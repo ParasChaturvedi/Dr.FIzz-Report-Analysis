@@ -6,6 +6,7 @@ import { NextResponse } from "next/server";
 import { getSessionUser, readSessionCookie } from "@/lib/auth/session";
 import { getCollection } from "@/lib/cache/mongo";
 import { USD_INR } from "@/lib/cache/usage";
+import { isKeyAdmin } from "@/lib/plugin/apiKeys";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,7 +15,7 @@ export async function GET(req) {
   const sid = readSessionCookie(req);
   const found = sid ? await getSessionUser(sid) : null;
   if (!found) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  if ((found.user.role || "user") !== "admin") return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  if ((found.user.role || "user") !== "admin" && !isKeyAdmin(found.user)) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
   const days = Math.min(Number(new URL(req.url).searchParams.get("days")) || 30, 90);
   const empty = { ok: true, rate: USD_INR, days, count: 0, totals: { inr: 0, claudeINR: 0, apiINR: 0, calls: 0, avgINR: 0 }, domains: [] };

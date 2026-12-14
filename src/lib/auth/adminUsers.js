@@ -22,6 +22,7 @@ import { emailProblem } from "@/lib/auth/password";
 import { sendMail, mailConfigured } from "@/lib/auth/mailer";
 import { isKeyAdmin, keyHosts, keysCol } from "@/lib/plugin/apiKeys";
 import { getCollection } from "@/lib/cache/mongo";
+import { reportOpens } from "@/lib/auth/reportWindow";
 
 export const PENDING_SITE = "pending_verification"; // same value as siteVerify.js PENDING
 const RESET_LINK_HOURS = 24;
@@ -318,7 +319,7 @@ export async function listReports(q = "") {
     { $sort: { at: -1 } },
     { $limit: 300 },
   ], { maxTimeMS: 20000, allowDiskUse: true }).toArray();
-  return rows.map((r) => ({ id: r._id, client_domain: r.client || null, type: r.type || null, saved_at: r.at || null, first_saved_at: r.first || null, copies: r.copies }));
+  return rows.map((r) => ({ id: r._id, client_domain: r.client || null, type: r.type || null, saved_at: r.at || null, first_saved_at: r.first || null, copies: r.copies, opens: reportOpens(r.at) }));
 }
 
 export async function deleteReport({ me, id, ua = null }) {

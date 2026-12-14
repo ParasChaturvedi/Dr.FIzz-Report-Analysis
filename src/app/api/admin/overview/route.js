@@ -3,6 +3,7 @@
 import { NextResponse } from "next/server";
 import { getSessionUser, readSessionCookie, usersCol, activityCol } from "@/lib/auth/session";
 import { publicUser } from "@/lib/auth/users";
+import { isKeyAdmin } from "@/lib/plugin/apiKeys";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,7 +12,7 @@ export async function GET(req) {
   const sid = readSessionCookie(req);
   const found = sid ? await getSessionUser(sid) : null;
   if (!found) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  if ((found.user.role || "user") !== "admin") return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  if ((found.user.role || "user") !== "admin" && !isKeyAdmin(found.user)) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
   const focusUserId = new URL(req.url).searchParams.get("userId");
 

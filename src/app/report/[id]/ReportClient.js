@@ -136,8 +136,8 @@ export default function ReportClient({ id }) {
           </div>
           <h2 className="text-xl font-black text-gray-900 mb-2">Report Not Found</h2>
           <p className="text-sm text-gray-500 mb-6">
-            This report link has expired or was opened in a different browser tab.
-            Reports are session-based — please regenerate from the dashboard.
+            Saved reports open for 30 days after they are made. This one is older than that, or the link is wrong.
+            Generate a new report from the dashboard to see current data.
           </p>
           <a
             href="/"

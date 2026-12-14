@@ -724,7 +724,9 @@ function Reports() {
               <td className={td} style={{ fontWeight: 600 }}>{r.client_domain || <span style={{ color: "#9CA3AF", fontWeight: 400 }}>unknown</span>}</td>
               <td className={td}>{r.type || ""}</td>
               <td className={td} style={{ whiteSpace: "nowrap" }}>{stamp(r.saved_at)}{r.copies > 1 && <div style={{ color: "#9CA3AF", fontSize: 11.5 }}>{r.copies} saved copies</div>}</td>
-              <td className={td}><a href={`/report/${r.id}`} target="_blank" rel="noreferrer" style={{ textDecoration: "underline", fontSize: 12.5, wordBreak: "break-all" }}>{r.id}</a></td>
+              <td className={td}>{r.opens === false
+                ? <span style={{ fontSize: 12.5, wordBreak: "break-all", color: "#6B7280" }}>{r.id}<div style={{ fontSize: 11.5 }}>Older than 30 days, no longer opens</div></span>
+                : <a href={`/report/${r.id}`} target="_blank" rel="noreferrer" style={{ textDecoration: "underline", fontSize: 12.5, wordBreak: "break-all" }}>{r.id}</a>}</td>
               <td className={td}><button disabled={busy} onClick={() => del(r)} style={btn(false, true)}>Delete</button></td>
             </tr>
           ))} />
