@@ -34,6 +34,17 @@ def test_anchors_go_on_the_source_page():
     assert cc["changes"][0]["change_id"] != cc["changes"][1]["change_id"]
 
 
+def test_offsite_links_are_dropped():
+    copy = ('On https://a.test/blog/x/, link to https://other.example/page/ with the anchor text "outside"\n'
+            'On https://evil.example/p/, link to https://a.test/svc/ with the anchor text "wrong source"\n'
+            'On https://www.a.test/blog/z/, link to https://a.test/svc/ with the anchor text "kept"')
+    cc = cf.build(_rec(rule_id="internal_links.orphan", copy_kind="anchors", copy=copy))
+    assert [c["value"]["anchor"] for c in cc["changes"]] == ["kept"]
+    only_bad = cf.build(_rec(rule_id="internal_links.orphan", copy_kind="anchors",
+                             copy='On https://a.test/x/, link to https://other.example/ with the anchor text "no"'))
+    assert only_bad["status"] == "manual"
+
+
 def test_honest_manual_and_waiting():
     assert cf.build(_rec(rule_id="evidence.unsourced_claims"))["status"] == "manual"
     assert cf.build(_rec(rule_id="img.alt_missing"))["status"] == "manual"

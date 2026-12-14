@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
+from urllib.parse import urlsplit
+
 from .db import col
 
 FIELDS_VERSION = 3          # the plugin's fields.json version this contract was built against
@@ -85,7 +87,9 @@ def build(rec: dict) -> dict | None:
             return {"status": "manual", "reason": "The suggested FAQ could not be read into questions and answers; add it by hand.", "fields_version": FIELDS_VERSION}
         changes = [{"change_id": _change_id(cid), **target, "field": "faq_block", "value": {"items": items}}]
     else:
-        links = parse_anchors(text)
+        # Only links whose source and target are on the rec's own site: copy text is never trusted to name an outside
+        # host or a page on another site, so anything else is dropped rather than sent to the plugin.
+        links = [a for a in parse_anchors(text) if _same_host(a["source"], rec.get("url")) and _same_host(a["target"], rec.get("url"))]
         if not links:
             return {"status": "manual", "reason": "No usable link in the suggested text; add it by hand.", "fields_version": FIELDS_VERSION}
         # The link is written on the SOURCE page (the anchor text must already be on it), pointing at the target.
@@ -93,6 +97,11 @@ def build(rec: dict) -> dict | None:
                     "field": "internal_link", "value": {"anchor": a["anchor"], "url": a["target"]}} for i, a in enumerate(links)]
     return {"status": "ready", "fields_version": FIELDS_VERSION, "min_plugin": MIN_PLUGIN, "changes": changes,
             "copy_written_at": rec.get("copy_written_at")}
+
+
+def _same_host(a, b) -> bool:
+    h = lambda u: (urlsplit(u or "").hostname or "").lower().removeprefix("www.")  # noqa: E731
+    return bool(h(a)) and h(a) == h(b) and (urlsplit(a).scheme in ("http", "https"))
 
 
 def _same(a, b) -> bool:
