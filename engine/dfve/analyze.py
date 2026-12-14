@@ -548,6 +548,13 @@ def run(job: dict, lease) -> dict:
            + [f for f in fam["findings"] if families.rec_key(f) not in existing][:300])
 
     inv = inventory_map(site)
+    # #9: the plugin version decides which copy kinds carry a 1-click apply (rules.APPLY_FIELDS).
+    plugin_version = (site.get("meta") or {}).get("plugin_version")
+
+    def apply_field_of(f, kind):
+        if f and f.get("apply_field"):
+            return f["apply_field"]
+        return kind if rules.can_apply(kind, plugin_version) else None
     # CONN-06: open recs made before the WordPress page list arrived get its post id now, and title or description
     # copy gets its 1-click apply.
     linked = 0
@@ -558,7 +565,7 @@ def run(job: dict, lease) -> dict:
         upd = {}
         if not r.get("post_id") and item.get("id"):
             upd["post_id"] = item["id"]
-        if not r.get("apply") and r.get("copy") and r.get("copy_kind") in copywriter.LIMITS:
+        if not r.get("apply") and r.get("copy") and rules.can_apply(r.get("copy_kind"), plugin_version):
             upd["apply"] = {"field": r["copy_kind"], "value": r["copy"]}
         if upd:
             rc.update_one({"_id": r["_id"], "status": r["status"]}, {"$set": upd})
@@ -588,12 +595,16 @@ def run(job: dict, lease) -> dict:
         g["findings"].append(f)
         g["members"].append(m)
 
+    try:  # facts for JSON-LD and llms.txt copy (#9); without a profile those items are built from the page only, or skipped
+        prof_copy = profile.latest(site_id)
+    except Exception:  # noqa: BLE001
+        prof_copy = None
     long_items = []
     for i, f in enumerate(new):
         if copywriter.copy_kind(f) in copywriter.LIMITS:
             add_member(f, {"key": str(i), "new": i, "copy": None, "impact": impact(f)})
         else:
-            it = copywriter.build_item(str(i), f, page_of(f["url"]), pages)
+            it = copywriter.build_item(str(i), f, page_of(f["url"]), pages, profile=prof_copy)
             if it:
                 long_items.append({**it, "impact": impact(f)})
     rec_f: dict = {}  # rec id -> the finding its copy is written from (a merged rec: its first rule that fired)
@@ -609,7 +620,7 @@ def run(job: dict, lease) -> dict:
                     if (_norm(x["url"]), copywriter.copy_kind(x)) == (_norm(f["url"]), copywriter.copy_kind(f)):
                         groups[(_norm(f["url"]), copywriter.copy_kind(f))]["findings"].append(x)
             elif not r.get("copy"):
-                it = copywriter.build_item(f"r{r['_id']}", f, page_of(f["url"]), pages)
+                it = copywriter.build_item(f"r{r['_id']}", f, page_of(f["url"]), pages, profile=prof_copy)
                 if it:
                     long_items.append({**it, "impact": impact(f)})
     want, group_of, alias = [], {}, {}
@@ -651,8 +662,9 @@ def run(job: dict, lease) -> dict:
         item = inv.get(_norm(f["url"]))
         upd = {**copy_fields(key)}
         if text:
+            fld = apply_field_of(f, kind)
             upd.update(copy=text, copy_kind=kind,
-                       apply={"field": f["apply_field"], "value": text} if (f.get("apply_field") and item) else r.get("apply"))
+                       apply={"field": fld, "value": text} if (fld and item) else r.get("apply"))
             if item and not r.get("post_id"):
                 upd["post_id"] = item.get("id")
         if text or upd["copy_note"] != r.get("copy_note"):
@@ -684,7 +696,7 @@ def run(job: dict, lease) -> dict:
             "priority": f["priority"], "url": f["url"], "post_id": item.get("id") if item else None,
             "problem": f["problem"], "evidence": f["evidence"], "fix": f["fix"], "copy": text,
             "copy_kind": kind if text else None,
-            "apply": {"field": f["apply_field"], "value": text} if (f["apply_field"] and text and item) else None,
+            "apply": {"field": apply_field_of(f, kind), "value": text} if (apply_field_of(f, kind) and text and item) else None,
             "status": "proposed", "created_at": t, "source": "engine",
             # Optional rec fields (spec 5.10); None for the core rules.
             "query": f.get("query"), "prompt_id": f.get("prompt_id"), "competitor_source": f.get("competitor_source"),
