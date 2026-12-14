@@ -99,6 +99,17 @@ export async function selectGoogleProperties(siteId, { gsc_property, ga4_propert
   return { ok: true };
 }
 
+// Search Console window (days) per site: 7, 28 (default) or 90.
+export const GSC_WINDOWS = [7, 28, 90];
+export const gscWindowDays = (v) => (GSC_WINDOWS.includes(Number(v)) ? Number(v) : 28);
+export async function setGscWindow(siteId, days) {
+  if (!GSC_WINDOWS.includes(Number(days))) return { error: "Choose 7, 28 or 90 days." };
+  const conn = await getGoogleConn(siteId);
+  if (!conn) return { error: "Connect Google first." };
+  await (await connCol()).updateOne({ _id: conn._id }, { $set: { gsc_window_days: Number(days), updated_at: new Date() } });
+  return { ok: true, gsc_window_days: Number(days) };
+}
+
 export async function disconnectGoogle(siteId) {
   const c = await connCol();
   await c.updateMany({ site_id: siteId, provider: "google", status: { $in: ["choose_property", "connected"] } }, { $set: { status: "disconnected", token_enc: null, updated_at: new Date() } });
@@ -157,6 +168,37 @@ function brandTerms(host, prof) {
   const parts = label.includes("-") ? [label, label.split("-")[0]] : [label];
   return [...new Set([...typed, ...parts.filter((t) => t.length >= 3)])];
 }
+// Search Console's country dimension uses ISO 3166-1 alpha-3 codes, lower case ("gbr").
+// The business profile stores a country name, so map the common names; a 2 or 3 letter
+// code typed in the profile is accepted too. An unknown country means no country filter.
+const ISO3 = {
+  "india": "ind", "united kingdom": "gbr", "uk": "gbr", "great britain": "gbr", "england": "gbr", "scotland": "gbr", "wales": "gbr", "northern ireland": "gbr",
+  "united states": "usa", "united states of america": "usa", "usa": "usa", "us": "usa", "canada": "can", "australia": "aus", "new zealand": "nzl",
+  "singapore": "sgp", "ireland": "irl", "germany": "deu", "france": "fra", "spain": "esp", "italy": "ita", "netherlands": "nld", "belgium": "bel",
+  "austria": "aut", "switzerland": "che", "portugal": "prt", "sweden": "swe", "norway": "nor", "denmark": "dnk", "finland": "fin", "poland": "pol",
+  "greece": "grc", "czech republic": "cze", "czechia": "cze", "hungary": "hun", "romania": "rou", "croatia": "hrv", "cyprus": "cyp", "malta": "mlt",
+  "luxembourg": "lux", "estonia": "est", "latvia": "lva", "lithuania": "ltu", "slovakia": "svk", "slovenia": "svn",
+  "united arab emirates": "are", "uae": "are", "saudi arabia": "sau", "qatar": "qat", "kuwait": "kwt", "oman": "omn", "bahrain": "bhr", "israel": "isr", "turkey": "tur",
+  "south africa": "zaf", "nigeria": "nga", "kenya": "ken", "egypt": "egy", "pakistan": "pak", "bangladesh": "bgd", "sri lanka": "lka", "nepal": "npl",
+  "malaysia": "mys", "indonesia": "idn", "philippines": "phl", "thailand": "tha", "vietnam": "vnm", "japan": "jpn", "south korea": "kor", "china": "chn",
+  "hong kong": "hkg", "taiwan": "twn", "brazil": "bra", "mexico": "mex", "argentina": "arg", "chile": "chl", "colombia": "col",
+};
+const ISO2 = { in: "ind", gb: "gbr", us: "usa", ca: "can", au: "aus", nz: "nzl", sg: "sgp", ie: "irl", de: "deu", fr: "fra", es: "esp", it: "ita", nl: "nld", ae: "are", za: "zaf" };
+export function gscCountryCode(country) {
+  const c = String(country || "").trim().toLowerCase();
+  if (!c) return null;
+  if (ISO3[c]) return ISO3[c];
+  if (ISO2[c]) return ISO2[c];
+  if (/^[a-z]{3}$/.test(c) && Object.values(ISO3).includes(c)) return c;
+  return null;
+}
+// The site's target country: the main (first) country in the business profile.
+export function targetCountry(prof) {
+  const name = prof?.locations?.[0]?.country || null;
+  return { name, code: gscCountryCode(name) };
+}
+const countryFilter = (code) => (code ? [{ dimension: "country", operator: "equals", expression: code }] : []);
+
 // One stem per service: "Payroll outsourcing" -> "outsourc", so outsource / outsourced / outsourcing group together.
 const GENERIC = new Set(["service", "services", "company", "agency", "expert", "experts", "professional", "website", "online", "india", "best", "with", "your", "from", "that", "this", "fixed", "prices", "price", "yourself"]);
 function serviceStem(service, locWords) {
@@ -235,9 +277,11 @@ export function cutDefs(host, prof) {
 
 function aggRows(list) {
   const imp = list.reduce((n, r) => n + r.impressions, 0);
+  const withPos = list.filter((r) => r.position != null);
+  const impPos = withPos.reduce((n, r) => n + r.impressions, 0);
   return {
     queries: new Set(list.map((r) => r.query)).size, impressions: imp, clicks: list.reduce((n, r) => n + r.clicks, 0),
-    avg_position: imp ? Math.round((list.reduce((n, r) => n + r.position * r.impressions, 0) / imp) * 10) / 10 : null,
+    avg_position: impPos ? Math.round((withPos.reduce((n, r) => n + r.position * r.impressions, 0) / impPos) * 10) / 10 : null,
   };
 }
 function localCut(d, rows) {
@@ -248,50 +292,61 @@ function localCut(d, rows) {
 // Long queries where the page already sits in the top 5 but gets no clicks (AI-answer style).
 // Needs position and clicks per query, so it is always computed from the pulled rows.
 function longZeroCut(rows) {
-  const longZero = rows.filter((r) => r.query.split(/\s+/).length >= 6 && r.position <= 5 && r.clicks === 0);
+  const longZero = rows.filter((r) => r.query.split(/\s+/).length >= 6 && r.position != null && r.position <= 5 && r.clicks === 0);
   return { name: "Long queries, top 5, no clicks", regex: "6+ words, position 1 to 5, 0 clicks", mode: "computed", method: "local_computed", ...aggRows(longZero) };
 }
 
-// In-memory cuts over the pulled query+page rows. Used only when the API call for a cut fails.
-export function buildCuts(rows, host, prof) {
-  return [...cutDefs(host, prof).map((d) => ({ ...d, method: "local_fallback", ...localCut(d, rows) })), longZeroCut(rows)];
+// In-memory cuts over query rows (the pulled rows, or a Search Console CSV export when
+// the site has no API connection). Daily rows are not available this way (daily: null).
+export function buildCuts(rows, host, prof, method = "local_fallback") {
+  return [...cutDefs(host, prof).map((d) => ({ ...d, method, ...localCut(d, rows), daily: null })), { ...longZeroCut(rows), daily: null }];
 }
 
 const CUT_PAGE = 25000;
 const CUT_MAX_ROWS = 100000;
 // One cut through searchanalytics.query: dimension "query", the regex as a filter, paged.
-async function gscCut(sc, siteUrl, range, d) {
-  const filters = [{ dimension: "query", operator: d.mode === "exclude" ? "excludingRegex" : "includingRegex", expression: d.regex }];
+async function gscCut(sc, siteUrl, range, d, country = null) {
+  const filters = [{ dimension: "query", operator: d.mode === "exclude" ? "excludingRegex" : "includingRegex", expression: d.regex }, ...countryFilter(country)];
+  const groups = [{ groupType: "and", filters }];
   let queries = 0, impressions = 0, clicks = 0, pw = 0, truncated = false;
   for (let startRow = 0; startRow < CUT_MAX_ROWS; startRow += CUT_PAGE) {
-    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["query"], dimensionFilterGroups: [{ groupType: "and", filters }], rowLimit: CUT_PAGE, startRow, dataState: "final" } });
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["query"], dimensionFilterGroups: groups, rowLimit: CUT_PAGE, startRow, dataState: "final" } });
     const batch = r.data.rows || [];
     for (const x of batch) { queries += 1; impressions += x.impressions || 0; clicks += x.clicks || 0; pw += (x.position || 0) * (x.impressions || 0); }
     if (batch.length < CUT_PAGE) break;
     // Last allowed page came back full: there may be more rows than were counted.
     if (startRow + CUT_PAGE >= CUT_MAX_ROWS) truncated = true;
   }
-  return { queries, impressions, clicks, avg_position: impressions ? Math.round((pw / impressions) * 10) / 10 : null, ...(truncated ? { truncated: true } : {}) };
+  // The same cut by day, so a cut can be charted over the window. Fails on its own.
+  let daily = null, daily_error = null;
+  try {
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["date"], dimensionFilterGroups: groups, rowLimit: 500, dataState: "final" } });
+    daily = (r.data.rows || []).map((x) => ({ date: x.keys[0], clicks: x.clicks || 0, impressions: x.impressions || 0, position: x.position != null ? Math.round(x.position * 10) / 10 : null }))
+      .sort((a, b) => (a.date < b.date ? -1 : 1));
+  } catch (e) {
+    daily_error = `Daily rows: ${apiError(e)}`;
+  }
+  return { queries, impressions, clicks, avg_position: impressions ? Math.round((pw / impressions) * 10) / 10 : null, ...(truncated ? { truncated: true } : {}), daily, ...(daily_error ? { daily_error } : {}) };
 }
 const apiError = (e) => String(e?.errors?.[0]?.message || e?.response?.data?.error?.message || e?.message || "request failed").slice(0, 200);
 
 // Every cut is sent to Search Console. A rejected or unsafe pattern records its
 // error on that cut and falls back to the pulled rows, never failing the pull.
-export async function runCuts(sc, siteUrl, range, rows, host, prof) {
+export async function runCuts(sc, siteUrl, range, rows, host, prof, country = null) {
   const defs = cutDefs(host, prof);
   const out = [];
   for (let i = 0; i < defs.length; i += 5) {
     out.push(...(await Promise.all(defs.slice(i, i + 5).map(async (d) => {
       const bad = re2Problem(d.regex);
       if (!bad) {
-        try { return { ...d, method: "gsc_api", ...(await gscCut(sc, siteUrl, range, d)) }; } catch (e) {
-          return { ...d, method: "local_fallback", api_error: `Search Console rejected the cut: ${apiError(e)}`, ...localCut(d, rows) };
+        try { return { ...d, method: "gsc_api", ...(await gscCut(sc, siteUrl, range, d, country)) }; } catch (e) {
+          return { ...d, method: "local_fallback", api_error: `Search Console rejected the cut: ${apiError(e)}`, ...localCut(d, rows), daily: null };
         }
       }
-      return { ...d, method: "local_fallback", api_error: `Not sent to Search Console: ${bad}`, ...localCut(d, rows) };
+      return { ...d, method: "local_fallback", api_error: `Not sent to Search Console: ${bad}`, ...localCut(d, rows), daily: null };
     }))));
   }
-  out.push(longZeroCut(rows));
+  out.push({ ...longZeroCut(rows), daily: null });
   return out;
 }
 
@@ -309,7 +364,8 @@ export function mapSitemaps(list) {
 const ymd = (d) => d.toISOString().slice(0, 10);
 
 // Same window split by country (top 30 by impressions) and by day. Each pull fails on its own.
-async function splitPulls(sc, siteUrl, range) {
+// by_country stays across all countries (it is the split itself); by_date follows the target country.
+async function splitPulls(sc, siteUrl, range, country = null) {
   const row = (x) => ({ clicks: x.clicks || 0, impressions: x.impressions || 0, ctr: x.ctr != null ? Math.round(x.ctr * 10000) / 10000 : null, position: x.position != null ? Math.round(x.position * 10) / 10 : null });
   const out = {};
   try {
@@ -320,7 +376,7 @@ async function splitPulls(sc, siteUrl, range) {
     out.by_country = null; out.by_country_error = `Country split: ${apiError(e)}`.slice(0, 300);
   }
   try {
-    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["date"], rowLimit: 500, dataState: "final" } });
+    const r = await sc.searchanalytics.query({ siteUrl, requestBody: { ...range, dimensions: ["date"], rowLimit: 500, dataState: "final", ...(country ? { dimensionFilterGroups: [{ groupType: "and", filters: countryFilter(country) }] } : {}) } });
     out.by_date = (r.data.rows || []).map((x) => ({ date: x.keys[0], ...row(x) })).sort((a, b) => (a.date < b.date ? -1 : 1));
     out.by_date_error = null;
   } catch (e) {
@@ -330,21 +386,28 @@ async function splitPulls(sc, siteUrl, range) {
 }
 
 // Pull Search Console + GA4 for one site and store weekly snapshots (insert only).
-export async function pullGoogle(site, conn) {
+export async function pullGoogle(site, conn, opts = {}) {
   const auth = authFor(conn);
+  const days = gscWindowDays(opts.window_days ?? conn.gsc_window_days);
   const end = new Date(Date.now() - 3 * 86400000);
-  const start = new Date(end.getTime() - 27 * 86400000);
+  const start = new Date(end.getTime() - (days - 1) * 86400000);
   const window = `${ymd(start)} to ${ymd(end)}`;
   const out = { gsc: null, ga4: null };
 
   if (conn.gsc_property) {
-    const doc = { site_id: site.site_id, host: site.host, property: conn.gsc_property, window, created_at: null };
+    const doc = { site_id: site.site_id, host: site.host, property: conn.gsc_property, window, window_days: days, created_at: null };
     try {
       const sc = google.searchconsole({ version: "v1", auth });
+      // Query rows, cuts and the daily split are filtered to the site's target country.
+      const prof = await getProfile(site.site_id);
+      const tc = targetCountry(prof);
+      doc.country = tc.code ? { name: tc.name, code: tc.code } : null;
+      doc.country_note = tc.code ? null : tc.name ? `No Search Console country code for ${tc.name}, so all countries are counted.` : "No target country in the business profile, so all countries are counted.";
+      const cf = countryFilter(tc.code);
       const range = { startDate: ymd(start), endDate: ymd(end) };
       const rows = [];
       for (let startRow = 0; startRow < 100000; startRow += 25000) {
-        const r = await sc.searchanalytics.query({ siteUrl: conn.gsc_property, requestBody: { ...range, dimensions: ["query", "page"], rowLimit: 25000, startRow, dataState: "final" } });
+        const r = await sc.searchanalytics.query({ siteUrl: conn.gsc_property, requestBody: { ...range, dimensions: ["query", "page"], rowLimit: 25000, startRow, dataState: "final", ...(cf.length ? { dimensionFilterGroups: [{ groupType: "and", filters: cf }] } : {}) } });
         const batch = r.data.rows || [];
         for (const x of batch) rows.push({ query: x.keys[0], page: x.keys[1], clicks: x.clicks || 0, impressions: x.impressions || 0, position: x.position || 0 });
         if (batch.length < 25000) break;
@@ -366,10 +429,10 @@ export async function pullGoogle(site, conn) {
       Object.assign(doc, {
         status: "ok", error: null, row_count: rows.length,
         totals: { clicks: rows.reduce((n, r) => n + r.clicks, 0), impressions: rows.reduce((n, r) => n + r.impressions, 0), queries: queries.length },
-        cuts: await runCuts(sc, conn.gsc_property, range, rows, site.host, await getProfile(site.site_id)), top_queries: queries.slice(0, 2000),
+        cuts: await runCuts(sc, conn.gsc_property, range, rows, site.host, prof, tc.code), top_queries: queries.slice(0, 2000),
         top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 1000),
       });
-      Object.assign(doc, await splitPulls(sc, conn.gsc_property, range));
+      Object.assign(doc, await splitPulls(sc, conn.gsc_property, range, tc.code));
     } catch (e) {
       Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });
     }

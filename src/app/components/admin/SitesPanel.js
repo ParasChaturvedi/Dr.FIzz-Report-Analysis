@@ -566,6 +566,11 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
             {g.can_manage
               ? <button disabled={working || !g.gsc_property} onClick={() => run({ action: "google_sitemaps", site_id: siteId }, (r) => `Sitemap sent to Google: ${(r.results || []).map((x) => `${x.path} ${x.ok ? "accepted" : `failed (${x.error})`}`).join(", ")}.`)} style={btn(false)}>Resubmit sitemap</button>
               : <a href={`/api/plugin-sites/google/start?site_id=${encodeURIComponent(siteId)}`} style={btn(false)} aria-describedby={`gs-allow-${siteId}`}>Allow sitemap resubmit</a>}
+            <label className="dfs-muted" style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>Search Console window
+              <select disabled={working} value={g.gsc_window_days || 28} onChange={(e) => run({ action: "google_window", site_id: siteId, days: Number(e.target.value) }, (r) => `Window set to ${r.gsc_window_days} days. It applies from the next pull.`)}>
+                {[7, 28, 90].map((n) => <option key={n} value={n}>{n} days</option>)}
+              </select>
+            </label>
             <button disabled={working} onClick={() => act({ action: "google_properties", site_id: siteId }).then((p) => { setProps(p); setPick({ gsc: g.gsc_property || "", ga4: g.ga4_property || "" }); }).catch((e) => setMsg(e.message))} style={btn(false)}>Change properties</button>
           </>}
           {g.status !== "not_connected" && <button disabled={working} onClick={() => window.confirm("Disconnect Google from this website? Stored Google data stays; new pulls stop.") && run({ action: "google_disconnect", site_id: siteId }, () => "Google disconnected.")} style={ghostBtn(true)}>Disconnect</button>}
@@ -619,17 +624,19 @@ function GoogleData({ d, onSetup }) {
       {gd.gsc && (
         <div>
           <div className="dfs-muted" style={{ marginBottom: 8 }}>Search Console, {gd.gsc.window}: <b className="dfs-num" style={{ color: "var(--dfs-text)" }}>{gd.gsc.totals?.clicks ?? 0}</b> clicks, <b className="dfs-num" style={{ color: "var(--dfs-text)" }}>{gd.gsc.totals?.impressions ?? 0}</b> impressions, <b className="dfs-num" style={{ color: "var(--dfs-text)" }}>{gd.gsc.totals?.queries ?? 0}</b> queries.</div>
-          {d.analyze.cuts.length > 0 && <Table caption="Search Console cuts" head={["Cut", "Rule", "Counted by", "Queries", "Impressions", "Clicks", "Avg position"]} rows={d.analyze.cuts.map((c) => (
+          {d.analyze.cuts.length > 0 && (d.analyze.cuts_country || d.analyze.cuts_country_note) && <div className="dfs-caption" style={{ marginBottom: 4 }}>{d.analyze.cuts_country ? `Cuts, query rows and the daily split count ${d.analyze.cuts_country.name} only (Search Console country ${d.analyze.cuts_country.code.toUpperCase()}).` : d.analyze.cuts_country_note}</div>}
+          {d.analyze.cuts.length > 0 && <Table caption="Search Console cuts" head={["Cut", "Rule", "Counted by", "Queries", "Impressions", "Clicks", "Avg position", "Impressions by day"]} rows={d.analyze.cuts.map((c) => (
             <tr key={c.name}>
               <td className={td}>{c.name}{c.from ? <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>From {c.from}</div> : null}</td>
               <td className={td} style={{ fontSize: 12 }}><code>{c.regex}</code>{c.mode === "exclude" ? " (excluded)" : ""}</td>
               <td className={td} style={{ fontSize: 12 }}>
-                {c.method === "gsc_api" ? <Pill tone="ok">Search Console regex</Pill> : c.method === "local_fallback" ? <Pill tone="warn">Pulled rows (fallback)</Pill> : c.method === "local_computed" ? <Pill tone="idle">Pulled rows</Pill> : <Pill tone="idle">Pulled rows (older pull)</Pill>}
+                {c.method === "gsc_api" ? <Pill tone="ok">Search Console regex</Pill> : c.method === "local_fallback" ? <Pill tone="warn">Pulled rows (fallback)</Pill> : c.method === "local_computed" ? <Pill tone="idle">Pulled rows</Pill> : c.method === "csv_export" ? <Pill tone="idle">CSV export rows</Pill> : <Pill tone="idle">Pulled rows (older pull)</Pill>}
                 {c.api_error && <div style={{ fontSize: 12, color: "var(--dfs-bad-fg)", marginTop: 2 }}>{c.api_error}</div>}
                 {c.truncated && <div style={{ fontSize: 12, color: "var(--dfs-warn-fg)", marginTop: 2 }}>Stopped at 100,000 queries.</div>}
               </td>
               <td className={td} style={{ textAlign: "right" }}>{c.queries}</td><td className={td} style={{ textAlign: "right" }}>{c.impressions}</td>
               <td className={td} style={{ textAlign: "right" }}>{c.clicks}</td><td className={td} style={{ textAlign: "right" }}>{c.avg_position ?? ""}</td>
+              <td className={td} style={{ minWidth: 120, fontSize: 12, color: "var(--dfs-text-muted)" }}>{c.daily?.length ? <DayBars days={c.daily} field="impressions" color="#636A75" /> : c.daily_error ? c.daily_error : c.daily ? "No daily rows" : "Not available"}</td>
             </tr>))} />}
           <GscSplits gsc={gd.gsc} />
           {gd.gsc.top_queries?.length > 0 && <div className="mt-3"><Table caption="Top Search Console queries" head={["Query", "Impressions", "Clicks", "Position", "Page"]} rows={gd.gsc.top_queries.slice(0, 50).map((q, i) => (

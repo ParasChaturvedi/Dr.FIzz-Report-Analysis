@@ -422,7 +422,7 @@ export async function buildDashboard(site, key) {
     // Connect Google for this website (never the token itself).
     google: gconn ? {
       status: gconn.status, email: gconn.google_email || null, gsc_property: gconn.gsc_property || null,
-      ga4_property: gconn.ga4_property || null, ga4_name: gconn.ga4_name || null,
+      ga4_property: gconn.ga4_property || null, ga4_name: gconn.ga4_name || null, gsc_window_days: gconn.gsc_window_days || 28,
       last_pull_at: iso(gconn.last_pull_at), last_pull: gconn.last_pull || null,
       can_manage: String(gconn.scope || "").split(/\s+/).includes("https://www.googleapis.com/auth/webmasters"),
       last_sitemap_submit: gconn.last_sitemap_submit ? { ...gconn.last_sitemap_submit, at: iso(gconn.last_sitemap_submit.at) } : null,
@@ -504,6 +504,9 @@ export async function buildDashboard(site, key) {
       cuts: gsc?.cuts || [],
       cuts_note: gsc ? null : "Regex cuts need Search Console data. They appear after the first Search Console pull.",
       window: gsc?.window || null,
+      window_days: gsc?.window_days ?? null,
+      cuts_country: gsc?.country || null,
+      cuts_country_note: gsc?.country_note || null,
       index_status: gsc?.index_status || [],
       // Search Console sitemaps.list from the latest pull (null when never listed).
       sitemaps: gsc && gsc.source !== "csv" && (gsc.sitemaps || gsc.sitemaps_error) ? { items: gsc.sitemaps || [], error: gsc.sitemaps_error || null, created_at: iso(gsc.created_at) } : null,
