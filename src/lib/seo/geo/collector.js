@@ -297,12 +297,17 @@ async function _collectWithSpec(page, engineKey, prompt) {
       for (const c of chips.slice(0, Number(process.env.GEO_MAX_SOURCE_CHIPS || 20))) {
         const el = page.locator(`[data-dfz-chip="${c.index}"]`).first();
         if (!(await el.isVisible({ timeout: 500 }).catch(() => false))) continue;
+        // Links already in an open overlay before this chip (a consent or login dialog) are not
+        // the chip's sources: snapshot them and drop them from what the chip opens.
+        const before = new Set(((await page.evaluate(chipPopoverExpression()).catch(() => [])) || []).map((l) => l.url));
         await el.hover({ timeout: 2000 }).catch(() => {});
-        await el.click({ timeout: 2000 }).catch(() => {});
+        // Never click a chip that is itself a link: that would navigate away from the answer.
+        const isLink = await el.evaluate((n) => n.tagName === "A" && !!n.getAttribute("href")).catch(() => true);
         let got = [];
-        for (let i = 0; i < 4 && !got.length; i++) {
+        for (let i = 0; i < 8 && !got.length; i++) {
+          if (i === 3 && !isLink) await el.click({ timeout: 2000 }).catch(() => {});
           await page.waitForTimeout(400);
-          got = (await page.evaluate(chipPopoverExpression()).catch(() => [])) || [];
+          got = ((await page.evaluate(chipPopoverExpression()).catch(() => [])) || []).filter((l) => !before.has(l.url));
         }
         extra.push(...got);
         await page.keyboard.press("Escape").catch(() => {});
