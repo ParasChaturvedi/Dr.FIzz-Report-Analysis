@@ -154,7 +154,7 @@ async function handle(req, user, body) {
     let _id;
     try { _id = new ObjectId(String(body.id)); } catch { return json({ error: "Recommendation not found." }, 404); }
     const col = await veCol(VE.recommendations);
-    const rec = await col.findOne({ _id, site_id: found.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1, rule_ids: 1, members: 1 } });
+    const rec = await col.findOne({ _id, site_id: found.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1, rule_ids: 1, members: 1, apply: 1, post_id: 1, content_change: 1 } });
     const d = decisionUpdate({ decision, reason: body.reason, by: `app:${String(user.email || "").toLowerCase()}`, rec });
     if (d.error) return json({ error: d.error }, 400);
     if (!rec) return json({ error: "Recommendation not found or already decided." }, 404);

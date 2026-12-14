@@ -30,5 +30,34 @@ export function decisionUpdate({ decision, reason, by, rec, now = new Date() }) 
   const exception = decision !== "approved" && why
     ? { reason: why, decided_at: now, by, evidence: rec?.evidence ?? null, ...merged }
     : null;
-  return { set: { status: decision, decided_at: now, decided_by: by, exception } };
+  const set = { status: decision, decided_at: now, decided_by: by, exception };
+  // The page version this approval was given on: the post_content hash the plugin returned in its signed
+  // preview of the content change. Only when a preview exists; never made up (null = the plugin asks to re-approve).
+  set.approved_hash = decision === "approved" ? approvedHashOf(rec) : null;
+  return { set };
+}
+
+// Content fields whose apply needs the approved page version (plugin expect_hash).
+export const HASH_FIELDS = ["answer_first", "faq_block", "evidence_block"];
+const SHA256 = /^[0-9a-f]{64}$/i;
+
+// The post_content sha256 recorded by the plugin's signed preview for this rec's content field, or null.
+export function approvedHashOf(rec) {
+  const field = rec?.apply?.field;
+  if (!HASH_FIELDS.includes(field)) return null;
+  const changes = Array.isArray(rec?.content_change?.changes) ? rec.content_change.changes : [];
+  const pid = rec?.post_id != null ? String(rec.post_id) : null;
+  const ch = changes.find((c) => c?.field === field && (pid == null || c.post_id == null || String(c.post_id) === pid));
+  const h = ch?.preview?.before_hash;
+  return SHA256.test(String(h || "")) ? String(h).toLowerCase() : null;
+}
+
+// rec.apply as the plugin dashboard gets it: with expect_hash for an approved content-field rec whose
+// approval recorded the page hash; without it otherwise.
+export function applyWithExpectHash(rec) {
+  const a = rec?.apply;
+  if (!a || typeof a !== "object") return a ?? null;
+  const { expect_hash, ...rest } = a;
+  const h = rec.status === "approved" && HASH_FIELDS.includes(a.field) && SHA256.test(String(rec.approved_hash || "")) ? String(rec.approved_hash).toLowerCase() : null;
+  return h ? { ...rest, expect_hash: h } : rest;
 }

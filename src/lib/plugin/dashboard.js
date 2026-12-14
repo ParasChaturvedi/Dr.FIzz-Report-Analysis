@@ -15,6 +15,7 @@ import { dataStampLabel, dayDate, nextAutoAt } from "@/lib/plugin/refreshCore";
 import { getGoogleConn } from "@/lib/plugin/googleSite";
 import { clarityDashboard } from "@/lib/plugin/claritySite";
 import { gtmDashboard } from "@/lib/plugin/gtmSite";
+import { applyWithExpectHash } from "@/lib/plugin/recDecision";
 import { getWeights, promptIdOf } from "@/lib/plugin/shortlistEdit";
 import { buildEngineCards } from "@/lib/plugin/engineCards";
 import { afterApplyDashboard } from "@/lib/plugin/applyFollowup";
@@ -569,7 +570,7 @@ export async function buildDashboard(site, key) {
       items: recs.map((r) => {
         const x = strip(r);
         const pid = x.prompt_id != null ? String(x.prompt_id) : null;
-        return { ...x, query: x.query ?? x.evidence?.query ?? null, prompt_id: pid,
+        return { ...x, apply: applyWithExpectHash(r), query: x.query ?? x.evidence?.query ?? null, prompt_id: pid,
           prompt: x.prompt ?? x.evidence?.prompt ?? x.evidence?.metrics?.prompt ?? (pid ? promptText.get(pid) || null : null),
           competitor_source: x.competitor_source ?? x.evidence?.competitor_source ?? null, citation_gap: isCitationGap(x),
           copy_written_at: iso(x.copy_written_at), copy_pending: !x.copy && !!x.copy_note, copy_paid: x.copy && x.copy_written_at ? paidStamp(x.copy_written_at, x.copy_month) : null };

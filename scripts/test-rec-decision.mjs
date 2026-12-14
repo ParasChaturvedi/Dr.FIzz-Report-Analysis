@@ -11,7 +11,7 @@ const DASH = /[–—]/;
 
 test("approve stores no exception", () => {
   const d = decisionUpdate({ decision: "approved", reason: "looks right to me", by: "app:a@b.c", rec, now });
-  assert.deepEqual(d.set, { status: "approved", decided_at: now, decided_by: "app:a@b.c", exception: null });
+  assert.deepEqual(d.set, { status: "approved", decided_at: now, decided_by: "app:a@b.c", exception: null, approved_hash: null });
 });
 
 test("not applicable needs a reason and stores the evidence it was decided on", () => {
@@ -62,4 +62,25 @@ test("a decision on a merged rec covers every rule it carries", () => {
   assert.equal(decisionUpdate({ decision: "approved", by: "x", rec: merged, now }).set.exception, null);
   // A plain rec stores exactly what it did before.
   assert.equal("member_evidence" in decisionUpdate({ decision: "not_applicable", reason: "Brand title kept on purpose", by: "x", rec, now }).set.exception, false);
+});
+
+// expect_hash for content fields: the page hash recorded at approval, from the plugin's signed preview.
+import { approvedHashOf, applyWithExpectHash } from "../src/lib/plugin/recDecision.js";
+test("approval records the previewed page hash for content fields", () => {
+  const H = "AB".repeat(32);
+  const rec = { status: "proposed", post_id: 42, apply: { field: "answer_first", value: "x" },
+    content_change: { changes: [{ field: "faq_block", post_id: 42, preview: { before_hash: "c".repeat(64) } }, { field: "answer_first", post_id: 42, preview: { before_hash: H } }] } };
+  assert.equal(decisionUpdate({ decision: "approved", by: "t", rec }).set.approved_hash, H.toLowerCase());
+  assert.equal(decisionUpdate({ decision: "rejected", by: "t", rec }).set.approved_hash, null);
+  assert.equal(approvedHashOf({ ...rec, content_change: { changes: [{ field: "answer_first", post_id: 42 }] } }), null, "no preview, no hash");
+  assert.equal(approvedHashOf({ ...rec, apply: { field: "seo_title" } }), null, "not a content field");
+  assert.equal(approvedHashOf({ ...rec, content_change: { changes: [{ field: "answer_first", post_id: 42, preview: { before_hash: "zz" } }] } }), null, "bad hash");
+});
+test("dashboard apply carries expect_hash only for approved content recs with a recorded hash", () => {
+  const H = "d".repeat(64);
+  assert.deepEqual(applyWithExpectHash({ status: "approved", approved_hash: H, apply: { field: "evidence_block", value: "v" } }), { field: "evidence_block", value: "v", expect_hash: H });
+  assert.deepEqual(applyWithExpectHash({ status: "proposed", approved_hash: H, apply: { field: "evidence_block", value: "v" } }), { field: "evidence_block", value: "v" });
+  assert.deepEqual(applyWithExpectHash({ status: "approved", apply: { field: "faq_block", value: "v", expect_hash: "e".repeat(64) } }), { field: "faq_block", value: "v" }, "never passes an unrecorded hash");
+  assert.deepEqual(applyWithExpectHash({ status: "approved", approved_hash: H, apply: { field: "seo_title", value: "v" } }), { field: "seo_title", value: "v" });
+  assert.equal(applyWithExpectHash({ status: "approved", apply: null }), null);
 });

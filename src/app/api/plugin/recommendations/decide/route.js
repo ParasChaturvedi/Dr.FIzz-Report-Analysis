@@ -21,7 +21,7 @@ export async function POST(req) {
   let _id;
   try { _id = new ObjectId(String(id)); } catch { return NextResponse.json({ ok: false, error: "bad id" }, { status: 400 }); }
   const col = await veCol(VE.recommendations);
-  const rec = await col.findOne({ _id, site_id: v.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1, rule_ids: 1, members: 1 } });
+  const rec = await col.findOne({ _id, site_id: v.site.site_id, status: { $in: DECIDABLE } }, { projection: { evidence: 1, status: 1, rule_ids: 1, members: 1, apply: 1, post_id: 1, content_change: 1 } });
   const d = decisionUpdate({ decision, reason, by: `wordpress:${by || "unknown"}`, rec });
   if (d.error) return NextResponse.json({ ok: false, error: d.error }, { status: 400 });
   if (!rec) return NextResponse.json({ ok: false, error: "Recommendation not found or already decided." }, { status: 404 });
