@@ -203,7 +203,8 @@ def test_analyze_writes_citation_gap_and_enriched_recs(site_db, fake_site, monke
     assert rec["evidence"]["metrics"]["prompt"].startswith("how much") and rec["rule_family"] == "citation_gap"
     core = col("ve_recommendations").find_one({"site_id": SID, "rule_id": "h1.multiple", "url": page_a})
     assert core["query"] == "bookkeeping cost" and core["competitor_source"] == "https://wise.com/gb/bookkeeping-cost"
-    assert core["enrichment"]["fields"] == ["query", "competitor_source"]
+    assert core["enrichment"]["fields"] == ["query", "competitor_source", "target"]
+    assert core["target"]["target_url"].rstrip("/") == page_a.rstrip("/") and core["target"]["prompt_ids"]  # Stage 3 map feeds the rec
     home = col("ve_recommendations").find_one({"site_id": SID, "url": fake_site + "/", "query": None})
     assert home is None or home["enrichment"]["query_note"]
     n = col("ve_recommendations").count_documents({"site_id": SID})

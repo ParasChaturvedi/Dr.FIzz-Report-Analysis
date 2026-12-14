@@ -35,6 +35,7 @@ Still open in Block 1: a real save has not been made yet (Paras to review the dr
 - [x] 4.3 Cannibalisation check that also works without GSC (crawl based)
 - [x] 4.4 Use the Itzfizz keyword rank checker (VPS) for weekly ranks per location
 - [x] 4.5 Save a frozen baseline: citation and mention rate per engine, rank, CTR and position per query
+- [x] 4.6 (Package A, 2026-12-14, not deployed) Target map completed: WordPress page list (plugin_inventory) joined after the crawl (published, not noindex, canonical self; flagged "not in the latest crawl"); match evidence per target (matched words and fields, Search Console or DataForSEO data behind the match); proposed slug, path, title and page type for every create target (deterministic, shared per topic, in the create rec); versioned map (map_version, change and changed_from vs the previous map); baseline per target (frozen, carried, incomplete or provisional: rank checker rank, Search Console CTR and position, citations and mentions k of n per engine, null with a reason); recs carry the target reference (enrichment field "target"); SitesPanel Target step reads the map (Queued when the shortlist is ready, never "Not started" once targets exist), Target pages table shows proposal, evidence, baseline and changes
 
 ## Block 5. Recommend: rules engine (BUILT 2026-12-08)
 - [x] 5.1 Move rules into `rules/v1.yaml`; ruleset_version on every output (findings, recs, weekly report, scores)

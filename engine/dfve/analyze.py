@@ -679,6 +679,7 @@ def run(job: dict, lease) -> dict:
             "status": "proposed", "created_at": t, "source": "engine",
             # Optional rec fields (spec 5.10); None for the core rules.
             "query": f.get("query"), "prompt_id": f.get("prompt_id"), "competitor_source": f.get("competitor_source"),
+            **({"target": f["target"]} if f.get("target") else {}),
             **({"rule_family": f["rule_family"]} if f.get("rule_family") else {}),
             **({"key_ignores": list(f["key_ignores"])} if f.get("key_ignores") else {}),
             **({"enrichment": f["enrichment"]} if f.get("enrichment") else {}),

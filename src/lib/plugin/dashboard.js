@@ -541,7 +541,7 @@ export async function buildDashboard(site, key) {
     target: {
       map: targets.map(({ _id, run_id, crawl_id, site_id, ...x }) => ({ id: String(_id), ...x, created_at: iso(x.created_at) })),
       map_run: lastTarget ? { run_id: String(lastTarget.run_id), created_at: iso(lastTarget.created_at), keyword_set_version: lastTarget.keyword_set_version ?? null,
-        prompt_set_version: lastTarget.prompt_set_version ?? null } : null,
+        prompt_set_version: lastTarget.prompt_set_version ?? null, map_version: lastTarget.map_version ?? null } : null,
       map_note: lastTarget ? null : "No targets yet. They are set on the next AI answer check, after the shortlist and prompt set are built.",
       baseline,
       baseline_note: baseline ? null : "No baseline yet. It is frozen from the first full month of AI answer checks (3 runs per prompt per engine) for the current keyword and prompt sets.",

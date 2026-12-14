@@ -13,6 +13,7 @@ import {
   ListChecks, MousePointerClick, Plus, RefreshCw, Search, Sparkles, Tags, Trash2, X,
 } from "lucide-react";
 import styles from "./SitesPanel.module.css";
+import { targetLine } from "@/lib/plugin/targetStage";
 import {
   btn, ghostBtn, inputStyle, Pill, Dot, PriorityBadge, IconChip, Card, Empty, Notice, Disclosure, Skeleton, Loading,
   Table, SectionHeader, SubNav, H, Sparkline, KpiTile,
@@ -307,8 +308,6 @@ function VerifyPanel({ res, siteId, onVerified, onRemove }) {
 /* ---------------- one website's data ---------------- */
 function stageLines(d) {
   const s = d.sources, rc = d.recommend;
-  const runs = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.runs || 0), 0);
-  const noAns = Object.values(d.target.engines || {}).reduce((n, e) => n + (e.no_answer || 0), 0);
   const proposed = rc.items.filter((r) => r.status === "proposed").length;
   return [
     ["Analyze", s.crawl.status === "ok" ? "ok" : ["queued", "running"].includes(d.engine?.job?.status) ? "warn" : d.inventory.total ? "warn" : "idle",
@@ -317,7 +316,7 @@ function stageLines(d) {
         : ["queued", "running"].includes(d.engine?.job?.status) ? "Analysis running." : `${d.inventory.total ? `${d.inventory.total} pages synced. ` : ""}Not analysed yet.`],
     ["Shortlist", d.shortlist.keyword_set || d.shortlist.prompt_set ? "ok" : "idle",
       d.shortlist.keyword_set || d.shortlist.prompt_set ? `${kwCount(d.shortlist.keyword_set)} keywords, ${d.shortlist.prompts.length} prompts.` : "Waiting for Analyze data."],
-    ["Target", runs || noAns ? "ok" : "idle", runs || noAns ? `${runs + noAns} AI runs checked, ${runs} answered.${d.target.ai_period ? ` Runs ${d.target.ai_period.label ? `for ${d.target.ai_period.label}` : "this month"}: ${d.target.ai_period.passes_done} of ${d.target.ai_period.runs_planned} done.` : ""}` : "AI answer checks start after the shortlist."],
+    targetLine(d),
     ["Recommend", rc.items.length ? (proposed ? "warn" : "ok") : "idle", rc.items.length ? `${proposed} waiting for approval, ${rc.items.length} in total.` : "No recommendations yet."],
     ["Measure", d.measure.weeks.length ? "ok" : "idle", d.measure.weeks.length ? `SEO ${scoreText(d.measure.weeks[0], "seo")}, GEO ${scoreText(d.measure.weeks[0], "geo")} this week.` : "Starts after the first analysis."],
   ];
@@ -2115,7 +2114,26 @@ function MeasureTab({ d, siteId, act, reload, isAdmin }) {
   );
 }
 
-const MATCH_LABELS = { gsc_page: "Search Console page for this query", ranked_url: "Page Google ranks (DataForSEO)", source_query: "Target of the source keyword", slug_title_match: "Slug, title or H1 match", none: "No matching page" };
+const MATCH_LABELS = { gsc_page: "Search Console page for this query", ranked_url: "Page Google ranks (DataForSEO)", source_query: "Target of the source keyword", slug_title_match: "Slug, title or H1 match", wp_inventory: "WordPress page list (not in the latest crawl)", hand_set: "Set by hand", none: "No matching page" };
+const FIELD_LABELS = { slug: "URL", title: "title", h1: "H1", wp_title: "WordPress title" };
+const BASELINE_STATUS = { frozen: ["ok", "Frozen"], incomplete: ["warn", "Incomplete"], provisional: ["idle", "Provisional"] };
+
+// 03 Target: the baseline the engine stored on one target (target.py target_baselines). Empty values show why.
+function TargetBaselineCell({ x }) {
+  const b = x.baseline;
+  if (!b) return <span style={{ color: "var(--dfs-text-muted)" }}>Not taken yet</span>;
+  const [tone, word] = BASELINE_STATUS[b.status] || ["idle", b.status];
+  const why = (k) => <span style={{ color: "var(--dfs-text-muted)" }}>{b.reasons?.[k] || "not available"}</span>;
+  const muted = { fontSize: 12, color: "var(--dfs-text-muted)" };
+  return (
+    <div style={{ fontSize: 13, minWidth: 180 }}>
+      <Pill tone={tone}>{word}{b.period ? `, ${monthLabel(b.period) || b.period}` : ""}</Pill>
+      {x.kind === "keyword" && <div style={{ marginTop: 4 }}>Rank: {b.rank != null ? <b>#{b.rank}</b> : why("rank")}{b.rank != null && b.rank_source ? <span style={muted}> ({b.rank_source === "rank_checker" ? "rank checker" : b.rank_source === "gsc" ? "Search Console" : "DataForSEO"})</span> : null}</div>}
+      <div>CTR: {b.gsc_ctr != null ? <><b>{pct(b.gsc_ctr)}</b><span style={muted}> at position {b.gsc_position != null ? Number(b.gsc_position).toFixed(1) : "unknown"}{b.gsc_scope === "page" ? ", page" : ""}</span></> : why("gsc")}</div>
+      <div>Cited: {b.citations ? <b>{b.citations.cited_label}</b> : why("ai")}{b.mentions ? <>, named: <b>{b.mentions.mentioned_label}</b></> : null}</div>
+    </div>
+  );
+}
 const CANNIBAL_LABELS = { gsc_pages: "Search Console shows Google splitting clicks between these pages", crawl_title_h1: "These pages all target this keyword in their title or H1" };
 const rankKey = (k, loc) => `${String(k || "").trim().toLowerCase()}|${loc || ""}`;
 
@@ -2175,8 +2193,8 @@ function TargetsTab({ d }) {
   const rankFor = (x) => ranks.get(rankKey(x.key, x.location)) || (!x.location ? ranksByKw.get(rankKey(x.key, "")) : undefined);
   const baseKw = new Map((t.baseline?.per_keyword || []).map((k) => [rankKey(k.keyword, k.location), k]));
   const rows = (t.map || []).filter((x) => kind === "all" || x.kind === kind);
-  const counts = { create: 0, optimise: 0, cannibal: 0 };
-  for (const x of t.map || []) { counts[x.action === "create" ? "create" : "optimise"] += 1; if (x.cannibal?.urls?.length) counts.cannibal += 1; }
+  const counts = { create: 0, optimise: 0, cannibal: 0, changed: 0 };
+  for (const x of t.map || []) { counts[x.action === "create" ? "create" : "optimise"] += 1; if (x.cannibal?.urls?.length) counts.cannibal += 1; if (x.change === "changed") counts.changed += 1; }
   return (
     <div>
       <H id="target-baseline">Baseline</H>
@@ -2187,13 +2205,13 @@ function TargetsTab({ d }) {
       {!t.map?.length ? <Empty title="No targets yet" why={t.map_note || "No targets were set in the last run."} /> : (<>
         <div className="flex flex-wrap items-center gap-3" style={{ marginBottom: 8 }}>
           <div style={{ fontSize: 13, color: "var(--dfs-text-muted)", flex: "1 1 300px" }}>
-            Set {t.map_run?.created_at ? `${when(t.map_run.created_at)} ` : ""}for keyword set{t.map_run?.keyword_set_version != null ? ` v${t.map_run.keyword_set_version}` : ""} and prompt set{t.map_run?.prompt_set_version != null ? ` v${t.map_run.prompt_set_version}` : ""}: {counts.optimise} to optimise, {counts.create} need a new page{counts.cannibal ? `, ${counts.cannibal} with competing pages` : ""}.
+            {t.map_run?.map_version ? `Map v${t.map_run.map_version}. ` : ""}Set {t.map_run?.created_at ? `${when(t.map_run.created_at)} ` : ""}for keyword set{t.map_run?.keyword_set_version != null ? ` v${t.map_run.keyword_set_version}` : ""} and prompt set{t.map_run?.prompt_set_version != null ? ` v${t.map_run.prompt_set_version}` : ""}: {counts.optimise} to optimise, {counts.create} need a new page{counts.cannibal ? `, ${counts.cannibal} with competing pages` : ""}{counts.changed ? `, ${counts.changed} changed since the last map` : ""}.
           </div>
           <select value={kind} onChange={(e) => setKind(e.target.value)} style={inputStyle} aria-label="Which targets">
             <option value="all">Keywords and prompts</option><option value="keyword">Keywords only</option><option value="prompt">Prompts only</option>
           </select>
         </div>
-        <Table head={["Keyword or prompt", "Location", "Rank", "Target page", "Action", "Matched by", "Competing pages"]} rows={rows.map((x) => (
+        <Table head={["Keyword or prompt", "Location", "Rank", "Target page", "Action", "Matched by", "Baseline", "Competing pages"]} rows={rows.map((x) => (
           <tr key={x.id}>
             <td className={td} style={{ maxWidth: 340 }}>
               <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", textTransform: "uppercase", letterSpacing: 0.3 }}>{x.kind === "prompt" ? "Prompt" : "Keyword"}</div>
@@ -2206,14 +2224,28 @@ function TargetsTab({ d }) {
               {x.target_url ? (<>
                 <a href={x.target_url} target="_blank" rel="noopener noreferrer" style={{ color: "var(--dfs-text)" }}>{x.target_url}</a>
                 {x.page?.title && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", wordBreak: "normal" }}>{x.page.title}</div>}
-              </>) : <span style={{ color: "var(--dfs-warn-fg)" }}>No page yet: create one</span>}
+                {x.page?.source === "wordpress" && <div style={{ fontSize: 12, color: "var(--dfs-warn-fg)", wordBreak: "normal" }}>Found in the WordPress page list; the latest crawl did not reach it.</div>}
+              </>) : (<>
+                <span style={{ color: "var(--dfs-warn-fg)" }}>No page yet: create one</span>
+                {x.proposed && <div style={{ fontSize: 12, color: "var(--dfs-text-2)", wordBreak: "normal", marginTop: 4 }}>
+                  Proposed {x.proposed.type === "page" ? "page" : x.proposed.type}: <b>{x.proposed.path}</b>, titled &ldquo;{x.proposed.title}&rdquo;.
+                  <div style={{ color: "var(--dfs-text-muted)" }}>{x.proposed.type_basis}.{x.proposed.notes?.length > 1 ? ` ${x.proposed.notes.slice(1).join("; ")}.` : ""}</div>
+                </div>}
+              </>)}
+              {x.change === "changed" && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)", wordBreak: "normal" }}>Changed since map v{x.changed_from?.map_version ?? "?"}: was {x.changed_from?.target_url || "no page"}.</div>}
+              {x.change === "new" && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>New in this map.</div>}
             </td>
             <td className={td}><Pill tone={x.action === "create" ? "warn" : "ok"}>{x.action === "create" ? "Create" : "Optimise"}</Pill></td>
             <td className={td} style={{ fontSize: 13, maxWidth: 260 }}>
               {MATCH_LABELS[x.match?.method] || x.match?.method || "unknown"}
-              {x.match?.method === "slug_title_match" && x.match?.score != null && <span style={{ color: "var(--dfs-text-muted)" }}> ({pct(x.match.score)} of words)</span>}
+              {(x.match?.method === "slug_title_match" || x.match?.via === "slug_title_match") && x.match?.score != null && <span style={{ color: "var(--dfs-text-muted)" }}> ({pct(x.match.score)} of words)</span>}
+              {x.match?.evidence?.matched_words?.length > 0 && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>Page has: {x.match.evidence.matched_words.join(", ")}{x.match.evidence.fields?.length ? ` (in the ${x.match.evidence.fields.map((f) => FIELD_LABELS[f] || f).join(", ")})` : ""}</div>}
+              {x.match?.evidence?.search_console && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>Search Console: {x.match.evidence.search_console.impressions ?? 0} impressions, position {x.match.evidence.search_console.position != null ? Number(x.match.evidence.search_console.position).toFixed(1) : "unknown"}</div>}
+              {x.match?.evidence?.dataforseo?.position != null && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>DataForSEO position {x.match.evidence.dataforseo.position}</div>}
               {x.action === "create" && x.match?.notes?.length > 0 && <div style={{ fontSize: 12, color: "var(--dfs-text-muted)" }}>Why no page matched: {x.match.notes.join("; ")}.</div>}
+              {x.action !== "create" && x.match?.notes?.length > 0 && x.page?.source !== "wordpress" && <div style={{ fontSize: 12, color: "var(--dfs-warn-fg)" }}>Note: {x.match.notes.join("; ")}.</div>}
             </td>
+            <td className={td}><TargetBaselineCell x={x} /></td>
             <td className={td} style={{ fontSize: 13, maxWidth: 320, wordBreak: "break-all" }}>
               {x.cannibal?.urls?.length ? (<div>
                 <Pill tone="bad">{x.cannibal.urls.length} pages compete</Pill>
@@ -2619,7 +2651,7 @@ const STATE_WORD = { done: "Done", running: "Running", queued: "Queued", attenti
 function stageStates(d) {
   const job = d.engine?.job;
   return stageLines(d).map(([label, tone, line], i) => {
-    let s = tone === "ok" ? "done" : tone === "warn" ? "attention" : "idle";
+    let s = tone === "ok" ? "done" : tone === "warn" ? "attention" : tone === "wait" ? "queued" : "idle";
     if (i === 0 && job?.status === "failed") s = "failed";
     if (i === 0 && ["queued", "running"].includes(job?.status)) s = job.status === "queued" ? "queued" : "running";
     return { label, line, s };
@@ -2902,6 +2934,9 @@ function RecRow({ r, d, busy, decide }) {
                 {x.query && <div>Query: {x.query}</div>}
                 {x.prompt && <div>Prompt: {x.prompt}</div>}
                 {!x.query && !x.prompt && <span style={{ color: "var(--dfs-text-muted)" }}>none (page level check)</span>}
+                {r.target?.keywords?.length > 0 && <div style={{ color: "var(--dfs-text-muted)", marginTop: 4 }}>Target page for: {r.target.keywords.slice(0, 5).join(", ")}{r.target.keyword_count > 5 ? ` and ${r.target.keyword_count - 5} more` : ""}{r.target.prompt_ids?.length ? `, plus ${r.target.prompt_ids.length} AI ${r.target.prompt_ids.length === 1 ? "prompt" : "prompts"}` : ""}{r.target.map_version ? ` (map v${r.target.map_version})` : ""}.</div>}
+                {!r.target?.keywords?.length && r.target?.prompt_ids?.length > 0 && <div style={{ color: "var(--dfs-text-muted)", marginTop: 4 }}>Target page for {r.target.prompt_ids.length} AI {r.target.prompt_ids.length === 1 ? "prompt" : "prompts"}.</div>}
+                {r.evidence?.metrics?.proposed_page && <div style={{ color: "var(--dfs-text-muted)", marginTop: 4 }}>Proposed page: {r.evidence.metrics.proposed_page.path}, titled &ldquo;{r.evidence.metrics.proposed_page.title}&rdquo;{r.evidence.metrics.proposed_page.type && r.evidence.metrics.proposed_page.type !== "page" ? ` (${r.evidence.metrics.proposed_page.type})` : ""}.</div>}
               </div>
             </div>
             <div style={{ wordBreak: "break-all" }}>

@@ -267,6 +267,8 @@ export async function editPrompt(site, input, by) {
     }
     if (url !== (target.target_url ?? null)) change.target_url = url;
   }
+  // A target page typed by a person wins in the engine's target map (target.py) while that page is live.
+  const handUrl = Object.prototype.hasOwnProperty.call(change, "target_url");
   if (!Object.keys(change).length) return { error: "Nothing to change." };
   const countErr = promptCountError(current.length, current.length);
   if (countErr) return { error: countErr };
@@ -276,7 +278,7 @@ export async function editPrompt(site, input, by) {
   const docs = current.map(({ _id, ...p }) => {
     const base = { ...p, prompt_id: promptIdOf(p), prompt_set_version: v, created_at: t };
     if (String(_id) !== String(target._id)) return base;
-    return { ...base, ...change, edited_at: t, edited_by: by, ...(change.prompt ? { edited_from: p.edited_from || p.prompt, unique_prompt: uniquePrompt(change.prompt) } : {}) };
+    return { ...base, ...change, ...(handUrl ? { target_url_by: change.target_url ? "hand" : null } : {}), edited_at: t, edited_by: by, ...(change.prompt ? { edited_from: p.edited_from || p.prompt, unique_prompt: uniquePrompt(change.prompt) } : {}) };
   });
   await sets.insertOne({ site_id: site.site_id, version: v, created_at: t, keyword_set_version: last.keyword_set_version ?? null,
     count: docs.length, status: "pending", source: "manual", edited_by: by });
