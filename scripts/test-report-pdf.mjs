@@ -135,3 +135,13 @@ test("cover lines do not contradict a site with runs and weekly reports (QA F-07
   assert.equal(coverWeekRuleset({}), "no weekly report yet");
   assert.equal(coverWeekRuleset({ measure: { weeks: [{ ruleset_version: "r7" }] } }), "r7");
 });
+
+test("cover AI runs falls back to the weekly report the body shows (QA F-07 re-test 2)", () => {
+  const wk = { week_start: "2026-12-07", runs_checked: 133, runs_answered: 132, runs_no_answer: 1 };
+  const d = { target: { ai_period: null, runs: [] }, measure: { weeks: [wk] } };
+  assert.match(coverAiRuns(d), /^133 checked, 132 answered, 1 without an AI answer \(weekly report of /);
+  assert.doesNotMatch(coverAiRuns(d), /no AI answer runs yet/);
+  const p = { target: {}, measure: { weeks: [{ ai_period: { label: "December 2026", passes_done: 2, runs_planned: 3 } }] } };
+  assert.equal(coverAiRuns(p), "December 2026, 2 of 3 runs done");
+  assert.equal(coverAiRuns({ target: {}, measure: { weeks: [{ runs_checked: 0, runs_answered: 0 }] } }), "no AI answer runs yet");
+});

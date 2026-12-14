@@ -160,6 +160,14 @@ export function coverAiRuns(d) {
   }
   const n = (d?.target?.runs || []).length;
   if (n) return `${n} AI answer run${n === 1 ? "" : "s"} recorded, month not tracked on these runs`;
+  // Re-test 2: the target record can lack runs while the weekly report (page 1) has them; use the weekly report.
+  const cur = (d?.measure?.weeks || [])[0] || null;
+  const wP = cur?.ai_period || null;
+  if (wP && typeof wP.passes_done === "number" && typeof wP.runs_planned === "number") {
+    const m = wP.label || monthName(wP.month_start || wP.period);
+    return `${wP.fallback_previous_month ? "cached from " : ""}${m || "unknown month"}, ${wP.passes_done} of ${wP.runs_planned} runs done`;
+  }
+  if (cur && [cur.runs_checked, cur.runs_answered, cur.runs].some((v) => typeof v === "number" && v > 0)) return `${runsText(cur)} (weekly report of ${fmtDate(cur.week_start)})`;
   return "no AI answer runs yet";
 }
 export function coverWeekRuleset(d) {
