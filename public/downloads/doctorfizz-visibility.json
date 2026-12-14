@@ -1,10 +1,10 @@
 {
-  "version": "0.6.2",
+  "version": "0.7.0",
   "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
-  "sha256": "bdcec8f62a6ef2786a861eae9e78f705fd40a8d7652393dd2b405bc04639e46d",
-  "signature": "/XEjMopr7B5K/lrFflCByJ4Xp3rzQXRMDT0cESKQvDVxCF7wmjKBD7HU8WtVEMKSsy6bzWlpXAC6Oh6F/FQRAg==",
+  "sha256": "e881cc0ef268af661acd300ef9a22544226cb01ea903fbbf61c264b0200b0ce8",
+  "signature": "KVexuakWGKllQLP7/xD6iL8uhtnjbLNzIKrMg/tCWcWFI1iiGpdomjPRY8qX/sbhIF2cBIPv7CLvKFT+PF/oAA==",
   "requires": "5.8",
   "requires_php": "7.4",
   "tested": "6.9",
-  "changelog": "<p>0.6.2: signed updates. The plugin checks the package signature before installing an update.</p>"
+  "changelog": "<p>0.7.0: content fixes from DoctorFizz, a readability panel in the editor, HTML, news and video sitemaps with Google Indexing, SEO suite edits sent to the DoctorFizz change log, and FAQ and evidence blocks that apply in one click from a checked structured value.</p>"
 }
