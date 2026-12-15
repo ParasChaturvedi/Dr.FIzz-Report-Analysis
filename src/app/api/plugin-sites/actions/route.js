@@ -29,6 +29,8 @@
 //                                        { ok, queued: true, job_id, already }; poll job_status for the result
 //   { action: "job_status", site_id, job_id } → one engine job of this website: { ok, job: {id, type, status, result, error, ...} }
 //   { action: "feedback_auto", site_id, on: true|false } → admin only: Stage 07 auto feedback (ve_site_settings.auto_feedback)
+//   { action: "auto_apply", site_id, on: true|false, max_per_run? } → owner or admin: AUTO-APPLY switch for the plugin
+//                                        (ve_site_settings.auto_apply, default off; audit in ve_auto_apply_log)
 //   { action: "bing_submit", site_id, urls: [url] }                       → submit URLs to Bing within the daily quota
 //   { action: "csv_import", site_id, engine: "google"|"bing"|"google_ai"|"bing_ai", csv }
 //                                        → Search Console or Bing export, Search Console generative AI
@@ -48,6 +50,7 @@ import { ObjectId } from "mongodb";
 import { checkWebsite, getVisibleSite, linkWebsite, requestRenewal, sessionUser, siteLiveness, unlinkSite } from "@/lib/plugin/access";
 import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { VE, veCol } from "@/lib/plugin/dashboard";
+import { setAutoApply } from "@/lib/plugin/autoApply";
 import { getCollection } from "@/lib/cache/mongo";
 import { logActivity } from "@/lib/auth/users";
 import { ANALYZE_COUNTRIES, enqueuePull, jobStatus } from "@/lib/plugin/engineJobs";
@@ -79,7 +82,7 @@ const LOGGED = { check: "checked a website", link: "linked a website", add_url: 
   indexing_requested: "marked URLs as requested for indexing", gtm_list: "listed Tag Manager containers", gtm_select: "chose the Tag Manager container",
   clarity_connect: "connected Microsoft Clarity", clarity_pull: "pulled Clarity data", clarity_disconnect: "disconnected Microsoft Clarity",
   shortlist_suggestion: "decided a shortlist suggestion", refresh: "asked for a data refresh", refresh_allowance: "set the data refresh allowance",
-  feedback_auto: "set shortlist auto feedback" };
+  feedback_auto: "set shortlist auto feedback", auto_apply: "set auto apply" };
 
 export async function POST(req) {
   const user = await sessionUser(req);
@@ -96,6 +99,7 @@ export async function POST(req) {
       : body.action === "prompt_edit" ? ` (${String(body.prompt_id || body.code || "").slice(0, 20)})`
       : body.action === "shortlist_suggestion" ? ` ${body.decision === "accept" ? "accepted" : body.decision === "dismiss" ? "dismissed" : String(body.decision || "").slice(0, 20)}${body.decision === "accept" && (Array.isArray(body.keywords) || Array.isArray(body.prompt_ids)) ? ` (${Array.isArray(body.keywords) ? body.keywords.length : "all"} keywords, ${Array.isArray(body.prompt_ids) ? body.prompt_ids.length : "all"} prompts)` : ""}`
       : body.action === "refresh_allowance" ? ` (${String(body.allowance || "").slice(0, 20)})`
+      : body.action === "auto_apply" ? ` (${body.on === true ? "on" : body.on === false ? "off" : "invalid"})`
       : body.action === "feedback_auto" ? ` (${body.on === true ? "on" : body.on === false ? "off" : "invalid"})`
       : body.action === "gtm_select" ? ` (${body.container_id ? `container ${String(body.container_id).slice(0, 20)}` : "cleared"})`
       : body.action === "weights_save" ? ` (${["relevance", "volume", "winnability", "intent"].map((k) => `${k} ${Number(body.weights?.[k])}`).join(", ")})` : "";
@@ -192,6 +196,14 @@ async function handle(req, user, body) {
     if (!found) return json({ error: "Website not found." }, 404);
     if (!isKeyAdmin(user)) return json({ error: "Only the DoctorFizz admin can switch auto feedback." }, 403);
     const r = await setAutoFeedback(veCol, { site: found.site, on: body.on, by: `app:${String(user.email || "").toLowerCase()}` });
+    return r.ok ? json(r) : json({ error: r.error }, 400);
+  }
+  if (action === "auto_apply") {
+    // getVisibleSite: the owner (linked account) or the DoctorFizz admin; anyone else gets 404.
+    const found = await getVisibleSite(user, String(body.site_id || ""));
+    if (!found) return json({ error: "Website not found." }, 404);
+    if (isOtherSite(found.site)) return json({ error: "This website is not on WordPress, so there is no plugin to apply changes." }, 409);
+    const r = await setAutoApply({ site: found.site, on: body.on, max: body.max_per_run ?? null, by: `app:${String(user.email || "").toLowerCase()}` });
     return r.ok ? json(r) : json({ error: r.error }, 400);
   }
   if (action === "refresh_state" || action === "refresh" || action === "refresh_allowance") {

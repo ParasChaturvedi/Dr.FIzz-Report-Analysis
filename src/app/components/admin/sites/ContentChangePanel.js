@@ -5,6 +5,9 @@
 import { useState } from "react";
 import { btn, ghostBtn, Pill, Notice } from "./ui";
 import { CONTENT_FIELDS, pointsText } from "@/lib/plugin/contentChangesCore";
+import { autoStatusOf } from "@/lib/plugin/autoApplyCore";
+
+const AUTO_TONE = { applied: "ok", refused: "warn", failed: "warn", blocked: "warn" };
 
 const LIVE = { confirmed: ["ok", "Live on the page"], missing: ["warn", "Saved, not shown on the page yet"], unreachable: ["warn", "Live check could not reach the page"],
   skipped: ["idle", "Live check skipped"], removed: ["ok", "Removed from the page"], still_present: ["warn", "Still shown on the page (cache)"] };
@@ -27,7 +30,7 @@ function Diff({ rows }) {
   );
 }
 
-export default function ContentChangePanel({ r, siteId, canAct, reload }) {
+export default function ContentChangePanel({ r, siteId, canAct, reload, autoApply = null, meta = null }) {
   const cc = r.content_change;
   const [busy, setBusy] = useState(false);
   const [previews, setPreviews] = useState(null);
@@ -64,6 +67,11 @@ export default function ContentChangePanel({ r, siteId, canAct, reload }) {
             <div className="dfs-caption" style={{ wordBreak: "break-all" }}>On {c.url || "this page"}</div>
             <div style={{ whiteSpace: "pre-wrap" }}>{valueText(c)}</div>
             {c.applied?.live_reason && <div className="dfs-caption" style={{ color: "var(--dfs-warn-fg)" }}>{c.applied.live_reason}</div>}
+            {autoApply?.switched_on && (() => {
+              const st = autoStatusOf(r, c, { meta, enabled: !!autoApply.enabled, killed: !!autoApply.killed });
+              if (st.state === "not_approved") return null;
+              return <div style={{ marginTop: 4 }}><Pill tone={AUTO_TONE[st.state] || "idle"} dot>Auto apply: {st.text}</Pill></div>;
+            })()}
             {previews?.find((p) => p.index === i) && (() => {
               const p = previews.find((x) => x.index === i);
               if (p.error) return <Notice tone="warn">{p.error}</Notice>;

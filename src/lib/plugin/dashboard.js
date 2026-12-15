@@ -385,6 +385,9 @@ export async function buildDashboard(site, key) {
   // plugin can create a written draft locally. Imported lazily (ghostQueries.js imports VE from this module).
   const ghostQueries = await import("@/lib/plugin/ghostQueries").then((m) => m.loadGhostView(site, { withContent: true }))
     .catch(() => ({ ok: false, state: "error", note: "Ghost queries could not be read.", items: [] }));
+  // AUTO-APPLY: the per site switch (owner or admin in the app; shown read only in the plugin) and recent attempts.
+  const autoApply = other ? null : await import("@/lib/plugin/autoApply").then((m) => m.autoApplyView(siteId))
+    .catch(() => ({ enabled: false, error: "Auto apply status could not be read.", recent: [] }));
   const engineCards = await buildEngineCards({ siteId, host, monthRuns, monthOf, monthKey, monthName, paidStamp, lastWeek, isCited, isMentioned,
     bing, bingConn: conn("bing"), copilotStatus: uiChecks.copilot });
   const aiPeriod = await aiPeriodOf(siteId, prSet, monthRuns.filter((r) => monthOf(r) === latestMonth), latestMonth, curMonth);
@@ -622,6 +625,7 @@ export async function buildDashboard(site, key) {
     ui_checks: uiChecks,
     engine_cards: engineCards,
     ghost_queries: ghostQueries,
+    auto_apply: autoApply,
     changes: changes.map(strip),
     after_apply: afterApply,
   };

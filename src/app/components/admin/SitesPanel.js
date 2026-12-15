@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import styles from "./SitesPanel.module.css";
 import ContentChangePanel from "./sites/ContentChangePanel";
+import AutoApplyPanel from "./sites/AutoApplyPanel";
 import GhostQueries from "./GhostQueries";
 import { targetLine } from "@/lib/plugin/targetStage";
 import { isSuiteRecord, sourceLabel, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
@@ -2977,7 +2978,7 @@ function RecRow({ r, d, busy, decide, siteId, reload }) {
       {theme && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{THEME_FIX_NOTE}</div>}
       {r.decided_by && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40 }}>Decided by {String(r.decided_by).replace(/^(app|wordpress):/, "")}{r.exception?.reason ? `. Reason: ${r.exception.reason} (left out of the score while the evidence stays the same)` : ""}</div>}
       {r.reraised_note && (r.status === "proposed" || r.status === "applied_not_fixed") && <div className="dfs-caption" style={{ marginTop: 4, paddingLeft: 40, color: "var(--dfs-warn-fg)" }}>{r.reraised_note}</div>}
-      {r.content_change && <ContentChangePanel r={r} siteId={siteId} reload={reload} canAct={d.live && d.key_state === "active" && d.capabilities?.apply !== false} />}
+      {r.content_change && <ContentChangePanel r={r} siteId={siteId} reload={reload} autoApply={d.auto_apply} meta={d.site?.meta} canAct={d.live && d.key_state === "active" && d.capabilities?.apply !== false} />}
       <div style={{ marginTop: 8, paddingLeft: 40 }}>
         <Disclosure summary="Evidence and fix" defaultOpen={r.priority === 1}>
           <div className="dfs-ev">
@@ -3474,6 +3475,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
           {tab === "recommend" && (
             <div>
               <H id="rec-list">Recommendations ({d.recommend.items.length})</H>
+              {d.auto_apply && <AutoApplyPanel a={d.auto_apply} siteId={siteId} act={act} reload={reloadQuiet} canAct={d.live && d.key_state === "active"} />}
               {!d.recommend.items.length ? <Empty title="No recommendations yet" why={d.recommend.note} /> : (<>
                 <div className="flex items-center gap-3 flex-wrap" style={{ marginBottom: 8 }}>
                   <div className="dfs-seg" role="group" aria-label="Which recommendations">

@@ -19,7 +19,8 @@ import { AF } from "@/lib/plugin/applyFollowup";
 import { assertPublicHost, signRequest } from "@/lib/plugin/sites";
 import { decryptJson } from "@/lib/tokenStore";
 import { isOtherSite } from "@/lib/plugin/siteVerify";
-import { CONTENT_ROUTE, buildBody, compactDiff, contentGate, errorText, lineDiff, liveCheckDoc } from "@/lib/plugin/contentChangesCore";
+import { CONTENT_ROUTE, buildBody, compactDiff, contentGate, errorText, lineDiff } from "@/lib/plugin/contentChangesCore";
+import { recordContentApplied, settleRecApplied } from "@/lib/plugin/contentApply";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -95,7 +96,9 @@ export async function POST(req, { params }) {
         content_omitted: !!d.content_omitted, before: d.before ?? null, after: d.after ?? null,
         diff: d.content_omitted || d.before_content == null ? null : compactDiff(lineDiff(d.before_content, d.after_content)) });
     }
-    if (Object.keys(set).length) await recs.updateOne({ _id, site_id: site.site_id }, { $set: set });
+    // A fresh preview pins a new approved page version, so an earlier auto apply refusal no longer holds.
+    const unset = Object.fromEntries(Object.keys(set).map((k) => [k.replace(/\.preview$/, ".auto"), ""]));
+    if (Object.keys(set).length) await recs.updateOne({ _id, site_id: site.site_id }, { $set: set, $unset: unset });
     return json({ ok: true, previews: out });
   }
 
@@ -115,20 +118,10 @@ export async function POST(req, { params }) {
         continue;
       }
       const d = r.data;
-      const live = d.live_check || null;
-      await changesCol.insertOne({ site_id: site.site_id, action: "applied", kind: "content", recommendation_id: String(_id), change_id: ch.change_id,
-        post_id: d.post_id || ch.post_id || null, url: d.url || ch.url, field: ch.field, before: d.before_hash || null, after: d.after_hash || null,
-        value: ch.value, log_id: d.log_id ?? null, result: d.result, by, approved_by: rec.decided_by || null, approved_at: rec.decided_at || null,
-        purge: d.purge || null, indexnow: d.indexnow || null, live_check: live, event_id: d.event_id || null,
-        at: d.event_at ? new Date(d.event_at * 1000) : now, received_at: now }).catch((e) => { if (e?.code !== 11000) throw e; });
-      const lc = liveCheckDoc({ siteId: site.site_id, url: d.url || ch.url, field: ch.field, recId: String(_id), changeId: ch.change_id, live, now });
-      if (lc) await (await veCol(AF.live)).updateOne(lc.filter, lc.update, { upsert: true });
-      await recs.updateOne({ _id }, { $set: { [`content_change.changes.${i}.applied`]: { at: now, result: d.result, live_check: live?.status || null, live_reason: live?.reason || null, log_id: d.log_id ?? null } }, $unset: { [`content_change.changes.${i}.rolled_back_at`]: "" } });
+      const { live } = await recordContentApplied({ site, rec, index: i, d, by, now });
       results.push({ index: i, result: d.result, live_check: live?.status || null, live_reason: live?.reason || null });
     }
-    const fresh = await recs.findOne({ _id }, { projection: { content_change: 1 } });
-    const all = (fresh?.content_change?.changes || []).every((c) => c.applied && !c.rolled_back_at);
-    if (all) await recs.updateOne({ _id, status: "approved" }, { $set: { status: "applied", applied_at: now, status_event_at: now } });
+    await settleRecApplied(_id, now);
     return json({ ok: results.every((x) => !x.error), results,
       provisional: results.some((x) => x.live_check === "confirmed") ? "The changed page is re-checked and a provisional score is published, labelled provisional, until the next weekly crawl." : null });
   }
