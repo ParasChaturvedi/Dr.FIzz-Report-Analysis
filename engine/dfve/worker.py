@@ -56,6 +56,10 @@ def schedule() -> int:
     """First analysis for new sites, then every REANALYZE_DAYS."""
     n = 0
     due = datetime.now(timezone.utc) - timedelta(days=config.REANALYZE_DAYS)
+    try:
+        credits.sweep()  # every tick: holds past expiry go back even when no site is due (also /api/cron/credits-sweep)
+    except Exception:
+        log.exception("credit sweep failed")
     for s in live_sites():
         n += schedule_ranks(s, due)
         n += schedule_ui(s)
@@ -77,7 +81,6 @@ def schedule() -> int:
                 credits.attach(held["hold_id"], job.get("_id"))
             else:
                 credits.release(held["hold_id"], "already queued")
-        credits.sweep()
         n += 1
     return n
 
