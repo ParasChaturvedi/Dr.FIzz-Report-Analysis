@@ -1,13 +1,19 @@
 {
-  "version": "0.8.0",
+  "version": "0.9.0",
   "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility.zip",
-  "sha256": "49b2ea6c42aca383174fadf2534e60e68b247c523ffd9d76118cff3b73723280",
-  "signature": "WKW73AUa3eAKLRnqh+AsSqXsC7GkxP9fmfdNuXTALyJFLeuAyNlqYnbSJULVP821csd43ZqlMNnjts62ewMeDg==",
+  "sha256": "f3cf69b2789028125d3bf4c95c71b5f2279b969501db6dc85ee4a01883824301",
+  "signature": "bQ6T+EuXa0toBzd7j8CZHbbp6Xo21MkqRXApIMdWYQ+EYz6eott1hIckyHmioh5e7lnq9mAqzDHh1VT0ZUW7Ag==",
   "requires": "5.8",
   "requires_php": "7.4",
   "tested": "6.9",
-  "changelog": "<p>0.8.0: answer first, FAQ and evidence blocks preview, apply and roll back from the DoctorFizz dashboard; admin bar SEO menu and score badge; RSS and podcast feeds; integrations; version control with signed rollback; redirect categories, editor link suggestions, ACF in analysis, image SEO, WooCommerce variants, multiple locations with KML and schema templates.</p>",
+  "changelog": "<p>0.9.0: client credits shown in the dashboard (Refresh data says how many credits it uses); .htaccess editor with syntax check, backup and automatic undo; Content AI sidebar in the block editor and a Trends screen, both paid with credits through DoctorFizz; Analytics card (Search Console and GA4) and Rank tracker card in WordPress; incoming internal link counts; auto apply of approved changes; ghost queries screen; image SEO bulk changes can be rolled back; setup wizard can be reset.</p>",
   "previous": [
+    {
+      "version": "0.8.0",
+      "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility-0.8.0.zip",
+      "sha256": "49b2ea6c42aca383174fadf2534e60e68b247c523ffd9d76118cff3b73723280",
+      "signature": "WKW73AUa3eAKLRnqh+AsSqXsC7GkxP9fmfdNuXTALyJFLeuAyNlqYnbSJULVP821csd43ZqlMNnjts62ewMeDg=="
+    },
     {
       "version": "0.7.0",
       "download_url": "https://app.doctorfizz.com/downloads/doctorfizz-visibility-0.7.0.zip",
