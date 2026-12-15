@@ -9,11 +9,13 @@
 //                 expected_answer_type,neutral,quality_score,selected_engines,status,location_context}] }
 // ─────────────────────────────────────────────────────────────────────────────
 import { getPromptPreview } from "@/lib/seo/geo/promptService";
+import { withLogin, optionalUser } from "@/lib/auth/requireUser";
+import { rankOf } from "@/lib/auth/adminUsers";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-export async function GET(req) {
+async function GET_open(req) {
   const sp = new URL(req.url).searchParams;
   const projectId = sp.get("projectId");
   if (!projectId) return Response.json({ ok: false, error: "projectId required" }, { status: 400 });
@@ -21,8 +23,17 @@ export async function GET(req) {
   const status = sp.get("status") || undefined;
   try {
     const result = await getPromptPreview(projectId, { limit, status });
-    return Response.json(result, { status: result.ok ? 200 : 404 });
+    // The run cost estimate is internal: only admins see it (REF-05).
+    const f = await optionalUser(req).catch(() => null);
+    if (result?.estimate && rankOf(f?.user) < 1) {
+      const { estimated_cost_usd, estimated_cost_level, ...rest } = result.estimate;
+      result.estimate = rest;
+    }
+    return Response.json(result, { status: result.ok ? 200 : 404, headers: { "cache-control": "no-store" } });
   } catch (e) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const GET = withLogin(GET_open);

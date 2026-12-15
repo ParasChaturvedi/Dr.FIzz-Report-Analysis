@@ -7,11 +7,12 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { ensureGeoProject } from "@/lib/seo/geo/promptService";
 import { getGeoProject } from "@/lib/seo/geo/model/geoStore";
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-export async function POST(req) {
+async function POST_open(req) {
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
   try {
@@ -23,7 +24,7 @@ export async function POST(req) {
   }
 }
 
-export async function GET(req) {
+async function GET_open(req) {
   const projectId = new URL(req.url).searchParams.get("projectId");
   if (!projectId) return Response.json({ ok: false, error: "projectId required" }, { status: 400 });
   try {
@@ -34,3 +35,7 @@ export async function GET(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const GET = withLogin(GET_open);
+export const POST = withLogin(POST_open);

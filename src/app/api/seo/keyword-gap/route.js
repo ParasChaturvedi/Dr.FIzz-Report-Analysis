@@ -12,6 +12,7 @@ import { dfsFetch } from "@/lib/cost/dfs"; // REF-06: real DataForSEO cost per t
 
 export const runtime    = "nodejs";
 import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
+import { withLogin } from "@/lib/auth/requireUser";
 export const maxDuration = 120;   // several sequential DataForSEO calls (+ place-based volume); headroom so a slow chain still reaches putCached
 
 function getAuth() {
@@ -450,4 +451,4 @@ async function POST_handler(request) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withLogin(withReportCost(POST_handler));

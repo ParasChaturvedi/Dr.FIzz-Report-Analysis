@@ -6,6 +6,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { regenerateGeoPrompts } from "@/lib/seo/geo/promptService";
 import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -31,4 +32,4 @@ async function POST_handler(req) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withLogin(withReportCost(POST_handler));

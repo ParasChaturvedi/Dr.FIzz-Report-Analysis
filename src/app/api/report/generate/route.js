@@ -4,6 +4,7 @@
 
 import { NextResponse } from "next/server";
 import PDFDocument from "pdfkit";
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -1228,7 +1229,7 @@ async function buildPdf(analysis, domain) {
 }
 
 // ─── Route handler ────────────────────────────────────────────────────────────
-export async function POST(req) {
+async function POST_open(req) {
   try {
     const body = await req.json().catch(() => ({}));
 
@@ -1260,3 +1261,6 @@ export async function POST(req) {
     );
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const POST = withLogin(POST_open);

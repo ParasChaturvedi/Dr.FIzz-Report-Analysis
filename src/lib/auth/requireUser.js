@@ -25,3 +25,13 @@ export async function requireAdmin(req) {
   if (rankOf(f.user) < 1) return { error: NextResponse.json({ error: "Admins only." }, { status: 403, headers: noStore }) };
   return f;
 }
+
+// Wrap a route handler so it answers 401 without a session. Used on every route that spends paid data or Claude
+// tokens, or returns a project's data, so a logged out caller never reaches the handler.
+export function withLogin(handler) {
+  return async function loggedIn(req, ctx) {
+    const f = await optionalUser(req).catch(() => null);
+    if (!f?.user) return NextResponse.json({ ok: false, error: "Please log in first." }, { status: 401, headers: noStore });
+    return handler(req, ctx);
+  };
+}

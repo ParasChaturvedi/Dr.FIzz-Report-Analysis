@@ -33,7 +33,9 @@ export function withCredits(action, handler, { qty = null, settleQty = null } = 
   return async function credited(req, ctx) {
     const f = await optionalUser(req).catch(() => null);
     const user = f?.user || null;
-    if (user && !chargesUser(user)) return handler(req, ctx);
+    // Paid actions need a session: an anonymous caller is refused before any paid call or hold.
+    if (!user) return NextResponse.json({ ok: false, error: "Please log in first." }, { status: 401, headers: noStore });
+    if (!chargesUser(user)) return handler(req, ctx);
     let n = 1;
     if (qty) { try { n = Math.max(1, Number(await qty(await req.clone().json().catch(() => ({})))) || 1); } catch { n = 1; } }
     const r = await core.reserve(col, { userId: user ? String(user._id) : null, action, qty: n, by: user?.email ? `app:${String(user.email).toLowerCase()}` : "app:anonymous" });

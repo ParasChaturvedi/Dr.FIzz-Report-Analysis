@@ -14,6 +14,7 @@ import { buildGeoStatus } from "@/lib/seo/report-evidence";
 import { getEngineAdapters } from "@/lib/seo/geo/engineAdapters";
 import { resolveExecutionProvider } from "@/lib/seo/geo/executionProvider";
 import { buildTopicDominance } from "@/lib/seo/doctor-fizz-logic";
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -26,7 +27,7 @@ const GEO_METHODOLOGY = {
   scoring: "§21 weighted GEO model over the REAL results only. DataForSEO / Moz / SERP are used for prompt context — never for the GEO score.",
 };
 
-export async function GET(req) {
+async function GET_open(req) {
   const sp = new URL(req.url).searchParams;
   let projectId = sp.get("projectId");
   const domain = sp.get("domain");
@@ -209,3 +210,6 @@ export async function GET(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const GET = withLogin(GET_open);

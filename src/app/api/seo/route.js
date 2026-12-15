@@ -26,6 +26,7 @@ const DEBUG_CONTENT = String(process.env.DEBUG_CONTENT || "").trim() === "1";
 import { claudeChat } from "@/lib/claude/client";
 import { recordUnmetered } from "@/lib/cost/providers";
 import { withReportCost } from "@/lib/cost/reportScope";
+import { withLogin } from "@/lib/auth/requireUser";
 
 function hasClaudeKey() {
   return !!String(process.env.ANTHROPIC_API_KEY || "").trim();
@@ -1654,4 +1655,4 @@ async function POST_handler(request) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withLogin(withReportCost(POST_handler));

@@ -8,11 +8,12 @@
 // No engine execution. Approved prompts are what the Phase-3 worker will pick up.
 // ─────────────────────────────────────────────────────────────────────────────
 import { setPromptApproval, editGeoPrompt } from "@/lib/seo/geo/promptService";
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-export async function POST(req) {
+async function POST_open(req) {
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
   try {
@@ -31,3 +32,6 @@ export async function POST(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const POST = withLogin(POST_open);

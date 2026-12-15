@@ -15,6 +15,7 @@ import { generateGeoPromptsForProject } from "@/lib/seo/geo/promptService";
 import { saveGeoPrompts, setPromptsStatus } from "@/lib/seo/geo/model/geoStore";
 import { reuseStoredSet } from "@/lib/seo/geo/promptReuse";
 import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 // prompt authoring runs the seo-geo-prompt-set-architect skill via Claude (large pinned bundle)
@@ -83,4 +84,4 @@ async function POST_handler(req) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withLogin(withReportCost(POST_handler));

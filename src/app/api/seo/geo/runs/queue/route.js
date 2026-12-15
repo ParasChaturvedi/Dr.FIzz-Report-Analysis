@@ -13,6 +13,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { getGeoRun, updateGeoRun, getLatestRun, getGeoPrompts, listRuns } from "@/lib/seo/geo/model/geoStore";
 import { GEO_ENGINES, RUN_MODES } from "@/lib/seo/geo/model/constants";
+import { withLogin } from "@/lib/auth/requireUser";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -23,7 +24,7 @@ function authed(req) {
   return (req.headers.get("x-geo-admin-secret") || "") === secret;
 }
 
-export async function POST(req) {
+async function POST_open(req) {
   if (!authed(req)) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   let body = {};
   try { body = await req.json(); } catch { return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 }); }
@@ -72,3 +73,6 @@ export async function POST(req) {
     return Response.json({ ok: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
+
+// Logged in callers only (security sweep 2026-12-15).
+export const POST = withLogin(POST_open);
