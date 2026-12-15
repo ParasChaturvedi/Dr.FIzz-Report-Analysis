@@ -381,6 +381,10 @@ export async function buildDashboard(site, key) {
   const mentions = await llmMentions(siteId);
   const uiChecks = await uiCheckStatus(siteId, monthRuns, monthOf, latestMonth);
   // Per engine cards (ChatGPT, Bing, Copilot); shapes documented in engineCards.js.
+  // Ghost queries (2026-12-15): the same list as GET /api/plugin-sites/:siteId/ghost-queries, with draft text so the
+  // plugin can create a written draft locally. Imported lazily (ghostQueries.js imports VE from this module).
+  const ghostQueries = await import("@/lib/plugin/ghostQueries").then((m) => m.loadGhostView(site, { withContent: true }))
+    .catch(() => ({ ok: false, state: "error", note: "Ghost queries could not be read.", items: [] }));
   const engineCards = await buildEngineCards({ siteId, host, monthRuns, monthOf, monthKey, monthName, paidStamp, lastWeek, isCited, isMentioned,
     bing, bingConn: conn("bing"), copilotStatus: uiChecks.copilot });
   const aiPeriod = await aiPeriodOf(siteId, prSet, monthRuns.filter((r) => monthOf(r) === latestMonth), latestMonth, curMonth);
@@ -617,6 +621,7 @@ export async function buildDashboard(site, key) {
     llm_mentions: mentions,
     ui_checks: uiChecks,
     engine_cards: engineCards,
+    ghost_queries: ghostQueries,
     changes: changes.map(strip),
     after_apply: afterApply,
   };

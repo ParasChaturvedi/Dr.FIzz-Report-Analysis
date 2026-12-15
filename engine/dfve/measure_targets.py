@@ -964,3 +964,63 @@ def rank_summary(site_id: str, kw: dict | None, now) -> dict | None:
             "avg_rank": round(sum(ranks) / len(ranks), 1) if ranks else None,
             "checked_at": max(_aware(c["checked_at"]) for c in latest.values()), "source": "rank_checker"}
 
+
+
+# ---------------- ghost queries (2026-12-15) ----------------
+
+GHOST_MEASURE_DAYS = 90
+
+
+def ghost_query_row(gsc: dict | None, query: str, new_page: str | None) -> dict | None:
+    """One query in a snapshot's ghost_rows: totals, the page Google picks now, and the new page's own row.
+    None when the snapshot has no ghost_rows (older pull). A query past page 1 that left ghost_rows
+    (it now ranks inside the kept band or not at all) comes back with found False."""
+    if not gsc or "ghost_rows" not in gsc:
+        return None
+    rows = [r for r in gsc.get("ghost_rows") or [] if r.get("query") == query]
+    if not rows:
+        # Still check top_queries (page 1 rows live there): the query may have moved up.
+        for q in gsc.get("top_queries") or []:
+            if q.get("query") == query:
+                pages = q.get("pages") or [{"page": q.get("page"), "impressions": q.get("impressions"), "clicks": q.get("clicks"), "position": q.get("position")}]
+                rows = [{"query": query, **p} for p in pages]
+                break
+    if not rows:
+        return {"found": False, "snapshot_at": gsc.get("created_at")}
+    imp = sum(float(r.get("impressions") or 0) for r in rows)
+    clk = sum(float(r.get("clicks") or 0) for r in rows)
+    pos = round(sum(float(r.get("position") or 0) * float(r.get("impressions") or 0) for r in rows) / imp, 1) if imp else None
+    top = sorted(rows, key=lambda r: (-float(r.get("impressions") or 0), float(r.get("position") or 999)))[0]
+    mine = next((r for r in rows if new_page and _norm(r.get("page")) == _norm(new_page)), None)
+    return {"found": True, "impressions": int(imp), "clicks": int(clk), "position": pos, "picked_page": top.get("page"),
+            "new_page": ({"impressions": int(mine.get("impressions") or 0), "clicks": int(mine.get("clicks") or 0), "position": mine.get("position")}
+                         if mine else None),
+            "picked_is_new_page": bool(new_page and _norm(top.get("page")) == _norm(new_page)), "snapshot_at": gsc.get("created_at")}
+
+
+def ghost_tracks(site_id: str, gsc: dict | None, now=None) -> dict:
+    """Weekly: for every ghost rec with a published page, the query now vs its baseline. Stored on the rec
+    (ghost.measure.latest) and returned for the weekly report. Ends GHOST_MEASURE_DAYS after publish."""
+    now = now or datetime.now(timezone.utc)
+    out = {"tracked": 0, "flipped": 0, "ended": 0}
+    if not gsc:
+        return out
+    rc = col("ve_recommendations")
+    for r in rc.find({"site_id": site_id, "rule_id": {"$regex": "^ghost_query\\."}, "ghost.measure.started_at": {"$ne": None}},
+                     {"query": 1, "ghost": 1}):
+        g = r.get("ghost") or {}
+        ms = g.get("measure") or {}
+        started = _aware(ms.get("started_at"))
+        if not started or ms.get("ended_at"):
+            continue
+        if (now - started).days > GHOST_MEASURE_DAYS:
+            rc.update_one({"_id": r["_id"]}, {"$set": {"ghost.measure.ended_at": now}})
+            out["ended"] += 1
+            continue
+        row = ghost_query_row(gsc, r.get("query"), (g.get("page") or {}).get("url"))
+        if row is None:
+            continue
+        rc.update_one({"_id": r["_id"]}, {"$set": {"ghost.measure.latest": row, "ghost.measure.updated_at": now}})
+        out["tracked"] += 1
+        out["flipped"] += 1 if row.get("picked_is_new_page") else 0
+    return out

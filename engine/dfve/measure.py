@@ -274,6 +274,7 @@ def build(site: dict) -> dict:
              ("target_metrics", lambda: measure_targets.target_metrics(site, doc, month_runs, gsc, ga4)),
              ("change_verdicts", lambda: measure_targets.change_verdicts(site_id, ws)),
              ("timeline", lambda: measure_targets.timeline(site_id, ws)),
+             ("ghost_queries", lambda: measure_targets.ghost_tracks(site_id, gsc, tnow)),
              ("shortlist_suggestions", lambda: measure_feedback.suggest(site, doc, month_runs, gsc)))
     for name, fn in steps:
         try:

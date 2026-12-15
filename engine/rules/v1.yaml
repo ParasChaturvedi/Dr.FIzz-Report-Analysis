@@ -878,6 +878,46 @@ families:
         problem: "{count} tag(s) are paused in the live version and never fire: {tags}."
         fix: "Unpause the tags that should collect data, or delete the ones that are no longer used, then publish."
 
+  # ---- ghost_query (dfve/families/ghost_query.py, 2026-12-15)
+  # Searches Google shows the site for past page 2 where the page it picked is not
+  # about the search. Reads ve_gsc_snapshots.ghost_rows (query x page rows). No Claude.
+  ghost_query:
+    thresholds:
+      min_position: 20          # impression weighted position must be worse than this
+      min_impressions: 20       # per query, over the snapshot window
+      min_rows: 50              # fewer ghost rows = "not enough data" empty state
+      max_query_words: 10
+      mismatch_coverage: 0.45   # picked page coverage below this = mismatch
+      mismatch_topic_hit: 0.5   # or under half the core terms in title, H1 or URL
+      exists_coverage: 0.7      # another page this good = link to it, no new page
+      exists_topic_hit: 0.66   # two of three core terms
+      cluster_jaccard: 0.6
+      max_findings: 15
+      max_cluster_members: 10
+      p1_min_impressions: 200
+      target_position: 5
+      window_days: 90
+      body_cap_words: 3000
+      weights: {title: 3, h1: 3, slug: 2, heading: 2, lead: 1.5, body: 0.5}
+    # Organic CTR by position (fixed reference curve, used only to rank opportunities).
+    ctr_curve: {1: 0.28, 2: 0.157, 3: 0.11, 4: 0.08, 5: 0.072, 6: 0.051, 7: 0.04, 8: 0.032, 9: 0.028, 10: 0.025,
+                15: 0.012, 20: 0.008, 30: 0.004, 50: 0.002, 100: 0.001}
+    # Extra synonyms: head word -> list of single words that mean the same.
+    synonyms: {}
+    rules:
+      ghost_query.new_page:
+        name: "Ghost query: Google shows you for a search no page answers"
+        family: "Ghost queries"
+        priority: 1
+        problem: 'Google shows {picked_page} for "{search}" ({impressions} impressions, position {position}), but that page is not about this search.'
+        fix: 'Write one page titled "{search}", link to it from {picked_page} with "{search}" as the link text, then submit it for indexing.'
+      ghost_query.link_existing:
+        name: "Ghost query: the right page exists but Google picked another"
+        family: "Ghost queries"
+        priority: 2
+        problem: 'Google shows {picked_page} for "{search}", while {best_page} already covers it.'
+        fix: 'Add a link from {picked_page} to {best_page} with "{search}" as the link text. Do not write a new page.'
+
 # ---------------------------------------------------------------------------
 # Scores (dfve/scoring.py, read by dfve/measure.py). Owner decision 2026-12-09:
 # the SEO score and the GEO score are optimisation scores. They count only what
@@ -927,6 +967,7 @@ scoring:
     Structured data: seo.on_page
     Accessibility: seo.on_page
     Keywords: seo.on_page
+    Ghost queries: seo.on_page
     GEO: geo.readiness
   # Families left out of both scores, with the reason shown in the report.
   not_scored:

@@ -20,6 +20,7 @@ import { encryptJson, decryptJson } from "@/lib/tokenStore";
 import { getCollection } from "@/lib/cache/mongo";
 import { getProfile } from "@/lib/plugin/businessProfile";
 import { bareHost } from "@/lib/plugin/apiKeys";
+import { ghostRows } from "@/lib/plugin/ghostQueriesCore";
 
 export const TAGMANAGER_SCOPE = "https://www.googleapis.com/auth/tagmanager.readonly";
 export const gtmScopeEnabled = () => String(process.env.DFVE_GTM_SCOPE || "").trim().toLowerCase() === "on";
@@ -432,6 +433,8 @@ export async function pullGoogle(site, conn, opts = {}) {
         cuts: await runCuts(sc, conn.gsc_property, range, rows, site.host, prof, tc.code), top_queries: queries.slice(0, 2000),
         top_pages: Object.values(byPage).sort((a, b) => b.impressions - a.impressions).slice(0, 1000),
       });
+      // Ghost queries: raw query x page rows for queries past page 1 (same rows, no extra API call).
+      Object.assign(doc, ghostRows(rows, queries, { window_days: days, country: doc.country }));
       Object.assign(doc, await splitPulls(sc, conn.gsc_property, range, tc.code));
     } catch (e) {
       Object.assign(doc, { status: "error", error: `Search Console: ${e?.message || "request failed"}`.slice(0, 300) });

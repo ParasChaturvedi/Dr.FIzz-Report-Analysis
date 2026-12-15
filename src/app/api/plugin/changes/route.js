@@ -16,6 +16,8 @@ import { getBingConn, submitBingUrls } from "@/lib/plugin/bingSite";
 import { afterChange } from "@/lib/plugin/applyFollowup";
 import { fieldAllowed, valueText, sameApplied, STRUCTURED_FIELDS } from "@/lib/plugin/applyFields";
 import { isSuiteRecord, validateSuiteRecord, suiteFields, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
+import { GHOST_EVENTS } from "@/lib/plugin/ghostQueriesCore";
+import { ghostEvent } from "@/lib/plugin/ghostQueries";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,6 +41,11 @@ export async function POST(req) {
   const v = await verifySignedRequest(req);
   if (v.error) return NextResponse.json(authErrorBody(v), { status: v.status });
   const b = v.body || {};
+  // Ghost query events (ghost_page_created, ghost_page_published, ghost_link, ghost_indexnow, ghost_inspect_clicked, ...).
+  if (GHOST_EVENTS.includes(b.kind)) {
+    const r = await ghostEvent(v.site, b);
+    return NextResponse.json(r.body, { status: r.status });
+  }
   if (!["check", "applied", "rolled_back"].includes(b.action)) return NextResponse.json({ ok: false, error: "bad action" }, { status: 400 });
   const suite = isSuiteRecord(b);
   const fa = suite ? validateSuiteRecord(b) : fieldAllowed(b.field, b.action, v.site.meta?.plugin_version || null);

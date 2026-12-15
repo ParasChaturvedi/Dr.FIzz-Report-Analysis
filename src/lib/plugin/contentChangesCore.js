@@ -11,6 +11,9 @@ export const CONTENT_FIELDS = {
   evidence_block: { label: "Evidence block", min_plugin: "0.7.0" },
   internal_link: { label: "Internal link", min_plugin: "0.7.0" },
   image_alt: { label: "Image alt text", min_plugin: "0.7.0" },
+  // Ghost queries (2026-12-15): a new page created as a WordPress DRAFT (never published by DoctorFizz).
+  // value {title, slug, content_html, excerpt, rec_id}; rollback moves the draft to trash.
+  ghost_page: { label: "New page (draft)", min_plugin: "0.9.0", new_post: true },
 };
 
 function ver(v) {
@@ -58,7 +61,7 @@ export function buildBody(action, change, { expectHash = null, liveCheck = true 
   const body = { action, fields_version: FIELDS_VERSION, recommendation_id: change.change_id, object_type: "post", field: change.field };
   if (change.post_id) body.post_id = Number(change.post_id);
   else if (change.url) body.url = String(change.url);
-  else throw new Error("no page");
+  else if (!CONTENT_FIELDS[change.field].new_post) throw new Error("no page");
   if (action === "preview" || action === "apply") body.value = change.value;
   if (action === "apply") {
     if (!/^[0-9a-f]{32,64}$/i.test(String(expectHash || ""))) throw new Error("Preview the change first: the approved page version is missing.");

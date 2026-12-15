@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import styles from "./SitesPanel.module.css";
 import ContentChangePanel from "./sites/ContentChangePanel";
+import GhostQueries from "./GhostQueries";
 import { targetLine } from "@/lib/plugin/targetStage";
 import { isSuiteRecord, sourceLabel, LIVE_CHECK_FIELDS } from "@/lib/plugin/suiteChange";
 import {
@@ -2819,7 +2820,7 @@ function NeedsYou({ d, goTo }) {
   );
 }
 
-function OverviewSection({ d, goTo }) {
+function OverviewSection({ d, goTo, siteId }) {
   const weeks = d.measure.weeks || [];
   const w = weeks[0] || null;
   const chrono = [...weeks].reverse();
@@ -2861,6 +2862,11 @@ function OverviewSection({ d, goTo }) {
       <div>
         <H id="ov-scores">Score breakdown</H>
         <ScoreBreakdown d={d} goTo={goTo} />
+      </div>
+
+      <div>
+        <H id="ov-ghost">Ghost queries</H>
+        <GhostQueries siteId={siteId} compact onSeeAll={() => goTo("recommend", "rec-ghost")} />
       </div>
 
       {w ? <div><H id="ov-summary">Written summary</H><SummaryBlock d={d} /></div> : null}
@@ -3446,7 +3452,7 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
           <SubNav label={title} items={subnav} />
         </SectionHeader>
         <div style={{ marginTop: 16 }}>
-          {tab === "overview" && <OverviewSection d={d} goTo={goTo} />}
+          {tab === "overview" && <OverviewSection d={d} goTo={goTo} siteId={siteId} />}
 
           {tab === "analyze" && <AnalysisTab d={d} busy={busy} onRun={analyze} canRun={canRun} onGo={(k) => goTo(k, k === "recommend" ? "rec-list" : null)} onSetup={() => goTo("setup", "setup-connections")} pages={pagesNode} />}
 
@@ -3488,6 +3494,8 @@ function SiteDetail({ siteId, isAdmin, onUnlinked, onLinked }) {
                   : !shownRecs.length ? <Empty title="No recommendation matches this filter" why="Choose another status to see the rest." />
                   : <Card variant="flush"><div className="dfs-rows">{shownRecs.map((r) => <RecRow key={r.id} r={r} d={d} busy={busy} decide={decide} siteId={siteId} reload={load} />)}</div></Card>}
               </>)}
+              <H id="rec-ghost">Ghost queries</H>
+              <GhostQueries siteId={siteId} canAct={!byUrl && d.live && d.key_state === "active" && d.capabilities?.apply !== false} />
               {d.narratives?.weekly && <div className="mt-4"><Disclosure summary="Written summary" defaultOpen={!d.recommend.items.length}><NarrativeCard n={d.narratives.weekly} title={null} /></Disclosure></div>}
 
               <H id="rec-pages">Page summaries</H>

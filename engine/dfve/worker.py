@@ -17,13 +17,15 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, apply_followup, clarity_pull, config, cost_events, geo, google_pull, jobs, paid_cache, ranks, recheck, ui_check
+from . import analyze, apply_followup, clarity_pull, config, cost_events, geo, ghost_draft, google_pull, jobs, paid_cache, ranks, recheck, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
 HANDLERS = {"analyze": analyze.run, "geo": geo.run, "ranks": ranks.run,
             "ui_copilot": ui_check.copilot_job, "ui_spot": ui_check.spot_job, "clarity": clarity_pull.run,
             "recheck": recheck.run,
+            # Ghost query page draft, queued by the owner (app or plugin), inside the Claude caps.
+            "ghost_draft": ghost_draft.run,
             # Pulls a person queued from the Sites page (B9-01); the app calls back into its engine routes.
             jobs.GOOGLE_PULL: google_pull.google_job, jobs.BING_PULL: google_pull.bing_job}
 SCHEDULE_EVERY = 300
