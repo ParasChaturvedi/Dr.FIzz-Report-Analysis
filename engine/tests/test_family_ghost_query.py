@@ -92,7 +92,7 @@ def test_brand_queries_excluded():
         + rows_for("acmebookkeeping login", "/services/payroll/", impressions=300, position=22.0)
     res, fs = findings(ctx_with(rows))
     assert fs == []
-    assert res["status"]["ghost_query"]["status"] == "skipped"
+    assert res["status"]["ghost_query"]["status"] != "skipped"  # real data, no ghosts: ran, empty
 
 
 def test_thin_data_empty_state():

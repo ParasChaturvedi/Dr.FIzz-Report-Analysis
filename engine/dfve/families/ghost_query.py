@@ -323,7 +323,9 @@ def evaluate(ctx):
         a["terms"], a["picked"] = terms, picked
         cands.append(a)
     if not cands:
-        raise fw.Skip("Not enough Search Console data yet.")
+        # Real data, just no qualifying search: an honest empty result, so old recs can close.
+        return {"findings": [], "checked": ["ghost_query.new_page", "ghost_query.link_existing"],
+                "notes": ["No search past position %g with %g or more impressions qualifies." % (min_pos, min_imp)]}
 
     # Cluster: union find over candidates by core term overlap.
     jac = float(t.get("cluster_jaccard", 0.6))
