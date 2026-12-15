@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { google } from "googleapis";
 import { getAuthedGoogleClient } from "@/lib/googleClientFromCookie";
 import { readTokensFromRequest } from "@/lib/tokenStore";
+import { gscDateRange, gscErrorCopy } from "@/lib/google/gscDates";
 
 export const runtime = "nodejs";
 
@@ -32,13 +33,14 @@ export async function GET(req) {
       auth,
     });
 
+    const { startDate, endDate } = gscDateRange(days);
     const rowLimit = 100; // MVP: top 100 queries by clicks
 
     const res = await searchConsole.searchanalytics.query({
       siteUrl: saved.gsc_site,
       requestBody: {
-        startDate: `${days}daysAgo`,
-        endDate: "today",
+        startDate,
+        endDate,
         dimensions: ["query"],
         rowLimit,
         orderBy: [
@@ -74,7 +76,7 @@ export async function GET(req) {
       top100,
       keywords,
       debug: {
-        range: `${days}daysAgo → today`,
+        range: `${startDate} to ${endDate}`,
         rowLimit,
         note:
           "keywordsTotal/top3/top10/top100 are computed from the returned rows only (rowLimit capped).",
@@ -82,9 +84,7 @@ export async function GET(req) {
     });
   } catch (err) {
     console.error("GSC keywords error:", err);
-    return NextResponse.json(
-      { ok: false, error: err?.message || "Failed to fetch GSC keywords" },
-      { status: 500 }
-    );
+    const { status, error } = gscErrorCopy(err);
+    return NextResponse.json({ ok: false, error }, { status });
   }
 }

@@ -9,14 +9,14 @@ import { useCallback, useEffect, useState } from "react";
 const FONT = "var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif";
 
 function fmtDate(d) {
-  if (!d) return "—";
+  if (!d) return "n/a";
   try {
     const dt = new Date(d);
     return dt.toLocaleDateString(undefined, { day: "2-digit", month: "short", year: "numeric" });
-  } catch { return "—"; }
+  } catch { return "n/a"; }
 }
 function fmtWhen(d) {
-  if (!d) return "—";
+  if (!d) return "n/a";
   try {
     const dt = new Date(d), diff = (Date.now() - dt.getTime()) / 1000;
     if (diff < 60) return "just now";
@@ -24,7 +24,7 @@ function fmtWhen(d) {
     if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
     if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
     return dt.toLocaleDateString(undefined, { day: "2-digit", month: "short" });
-  } catch { return "—"; }
+  } catch { return "n/a"; }
 }
 
 function Stat({ label, value, accent }) {
@@ -116,7 +116,7 @@ export default function AdminPanel({ onClose }) {
               {costs && (
                 <div className="rounded-xl overflow-hidden mb-5" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
                   <div className="px-4 py-3 flex items-center justify-between flex-wrap gap-2" style={{ borderBottom: "1px solid #F1F1F4" }}>
-                    <span style={{ fontWeight: 600, fontSize: 13.5, color: "#111" }}>Cost per project — realtime (1 USD = Rs {costs.rate})</span>
+                    <span style={{ fontWeight: 600, fontSize: 13.5, color: "#111" }}>Cost per project, realtime (1 USD = Rs {costs.rate})</span>
                     <span style={{ fontSize: 12, color: "#6B7280" }}>last {costs.days} days · {costs.count} project(s)</span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4" style={{ borderBottom: "1px solid #F1F1F4" }}>

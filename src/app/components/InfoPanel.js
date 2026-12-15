@@ -898,7 +898,7 @@ export default function InfoPanel({
         <div className="space-y-4">
           <ContentCard
             title={`Domain Authority (${Number.isFinite(stats.domainAuthority) ? stats.domainAuthority : "--"})`}
-            subtitle="Your site trust score (0–100)"
+            subtitle="Your site trust score (0 to 100)"
             lines={[
               `${Number.isFinite(stats.domainAuthority) ? stats.domainAuthority : "--"} = above average for SMBs`,
             ]}
@@ -916,7 +916,7 @@ export default function InfoPanel({
               `${Number.isFinite(stats.organicTraffic) ? stats.organicTraffic : "--"} = visitors last month.`,
             ]}
             tooltip={{ title: "Organic Traffic:", text: "Monthly visitors who find you through unpaid search." }}
-            badge={{ text: "Each organic visitor costs $0 vs $2–5 for ads.", tone: "warning" }}
+            badge={{ text: "Each organic visitor costs $0 vs $2 to 5 for ads.", tone: "warning" }}
             videoTitle="Turn Traffic Into Customers"
             videoUrl={DEFAULT_VIDEO}
             poster="/assets/poster.png"
