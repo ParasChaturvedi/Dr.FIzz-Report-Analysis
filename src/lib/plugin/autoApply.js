@@ -4,7 +4,7 @@
 // Pure rules: autoApplyCore.js.
 import { ObjectId } from "mongodb";
 import { VE, veCol } from "@/lib/plugin/dashboard";
-import { autoApplyConfig, clampMax, cleanResult, isRetryable, pendingAutoItems, refusalText, AUTO_REPORT_MAX } from "@/lib/plugin/autoApplyCore";
+import { autoApplyConfig, clampMax, cleanResult, isRetryable, pendingAutoItems, refusalText, AUTO_REPORT_MAX, AUTO_RESEND_MIN } from "@/lib/plugin/autoApplyCore";
 import { recordContentApplied, settleRecApplied } from "@/lib/plugin/contentApply";
 
 export const AUTO_LOG = "ve_auto_apply_log";
@@ -56,12 +56,21 @@ export async function pullAutoApply(site, { now = new Date() } = {}) {
   const recs = await veCol(VE.recommendations);
   const list = await recs.find({ site_id: site.site_id, status: "approved", "content_change.status": "ready" }).limit(500).toArray();
   const items = pendingAutoItems(list, { meta: site.meta, max: cfg.max_per_run, now: now.getTime() });
+  // Atomic claim: two overlapping pulls cannot both be served the same change. The filter re-checks, in the same
+  // write, that the rec is still approved, the pinned hash is unchanged and no recent "sent" claim exists.
+  const resendCutoff = new Date(now.getTime() - AUTO_RESEND_MIN * 60000);
+  const claimed = [];
   for (const it of items) {
-    await recs.updateOne({ _id: new ObjectId(it.rec_id), [`content_change.changes.${it.index}.change_id`]: it.change_id },
-      { $set: { [`content_change.changes.${it.index}.auto`]: { state: "sent", at: now, hash: it.expect_hash } } });
+    const p = `content_change.changes.${it.index}`;
+    const r = await recs.updateOne({
+      _id: new ObjectId(it.rec_id), site_id: site.site_id, status: "approved", "content_change.status": "ready",
+      [`${p}.change_id`]: it.change_id, [`${p}.preview.before_hash`]: it.expect_hash,
+      $or: [{ [`${p}.auto.state`]: { $ne: "sent" } }, { [`${p}.auto.hash`]: { $ne: it.expect_hash } }, { [`${p}.auto.at`]: { $lt: resendCutoff } }],
+    }, { $set: { [`${p}.auto`]: { state: "sent", at: now, hash: it.expect_hash } } });
+    if (r && r.modifiedCount === 1) claimed.push(it);
   }
-  await logEvent({ site_id: site.site_id, event: "pull", served: items.length, enabled: true, at: now });
-  return { ok: true, enabled: true, killed: false, switched_on: true, max_per_run: cfg.max_per_run, items };
+  await logEvent({ site_id: site.site_id, event: "pull", served: claimed.length, enabled: true, at: now });
+  return { ok: true, enabled: true, killed: false, switched_on: true, max_per_run: cfg.max_per_run, items: claimed };
 }
 
 // Signed report: every attempt, applied or not. Applied ones get the same bookkeeping as a manual apply.
