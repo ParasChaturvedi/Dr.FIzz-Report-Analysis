@@ -12,6 +12,7 @@ import { NextResponse } from "next/server";
 import { claudeChat } from "@/lib/claude/client";
 
 import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withCredits } from "@/lib/credits/index";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
@@ -61,7 +62,7 @@ function parseMeta(text) {
   }
 }
 
-export async function POST(req) {
+async function POST_uncredited(req) {
   try {
     const body = await req.json().catch(() => ({}));
     const keyword = String(body?.keyword || "").trim();
@@ -108,3 +109,6 @@ export async function POST(req) {
     );
   }
 }
+
+// Client credits (2026-12-15): held before the paid work, settled on success, released on failure.
+export const POST = withCredits("content_meta", POST_uncredited);

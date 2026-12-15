@@ -7,6 +7,7 @@ import { claudeChatStream } from "@/lib/claude/client";
 import { extractJsonObjectLoose } from "@/lib/perplexity/utils";
 
 import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withCredits } from "@/lib/credits/index";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
@@ -258,7 +259,7 @@ IMPORTANT: Generate 3-6 items per array field. Make all content domain-specific 
 `.trim();
 }
 
-export async function POST(req) {
+async function POST_uncredited(req) {
   try {
     const body = await req.json().catch(() => ({}));
 
@@ -343,3 +344,6 @@ export async function POST(req) {
     );
   }
 }
+
+// Client credits (2026-12-15): held before the paid work, settled on success, released on failure.
+export const POST = withCredits("ai_analyze", POST_uncredited);

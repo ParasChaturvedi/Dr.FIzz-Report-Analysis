@@ -35,6 +35,7 @@ const DIRECTORIES = [
   { name: "G2",            site: "g2.com",             weight: 2 },
   { name: "DesignRush",    site: "designrush.com",     weight: 1 },
 ];
+import { withCredits } from "@/lib/credits/index";
 
 function getAuth() {
   const l = process.env.DATAFORSEO_LOGIN || "", p = process.env.DATAFORSEO_PASSWORD || "";
@@ -631,4 +632,4 @@ async function POST_handler(request) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withReportCost(withCredits("gmb", POST_handler));

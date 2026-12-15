@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 from pymongo import ReturnDocument
 
-from . import config
+from . import config, credits
 from .db import col
 
 OPEN = ["queued", "running"]
@@ -107,11 +107,15 @@ def try_lock(name: str, owner: str, seconds: int) -> bool:
 
 
 def reap() -> int:
-    """Jobs whose worker died on the last allowed attempt are marked failed."""
+    """Jobs whose worker died on the last allowed attempt are marked failed (their credit hold is given back)."""
+    q = {"status": "running", "lease_until": {"$lt": now()}, "attempts": {"$gte": config.MAX_ATTEMPTS}}
+    dead = list(col("ve_jobs").find(q, {"payload.credit_hold_id": 1}))
     r = col("ve_jobs").update_many(
-        {"status": "running", "lease_until": {"$lt": now()}, "attempts": {"$gte": config.MAX_ATTEMPTS}},
+        {**q, "_id": {"$in": [j["_id"] for j in dead]}},
         {"$set": {"status": "failed", "finished_at": now(), "error": "The worker stopped before finishing, three times. Run it again."}},
     )
+    for j in dead:
+        credits.release(credits.hold_of(j), "worker stopped")
     return r.modified_count
 
 
@@ -152,6 +156,8 @@ def finish(job: dict, worker_id: str, result: dict) -> bool:
         {"_id": job["_id"], "worker_id": worker_id, "status": "running"},
         {"$set": {"status": "done", "result": result, "finished_at": now(), "lease_until": None}},
     )
+    if r.modified_count == 1:
+        credits.settle(credits.hold_of(job))  # client credits: the job ran, the hold is charged
     return r.modified_count == 1
 
 
@@ -163,3 +169,5 @@ def fail(job: dict, worker_id: str, error: str, retry: bool) -> None:
                   "finished_at": now() if status == "failed" else None,
                   "next_attempt_at": now() + backoff(job.get("attempts", 0)) if status == "queued" else None}},
     )
+    if status == "failed":
+        credits.release(credits.hold_of(job), f"job failed: {error[:120]}")  # refund on a failed job

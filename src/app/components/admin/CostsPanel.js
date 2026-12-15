@@ -192,7 +192,7 @@ function ClaudeCaps() {
   const g = d.global;
   return (
     <div className="mt-4 rounded-xl p-4" style={{ background: "#fff", border: "1px solid #ECECEF" }}>
-      <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Claude monthly limits <span style={{ fontWeight: 400, color: "#6B7280", fontSize: 12.5 }}>app and engine together, UTC month {d.month}</span></div>
+      <div style={{ fontWeight: 700, fontSize: 15, color: "#111" }}>Internal platform caps: Claude monthly limits <span style={{ fontWeight: 400, color: "#6B7280", fontSize: 12.5 }}>a platform guard, not shown to clients (clients spend credits); app and engine together, UTC month {d.month}</span></div>
       <div className="grid gap-3 mt-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
         <Box label="Claude spent this month" value={usd(g.spent_usd)} sub={g.held_usd ? `${usd(g.held_usd)} held for calls in flight` : "no calls in flight"} />
         <Box label="Global limit" value={usd(g.cap)} sub={g.capped ? "reached: Claude calls are paused" : `${usd(Math.max(0, g.cap - g.spent_usd))} left${g.is_default ? ", default" : ""}`} />

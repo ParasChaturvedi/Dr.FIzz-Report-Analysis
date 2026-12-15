@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { checkPlagiarismWithClaude } from "@/lib/claude/pipeline";
 
 import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withCredits } from "@/lib/credits/index";
 export const runtime = "nodejs";
 
 function clampPct(n) {
@@ -48,7 +49,7 @@ function truncateForModel(text, maxChars = 9000) {
  *   cacheKey: string
  * }
  */
-export async function POST(req) {
+async function POST_uncredited(req) {
   try {
     const body = await req.json().catch(() => ({}));
 
@@ -101,3 +102,6 @@ export async function POST(req) {
     );
   }
 }
+
+// Client credits (2026-12-15): held before the paid work, settled on success, released on failure.
+export const POST = withCredits("plagiarism", POST_uncredited);

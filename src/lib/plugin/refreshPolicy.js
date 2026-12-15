@@ -4,13 +4,18 @@ import { getCollection } from "@/lib/cache/mongo";
 import { getBudget, getGlobalBudget } from "@/lib/plugin/budget";
 import { enqueueAnalyze } from "@/lib/plugin/engineJobs";
 import * as core from "@/lib/plugin/refreshCore";
+import { col as creditCol, core as credits, reserveForSite } from "@/lib/credits/index";
 
 const col = (name) => getCollection(name);
 // Set DFVE_REFRESH_REPULL=1 once the engine re-pulls paid data for refresh jobs (payload.refresh, see follow ups).
 // DFVE_VPS_ENGINES: the engines the VPS browser runs (same name and format as the engine's setting), used for the
 // cost estimate until this month's plan is stored; default google_aio,gemini,chatgpt,perplexity.
 const deps = () => ({ getBudget, getGlobalBudget, enqueue: enqueueAnalyze, engineRepull: process.env.DFVE_REFRESH_REPULL === "1",
-  vpsEngines: core.vpsEnginesFrom(process.env.DFVE_VPS_ENGINES) });
+  vpsEngines: core.vpsEnginesFrom(process.env.DFVE_VPS_ENGINES),
+  // client credits: a refresh holds plugin_refresh credits until the engine job ends (admin runs free by default)
+  reserveCredits: (site, { isAdmin, by }) => reserveForSite(site, "plugin_refresh", { isAdmin, by }),
+  releaseCredits: (holdId, reason) => credits.release(creditCol, holdId, { reason }),
+  attachCreditJob: (holdId, jobId) => credits.attachJob(creditCol, holdId, jobId) });
 
 export const ALLOWANCES = core.ALLOWANCES;
 export const refreshState = (site, isAdmin) => core.refreshState(col, deps(), { site, isAdmin });
@@ -30,8 +35,17 @@ export async function enqueueFirstPull(site, opts = {}) {
     const sc = await col("plugin_sites");
     full = (sc && (await sc.findOne({ site_id: site.site_id }, { projection: { site_id: 1, host: 1, key_id: 1, linked_user_id: 1 } }))) || site;
   }
+  // client credits: the first pull holds plugin_first_pull credits (engine settles or releases with the job).
+  const credit = await reserveForSite(full, "plugin_first_pull", { by: opts.by || null });
+  if (!credit.ok) return { error: credit.error, credits: credit.code, status: 402 };
   const pull = await core.openPluginPull(col, { site: { ...full, host: site.host || full.host }, trigger: "first_pull", by: opts.by || null });
-  const r = await enqueueAnalyze(site, { ...opts, payload: { ...(opts.payload || {}), ...pull.payload } });
+  let r;
+  try { r = await enqueueAnalyze(site, { ...opts, payload: { ...(opts.payload || {}), ...pull.payload, ...(credit.hold_id ? { credit_hold_id: credit.hold_id } : {}) } }); }
+  catch (e) { await credits.release(creditCol, credit.hold_id, { reason: "enqueue error" }); throw e; }
   await core.settlePluginPull(col, pull.pull_id, r);
+  if (credit.hold_id) {
+    if (r?.ok && !r.already) await credits.attachJob(creditCol, credit.hold_id, r.job_id);
+    else await credits.release(creditCol, credit.hold_id, { reason: r?.already ? "already running" : "not queued" });
+  }
   return r;
 }

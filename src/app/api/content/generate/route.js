@@ -16,6 +16,7 @@ import { NextResponse } from "next/server";
 import { claudeChatStream } from "@/lib/claude/client";
 
 import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withCredits } from "@/lib/credits/index";
 export const runtime = "nodejs";
 export const maxDuration = 300;
 
@@ -127,7 +128,7 @@ function splitMetaAndHtml(text) {
   return { meta, html };
 }
 
-export async function POST(req) {
+async function POST_uncredited(req) {
   try {
     const body = await req.json().catch(() => ({}));
     const type = body?.type === "page" ? "page" : "blog";
@@ -176,3 +177,6 @@ export async function POST(req) {
     return NextResponse.json({ ok: false, error: e?.message || "Content generation failed" }, { status: 500 });
   }
 }
+
+// Client credits (2026-12-15): held before the paid work, settled on success, released on failure.
+export const POST = withCredits("content_generate", POST_uncredited);

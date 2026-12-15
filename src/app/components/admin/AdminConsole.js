@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useState } from "react";
 import PluginKeysPanel from "./PluginKeysPanel";
 import CostsPanel, { usd } from "./CostsPanel";
+import CreditsPanel from "./CreditsPanel";
 
 const FONT = "var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif";
 const RUST = "#C35328";
@@ -775,7 +776,7 @@ export default function AdminConsole({ onClose, onOpenSite }) {
   const [keyAdmin, setKeyAdmin] = useState(false);
   const loadPeople = useCallback(() => call("GET", { section: "users" }).then((d) => { setPeople(d.users); setKeyAdmin(!!d.me_key_admin); }).catch(() => {}), []);
   useEffect(() => { loadPeople(); }, [loadPeople, refreshKey]);
-  const tabs = [["overview", "Overview"], ["users", "Users"], ["sites", "Websites"], ["reports", "Reports"], ["activity", "Activity"], ["costs", "Costs"]];
+  const tabs = [["overview", "Overview"], ["users", "Users"], ["sites", "Websites"], ["reports", "Reports"], ["activity", "Activity"], ["costs", "Costs"], ["credits", "Credits"]];
   const pick = (id) => { setWho(id || ""); try { document.querySelector("main")?.scrollTo?.(0, 0); } catch {} };
   const sel = people.find((p) => p.id === who);
   return (
@@ -818,6 +819,7 @@ export default function AdminConsole({ onClose, onOpenSite }) {
         {tab === "reports" && <Reports />}
         {tab === "activity" && <Activity onUser={pick} />}
         {tab === "costs" && <CostsPanel people={people} />}
+        {tab === "credits" && <CreditsPanel />}
       </>)}
       {keys && <PluginKeysPanel onClose={() => setKeys(false)} onOpenSite={(id) => { setKeys(false); onOpenSite(id); }} />}
     </div>

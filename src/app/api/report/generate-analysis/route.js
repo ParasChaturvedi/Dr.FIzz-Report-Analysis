@@ -28,6 +28,7 @@ import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls r
 import { currentScope } from "@/lib/cost/context";
 import { closePull } from "@/lib/cost/events";
 import { stripReportCost } from "@/lib/cost/clientSafe";
+import { withCredits } from "@/lib/credits/index";
 
 export const runtime     = "nodejs";
 export const maxDuration = 300; // PSI alone can take 90-120 s; Claude adds another 30-60 s
@@ -1677,4 +1678,4 @@ async function POST_handler(request) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withReportCost(withCredits("report_full", POST_handler));

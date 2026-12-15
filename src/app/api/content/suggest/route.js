@@ -14,6 +14,7 @@ import { claudeChat } from "@/lib/claude/client";
 import { normalizeHost } from "@/lib/perplexity/utils";
 
 import { isClaudeCapError } from "@/lib/cost/claudeCap";
+import { withCredits } from "@/lib/credits/index";
 export const runtime = "nodejs";
 export const maxDuration = 120;
 
@@ -44,7 +45,7 @@ function cleanStr(s) {
   return String(s || "").replace(DASH, " ").replace(/\s{2,}/g, " ").trim();
 }
 
-export async function POST(req) {
+async function POST_uncredited(req) {
   try {
     const body = await req.json().catch(() => ({}));
     const domain = normalizeHost(body?.domain || body?.site || body?.url || "");
@@ -140,3 +141,6 @@ TASK: Propose exactly ${count} blog topic ideas. Return STRICT JSON:
     return NextResponse.json({ ok: false, error: e?.message || "Suggestion failed" }, { status: 500 });
   }
 }
+
+// Client credits (2026-12-15): held before the paid work, settled on success, released on failure.
+export const POST = withCredits("content_suggest", POST_uncredited);

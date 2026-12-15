@@ -29,6 +29,9 @@ import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls r
 const GEO_ANALYST_SYS = `You are a senior GEO (Generative Engine Optimization) analyst. You are given a brand's AI-visibility metrics, competitor share-of-voice, and sample AI answers. Explain the competitive picture and what to do. Be specific and grounded ONLY in the data provided — do not invent numbers.
 Return ONLY valid JSON:
 {"competitor_reasoning":[{"competitor":"...","why":"one sentence on why they out-rank the brand in AI answers"}],"gaps":["the brand's biggest AI-visibility gaps, 2-4 items"],"actions":["3-5 concrete actions to raise the brand's AI visibility — citable pages, sources to earn, topics to cover"],"summary":"2-3 sentence executive read of the brand's AI visibility vs competitors"}`;
+import { withCredits } from "@/lib/credits/index";
+// Held for the most prompts one scan runs (§17: about 20 to 25); settled for the prompts really run, 0 when cached.
+const GEO_PROMPT_HOLD = 25;
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -186,4 +189,4 @@ async function POST_handler(req) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withReportCost(withCredits("geo_prompt_run", POST_handler, { qty: () => GEO_PROMPT_HOLD, settleQty: (j) => (j?.cached ? 0 : Array.isArray(j?.geo?.prompts) ? j.geo.prompts.length : j?.geo ? GEO_PROMPT_HOLD : 0) }));

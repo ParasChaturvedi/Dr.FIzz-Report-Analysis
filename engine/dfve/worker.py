@@ -17,7 +17,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 
-from . import analyze, apply_followup, clarity_pull, config, cost_events, geo, ghost_draft, google_pull, jobs, paid_cache, ranks, recheck, ui_check
+from . import analyze, apply_followup, clarity_pull, config, cost_events, credits, geo, ghost_draft, google_pull, jobs, paid_cache, ranks, recheck, ui_check
 from .db import col, ensure_indexes
 
 log = logging.getLogger("dfve")
@@ -65,7 +65,19 @@ def schedule() -> int:
         reason = analyze_reason(last, due)
         if not reason:
             continue
-        jobs.enqueue("analyze", s["site_id"], s.get("host"), requested_by="engine", reason=reason)
+        # client credits: the monthly data update is charged once per website and month; short of credits
+        # (CREDITS_ENFORCE=1) the scheduled run is skipped and the cached data stays.
+        held = credits.reserve_scheduled_cycle(s)
+        if not held.get("ok"):
+            continue
+        payload = {"credit_hold_id": held["hold_id"]} if held.get("hold_id") else None
+        job = jobs.enqueue("analyze", s["site_id"], s.get("host"), payload=payload, requested_by="engine", reason=reason)
+        if held.get("hold_id"):
+            if (job.get("payload") or {}).get("credit_hold_id") == held["hold_id"]:
+                credits.attach(held["hold_id"], job.get("_id"))
+            else:
+                credits.release(held["hold_id"], "already queued")
+        credits.sweep()
         n += 1
     return n
 
@@ -91,6 +103,8 @@ def schedule_ranks(s: dict, due: datetime) -> int:
     """Weekly rank check (spec decision 6), same cadence as the analysis: only when
     the rank checker is set up and the site has a keyword set, at most once a week."""
     if not ranks.configured() or not col("ve_keyword_sets").find_one({"site_id": s["site_id"]}, {"_id": 1}):
+        return 0
+    if not credits.covered(s["site_id"]):  # client credits: part of the paid monthly data update
         return 0
     last = col("ve_jobs").find_one({"type": "ranks", "site_id": s["site_id"]}, sort=[("created_at", -1)])
     if last and (last["status"] in jobs.OPEN or last["created_at"] > due):
@@ -131,6 +145,8 @@ def schedule_ui(s: dict) -> int:
     only when the collector is set up and the site has a prompt set, at most once per
     site per calendar month each, counted from job creation."""
     if not col("ve_prompt_sets").find_one({"site_id": s["site_id"], "status": "active"}, {"_id": 1}):
+        return 0
+    if not credits.covered(s["site_id"]):  # client credits: part of the paid monthly data update
         return 0
     n = 0
     for kind, job_type in ui_check.JOB_TYPES.items():

@@ -13,6 +13,7 @@ import { decryptJson } from "@/lib/tokenStore";
 import { CONTENT_ROUTE, buildBody, contentGate, errorText } from "@/lib/plugin/contentChangesCore";
 import { decisionUpdate } from "@/lib/plugin/recDecision";
 import { GHOST_RULES, GHOST_EVENTS, buildGhostView, ghostActions, ghostEventSet, linkChange } from "@/lib/plugin/ghostQueriesCore";
+import { col as creditCol, core as creditCore, reserveForSite } from "@/lib/credits/index";
 
 const OPEN_JOBS = ["queued", "running"];
 const PRIORITY_HIGH = 10;
@@ -99,10 +100,18 @@ export async function ghostDraft(site, recId, { by, via = "app" } = {}) {
     if (open && String(open.payload?.rec_id) !== String(rec._id)) return { status: 409, body: { ok: false, error: "Another draft is being written for this website. Try again in a few minutes.", reason: "busy" } };
     let jobId = open ? String(open._id) : null;
     if (!open) {
-      const r = await jobs.insertOne({ type: "ghost_draft", site_id: site.site_id, host: site.host || null, payload: { rec_id: String(rec._id) },
-        status: "queued", attempts: 0, lease_until: null, worker_id: null, heartbeat_at: null, progress: null, result: null, error: null,
-        created_at: now, started_at: null, finished_at: null, requested_by: by || via, reason: "ghost_query", priority: PRIORITY_HIGH });
+      // client credits: the draft (a Claude call on the engine) holds ghost_draft credits; the engine settles the
+      // hold when the job finishes and gives it back when the job fails.
+      const credit = await reserveForSite(site, "ghost_draft", { by: by || via, ttlMs: creditCore.HOLD_TTL_MS });
+      if (!credit.ok) return { status: credit.code === "UNCHECKED" ? 503 : 402, body: { ok: false, error: credit.error, code: credit.code === "PRICE_NOT_SET" ? "PRICE_NOT_SET" : credit.code === "UNCHECKED" ? "CREDITS_UNCHECKED" : "OUT_OF_CREDITS" } };
+      let r;
+      try {
+        r = await jobs.insertOne({ type: "ghost_draft", site_id: site.site_id, host: site.host || null, payload: { rec_id: String(rec._id), ...(credit.hold_id ? { credit_hold_id: credit.hold_id } : {}) },
+          status: "queued", attempts: 0, lease_until: null, worker_id: null, heartbeat_at: null, progress: null, result: null, error: null,
+          created_at: now, started_at: null, finished_at: null, requested_by: by || via, reason: "ghost_query", priority: PRIORITY_HIGH });
+      } catch (e) { if (credit.hold_id) await creditCore.release(creditCol, credit.hold_id, { reason: "enqueue error" }); throw e; }
       jobId = String(r.insertedId);
+      if (credit.hold_id) await creditCore.attachJob(creditCol, credit.hold_id, jobId);
     }
     await recs.updateOne({ _id: rec._id }, { $set: { "ghost.status": "draft_queued", "ghost.job_id": jobId, "ghost.draft_error": null, "ghost.updated_at": now } });
     await logChange(site, rec, { action: "ghost_draft_queued", by: by || via, job_id: jobId });

@@ -23,6 +23,7 @@ import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls r
 // PSI scores arrive 0-1 OR 0-100 depending on source — normalise to 0-100 so the
 // narrative never renders a 0-1 value as "0/100" (it must match the report table).
 const normScore = (v) => (v == null ? null : Math.round(Number(v) <= 1 ? Number(v) * 100 : Number(v)));
+import { withCredits } from "@/lib/credits/index";
 
 export const runtime    = "nodejs";
 export const maxDuration = 300; // was 120 → the Claude call exceeded it (504); match generate-analysis
@@ -428,4 +429,4 @@ async function POST_handler(request) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withReportCost(withCredits("strategic_plan", POST_handler));

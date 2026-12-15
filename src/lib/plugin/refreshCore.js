@@ -526,11 +526,21 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
   const win = refreshWindow({ allowance: allowance.key, isAdmin, lastRefreshAt: s?.last_refresh_at, lastPaidAt: paidAt, nextAuto, now });
   if (!win.allowed) return refuse(429, win.detail || win.reason, { next_allowed_at: win.next_allowed_at, client: win.reason });
 
+  // Client credits (2026-12-15): allowance window, then a credit hold, then the internal caps, then the queue.
+  // The hold stays open on the queued job (payload.credit_hold_id); the engine settles it when the job finishes
+  // and releases it when the job fails (engine/dfve/credits.py). Any refusal below gives it back.
+  let credit = { ok: true, hold_id: null };
+  if (deps.reserveCredits) {
+    credit = await deps.reserveCredits(site, { isAdmin: !!isAdmin, by });
+    if (!credit.ok) return refuse(402, credit.error, { client: credit.error, credits: credit.code });
+  }
+  const giveBack = (reason) => (credit.hold_id && deps.releaseCredits ? deps.releaseCredits(credit.hold_id, reason) : null);
+
   const inputs = await costInputs(col, site, now, { vpsEngines: deps.vpsEngines || DEFAULT_VPS_ENGINES });
   const est = estimateCosts(inputs).refresh;
   const estimate = { total: est.total, dataforseo: est.dataforseo, anthropic: est.anthropic, incomplete: est.incomplete };
   const cap = capCheck(est, await budgetsFor(deps, site.host), { host, now, showGlobal: !!isAdmin });
-  if (!cap.ok) return refuse(402, cap.message, { estimate, skipped: cap.skipped, client: CLIENT_UNAVAILABLE });
+  if (!cap.ok) { await giveBack("cost limit"); return refuse(402, cap.message, { estimate, skipped: cap.skipped, client: CLIENT_UNAVAILABLE }); }
 
   // Atomic claim. Everyone (admin too) takes a short lock, so two tabs or a double click cannot both reach the
   // queue (enqueueAnalyze's own open job check is a read then an insert). A client also needs last_refresh_at
@@ -544,8 +554,8 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
   try {
     before = docOf(await sc.findOneAndUpdate({ site_id: site.site_id, $and: conds }, { $set: { ...claim, host }, $setOnInsert: { allowance: DEFAULT_ALLOWANCE } }, { upsert: true, returnDocument: "before" }));
   } catch (e) {
-    if (e?.code === 11000) return refuse(429, "Another refresh was started for this website a moment ago.");
-    throw e;
+    if (e?.code === 11000) { await giveBack("lost race"); return refuse(429, "Another refresh was started for this website a moment ago."); }
+    await giveBack("claim error"); throw e;
   }
   const mine = { site_id: site.site_id, refresh_lock_until: lockUntil };
   const restore = () => sc.updateOne(mine, before
@@ -561,15 +571,17 @@ export async function requestRefresh(col, deps, { site, isAdmin, by, location_na
       // repull (REF-01): the engine pulls the paid data again only when this is true (Vercel DFVE_REFRESH_REPULL=1)
       // and its own flag is on too; otherwise the refresh reruns on this month's cached paid data.
       payload: { refresh: true, refresh_role: role, reuse_prompt_set: true, prompt_set_version: inputs.prompt_set_version, estimate_usd: estimate,
-        repull: deps.engineRepull === true, ...pull.payload },
+        repull: deps.engineRepull === true, ...pull.payload, ...(credit.hold_id ? { credit_hold_id: credit.hold_id } : {}) },
     });
-  } catch (e) { await restore(); await settlePluginPull(col, pull.pull_id, null); throw e; }
+  } catch (e) { await restore(); await giveBack("enqueue error"); await settlePluginPull(col, pull.pull_id, null); throw e; }
   await settlePluginPull(col, pull.pull_id, r, { refresh: true });
   if (!r?.ok || r.already) {
     await restore();
+    await giveBack(r?.already ? "already running" : "not queued");
     return refuse(r?.already ? 409 : 503, r?.already ? "A data refresh or analysis is already running for this website." : r?.error || "The refresh could not be queued.");
   }
   await sc.updateOne(mine, { $set: { last_refresh_job_id: r.job_id, refresh_lock_until: null } });
+  if (credit.hold_id && deps.attachCreditJob) await deps.attachCreditJob(credit.hold_id, r.job_id);
   const next = isAdmin ? null : (allowance.days ? new Date(now.getTime() + allowance.days * DAY) : nextMonthStart(now));
   await audit({ event: "refresh_queued", job_id: r.job_id, estimate, next_allowed_at: next, pull_id: pull.pull_id });
   return { ok: true, job_id: r.job_id, next_allowed_at: iso(next), estimate, pull_id: pull.pull_id };

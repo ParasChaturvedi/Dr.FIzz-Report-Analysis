@@ -8,6 +8,8 @@ import { authErrorBody, touchSite, verifySignedRequest } from "@/lib/plugin/site
 import { keysCol } from "@/lib/plugin/apiKeys";
 import { buildDashboard } from "@/lib/plugin/dashboard";
 import { refreshState } from "@/lib/plugin/refreshPolicy";
+import { costUserForSite } from "@/lib/refresh/allowance";
+import { clientCredits, col as creditCol } from "@/lib/credits/index";
 import { clientDashboard } from "@/lib/cost/clientSafe";
 
 export const runtime = "nodejs";
@@ -23,5 +25,7 @@ export async function POST(req) {
   // data.refresh is { data_from, label, can_refresh, next_allowed_at, next_auto_at, blocked_reason, running }.
   const data = clientDashboard(await buildDashboard(v.site, key));
   data.refresh = clientDashboard({ refresh: await refreshState(v.site, false).catch(() => null) }).refresh;
+  // client credits (2026-12-15): balance and per action credits for the chip and "Uses N credits" labels (no dollars)
+  try { const u = await costUserForSite(creditCol, v.site); data.credits = await clientCredits(u?.id || null); } catch { data.credits = null; }
   return NextResponse.json({ ok: true, data }, { headers: { "cache-control": "no-store" } });
 }

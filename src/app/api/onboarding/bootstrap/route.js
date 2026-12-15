@@ -7,6 +7,7 @@ import { isClaudeCapError } from "@/lib/cost/claudeCap";
 import { withReportCost } from "@/lib/cost/reportScope"; // REF-06: paid calls run in the user's report pull
 
 export const runtime     = "nodejs";
+import { withCredits } from "@/lib/credits/index";
 export const maxDuration = 120; // Vercel: Claude bootstrap can take ~60-90s
 
 function makeKey(domain, industry, location) {
@@ -78,4 +79,4 @@ async function POST_handler(req) {
 }
 
 // REF-06: every paid call of this route is written to the cost ledger under the user's report pull.
-export const POST = withReportCost(POST_handler);
+export const POST = withReportCost(withCredits("onboarding_bootstrap", POST_handler));
