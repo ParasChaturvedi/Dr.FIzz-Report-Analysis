@@ -24,7 +24,7 @@
 import { randomBytes } from "crypto";
 import { resolveTxt as dnsResolveTxt } from "dns/promises";
 import { bareHost, keyHosts, keysCol, keyState } from "@/lib/plugin/apiKeys";
-import { assertPublicHost, ensurePluginIndexes, hostOf, normalizeSiteUrl, sitesCol } from "@/lib/plugin/sites";
+import { assertPublicHost, ensurePluginIndexes, hostOf, normalizeSiteUrl, sitesCol, verifyErr } from "@/lib/plugin/sites";
 import { enqueueFirstPull } from "@/lib/plugin/refreshPolicy";
 
 export const PLATFORM_OTHER = "other";
@@ -133,7 +133,12 @@ async function fetchOnHost(url, bare, fetchImpl = fetch) {
   return { error: "too many redirects" };
 }
 
-const errText = (e) => (e?.name === "TimeoutError" ? "timed out" : String(e?.message || e || "failed").slice(0, 160));
+// Honest words for a failed check (QA X-25): system errors such as "getaddrinfo EBUSY" are never shown raw.
+const errText = (e) => {
+  if (e?.name === "TimeoutError") return "timed out";
+  if (e?.code || e?.cause?.code || /getaddrinfo|ECONN|EAI_/i.test(String(e?.message || ""))) return verifyErr(e).error;
+  return String(e?.message || e || "failed").slice(0, 160);
+};
 
 // Try all three methods. Returns { ok, method, checks: [{ method, ok, detail }] }.
 export async function runVerificationChecks(site, { fetchImpl = fetch, resolveTxt = dnsResolveTxt } = {}) {

@@ -15,7 +15,8 @@ const LINE = [229, 231, 235];
 const M = 44; // page margin (pt)
 
 // Built-in PDF fonts cover Latin-1 only. Dashes and smart punctuation are
-// rewritten (no em or en dashes in output); anything else outside Latin-1
+// rewritten (no em or en dashes in output); the rupee and euro signs print as
+// "Rs" and "EUR"; anything else outside Latin-1
 // becomes "?" so nothing is silently dropped.
 export function pdfText(v) {
   return String(v ?? "")
@@ -27,6 +28,10 @@ export function pdfText(v) {
     .replace(/[\u00A0\u2007\u202F]/g, " ")
     .replace(/[\u2022\u25CF]/g, "-")
     .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    // Currency signs the built-in fonts lack are written as their codes (QA F-10), never "?".
+    .replace(/\u20B9\s?/g, "Rs ")
+    .replace(/\u20AC\s?/g, "EUR ")
+    .replace(/\u20A8\s?/g, "Rs ")
     .replace(/[^\n\x20-\x7E\u00A1-\u00FF]/g, "?");
 }
 
@@ -92,9 +97,26 @@ function verdictText(p) {
   return [p.verdict || "not available", p.reason_if_null || "", ...ms].filter(Boolean).join(". ");
 }
 
+// One evidence item as plain text (QA F-10): never raw JSON.
+export function evItem(x, depth = 0) {
+  if (x == null) return "";
+  if (typeof x !== "object") return String(x);
+  if (Array.isArray(x)) return x.slice(0, 8).map((y) => evItem(y, depth + 1)).filter(Boolean).join("; ");
+  const name = x.keyword || x.prompt || x.url || x.label || x.title;
+  if (name) return String(name);
+  if (x.match != null || x.snippet != null) {
+    const kind = x.kind ? `${String(x.kind).replace(/_/g, " ")}: ` : "";
+    const m = x.match != null ? `"${x.match}"` : "";
+    const sn = x.snippet != null ? `${m ? " in " : ""}"${String(x.snippet).replace(/\s+/g, " ").trim()}"` : "";
+    return `${kind}${m}${sn}`;
+  }
+  if (x.text != null) return String(x.text);
+  if (depth > 2) return "";
+  return Object.entries(x).filter(([, y]) => y != null && y !== "").map(([k, y]) => `${k.replace(/_/g, " ")} ${evItem(y, depth + 1)}`).join(", ");
+}
 const evText = (v) => {
-  if (Array.isArray(v)) return v.slice(0, 8).map((x) => (x && typeof x === "object" ? x.keyword || x.prompt || x.url || JSON.stringify(x) : String(x))).join("; ") + (v.length > 8 ? ` and ${v.length - 8} more` : "");
-  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${x && typeof x === "object" ? JSON.stringify(x) : x}`).join(", ");
+  if (Array.isArray(v)) return v.slice(0, 8).map((x) => evItem(x)).join("; ") + (v.length > 8 ? ` and ${v.length - 8} more` : "");
+  if (v && typeof v === "object") return Object.entries(v).map(([k, x]) => `${k} ${evItem(x)}`).join(", ");
   return String(v);
 };
 

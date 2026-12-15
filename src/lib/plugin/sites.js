@@ -203,12 +203,25 @@ export const VERIFY_HELP = {
 // Most specific first: when the two REST paths fail differently, the reported reason is the more useful one.
 const VERIFY_RANK = ["code_mismatch", "redirect", "rest_blocked", "http_status", "timeout", "private", "dns", "network"];
 
-function verifyErr(e) {
+export function verifyErr(e) {
   const c = e?.code || e?.cause?.code;
   if (c === "PRIVATE_HOST") return { code: "private", error: "site host does not resolve to a public address" };
   if (e?.name === "TimeoutError" || c === "ETIMEDOUT") return { code: "timeout", error: "timed out" };
-  if (c === "ENOTFOUND" || c === "EAI_AGAIN" || c === "ENODATA" || c === "ESERVFAIL") return { code: "dns", error: "the site's address could not be found" };
-  return { code: "network", error: e?.message || "fetch failed" };
+  if (c === "ENOTFOUND" || c === "ENODATA" || c === "ESERVFAIL") return { code: "dns", error: "the site's address could not be found" };
+  // Lookup failures on DoctorFizz's side (QA X-25: raw "getaddrinfo EBUSY" reached the user): honest text, never the raw error.
+  if (c === "EAI_AGAIN" || c === "EBUSY" || c === "ECONNREFUSED_DNS" || /getaddrinfo/i.test(String(e?.message || ""))) {
+    return { code: "dns", error: "the site's address could not be looked up just now, try again in a minute" };
+  }
+  return { code: "network", error: networkErrText(c) };
+}
+
+// Plain words for a connection error code; the raw system message is never shown.
+export function networkErrText(c) {
+  if (c === "ECONNREFUSED") return "the site refused the connection";
+  if (c === "ECONNRESET" || c === "EPIPE") return "the connection was closed by the site";
+  if (c === "EHOSTUNREACH" || c === "ENETUNREACH") return "the site could not be reached";
+  if (c && /^(ERR_TLS|CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO|SELF_SIGNED)/.test(String(c))) return "the site's HTTPS certificate could not be checked";
+  return "the connection to the site failed";
 }
 
 // Ask the site's plugin to confirm it is holding this code. Tries the pretty

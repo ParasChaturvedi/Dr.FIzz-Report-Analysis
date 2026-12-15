@@ -5,7 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
-import { buildReportPdf, coverAiRuns, coverWeekRuleset, provisionalText, runsText, aiCrawlerRows, keyEventsText, SCORE_METHOD_TEXT, OLD_METHOD_TEXT } from "../src/lib/plugin/reportPdf.js";
+import { buildReportPdf, pdfText, evItem, coverAiRuns, coverWeekRuleset, provisionalText, runsText, aiCrawlerRows, keyEventsText, SCORE_METHOD_TEXT, OLD_METHOD_TEXT } from "../src/lib/plugin/reportPdf.js";
 
 const DASH = /[\u2013\u2014]/;
 
@@ -144,4 +144,14 @@ test("cover AI runs falls back to the weekly report the body shows (QA F-07 re-t
   const p = { target: {}, measure: { weeks: [{ ai_period: { label: "December 2026", passes_done: 2, runs_planned: 3 } }] } };
   assert.equal(coverAiRuns(p), "December 2026, 2 of 3 runs done");
   assert.equal(coverAiRuns({ target: {}, measure: { weeks: [{ runs_checked: 0, runs_answered: 0 }] } }), "no AI answer runs yet");
+});
+
+test("rupee sign and evidence examples print as text (QA F-10)", () => {
+  assert.equal(pdfText("costs ₹24,999"), "costs Rs 24,999");
+  assert.equal(pdfText("€ 10"), "EUR 10");
+  assert.doesNotMatch(pdfText("₹ 5"), /\?/);
+  const ex = { kind: "statistic", match: "50%", snippet: "Cut costs by 50% in a year" };
+  assert.equal(evItem(ex), 'statistic: "50%" in "Cut costs by 50% in a year"');
+  assert.doesNotMatch(evItem([ex, { a: { b: 1 } }]), /[{}]/);
+  assert.equal(evItem({ keyword: "red shoes", x: 1 }), "red shoes");
 });

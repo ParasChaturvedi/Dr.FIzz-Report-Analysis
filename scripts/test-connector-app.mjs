@@ -432,3 +432,20 @@ test("PluginKeysPanel has no long dash placeholders", () => {
   const src = readFileSync(join(ROOT, "src/app/components/admin/PluginKeysPanel.js"), "utf8");
   assert.ok(!DASH.test(src));
 });
+
+test("connection errors are shown in plain words, never raw (QA X-25)", () => {
+  const busy = sites.verifyErr({ code: "EBUSY", message: "getaddrinfo EBUSY example.com" });
+  assert.equal(busy.code, "dns");
+  assert.doesNotMatch(busy.error, /getaddrinfo|EBUSY/);
+  const other = sites.verifyErr({ code: "EWHATEVER", message: "raw system text" });
+  assert.equal(other.error, "the connection to the site failed");
+  assert.equal(sites.verifyErr({ cause: { code: "ECONNREFUSED" } }).error, "the site refused the connection");
+});
+
+test("checklist CSV of an unverified website says to verify first (QA X-30)", () => {
+  assert.equal(access.isPendingSite({ status: "pending_verification" }), true);
+  assert.equal(access.isPendingSite({ status: "connected" }), false);
+  const src = readFileSync(join(ROOT, "src/app/api/plugin-sites/checklist/route.js"), "utf8");
+  assert.match(src, /includePending: true/);
+  assert.match(src, /Verify this website first/);
+});

@@ -8,7 +8,8 @@
 // invented: a field the site does not show stays empty for a person to fill in.
 import { getCollection } from "@/lib/cache/mongo";
 
-const clean = (s, max = 120) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+// Spaces collapsed; no space before punctuation (QA X-32: "Sites you edit yourself ." from a heading with inline tags).
+export const clean = (s, max = 120) => String(s ?? "").replace(/\s+/g, " ").replace(/ ([.,;:!?])(?=\s|$)/g, "$1").trim().slice(0, max);
 const list = (a, max, len) => [...new Set((Array.isArray(a) ? a : []).map((x) => clean(x, len)).filter(Boolean))].slice(0, max);
 const bare = (h) => String(h || "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
 const urlOk = (u) => /^https?:\/\/[^\s]+\.[^\s]+/i.test(u);

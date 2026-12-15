@@ -2905,6 +2905,11 @@ function EngineBaseline({ d }) {
   </>);
 }
 
+// Screen reader name of a recommendation's action buttons (QA C-09): which rec and which page.
+function recAriaName(r) {
+  const what = String((r && (r.problem || r.rule_id)) || "Recommendation");
+  return r && r.url ? `${what} on ${r.url}` : what;
+}
 const REC_STATUS = { proposed: ["warn", "Waiting"], approved: ["ok", "Approved"], applied: ["ok", "Applied"], verified: ["ok", "Applied and verified"],
   applied_not_fixed: ["warn", "Applied, still failing"], rejected: ["idle", "Rejected"], not_applicable: ["idle", "Not applicable"] };
 // Every check row of the latest weekly report by rule id ({...row, score, part}); cached per report.
@@ -2968,9 +2973,9 @@ function RecRow({ r, d, busy, decide, siteId, reload }) {
         <div className="flex items-center gap-2 flex-wrap">
           <Pill tone={tone} dot>{word}</Pill>
           {canDecide && <>
-            <button disabled={busy} onClick={() => decide(r.id, "approved")} style={btn(true, "sm")}>Approve</button>
-            <button disabled={busy} onClick={() => decide(r.id, "rejected")} style={btn(false, "sm")}>Reject</button>
-            <button disabled={busy} onClick={() => decide(r.id, "not_applicable")} style={btn(false, "sm")}>Not applicable</button>
+            <button disabled={busy} onClick={() => decide(r.id, "approved")} style={btn(true, "sm")} aria-label={`Approve: ${recAriaName(r)}`}>Approve</button>
+            <button disabled={busy} onClick={() => decide(r.id, "rejected")} style={btn(false, "sm")} aria-label={`Reject: ${recAriaName(r)}`}>Reject</button>
+            <button disabled={busy} onClick={() => decide(r.id, "not_applicable")} style={btn(false, "sm")} aria-label={`Not applicable: ${recAriaName(r)}`}>Not applicable</button>
           </>}
         </div>
       </div>

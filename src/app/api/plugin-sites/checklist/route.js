@@ -5,7 +5,7 @@
 // Same access rules as the My Website page: linked account or key admin; a
 // non-admin needs an active key and a live (or verified) site. Free, no paid calls.
 import { NextResponse } from "next/server";
-import { getVisibleSite, sessionUser, siteLiveness } from "@/lib/plugin/access";
+import { getVisibleSite, isPendingSite, sessionUser, siteLiveness } from "@/lib/plugin/access";
 import { isKeyAdmin, keyState } from "@/lib/plugin/apiKeys";
 import { checklistCsv, openRecs } from "@/lib/plugin/checklist";
 import { logActivity } from "@/lib/auth/users";
@@ -19,8 +19,10 @@ export async function GET(req) {
   const user = await sessionUser(req);
   if (!user) return json({ error: "Please log in first." }, 401);
   const siteId = new URL(req.url).searchParams.get("site_id") || "";
-  const found = await getVisibleSite(user, siteId);
+  // A website added by URL and not verified yet is found here too, so the answer can say what to do (QA X-30).
+  const found = await getVisibleSite(user, siteId, { includePending: true });
   if (!found) return json({ error: "Website not found." }, 404);
+  if (isPendingSite(found.site)) return json({ error: "Verify this website first. The checklist is ready once the website is verified." }, 409);
   const admin = isKeyAdmin(user);
   if (keyState(found.key) !== "active" && !admin) return json({ error: "Access for this website has ended. Request a renewal first." }, 409);
   if (!siteLiveness(found.site).live && !admin) return json({ error: "This website is not connected or not verified yet." }, 409);

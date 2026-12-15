@@ -150,6 +150,9 @@ export async function listVisibleSites(user) {
   return sites.map((s) => ({ ...siteSummary(s, byId.get(s.key_id), user), renewal_requested: renewalByKey.has(s.key_id) }));
 }
 
+// Added by URL and still waiting for verification.
+export const isPendingSite = (site) => !!site && site.status === PENDING;
+
 // One site the user may open. { site, key } | null.
 // A website added by URL and not verified yet is only returned with
 // includePending (its page shows the verification steps); every other action
