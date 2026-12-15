@@ -15,6 +15,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import { chromium } from "playwright";
 import fs from "fs";
+import { readSessionFile, writeSessionFile } from "../src/lib/seo/geo/sessionFile.js";
 
 const ENGINES = {
   chatgpt: "https://chatgpt.com/",
@@ -34,7 +35,9 @@ for (const e of list) {
   let browser, context, ok = false, note = "";
   try {
     browser = await chromium.launch({ channel: "chrome", headless: false, args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"] });
-    context = await browser.newContext({ storageState: f, locale: "en-US" });
+    const st = await readSessionFile(f);
+    if (!st) { results.push({ engine: e, status: "error", note: "session file unreadable (wrong or missing TOKEN_ENCRYPTION_KEY?)" }); continue; }
+    context = await browser.newContext({ storageState: st, locale: "en-US" });
     const pg = await context.newPage();
     await pg.goto(ENGINES[e], { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
     await sleep(8000); // let the authenticated app settle so cookies roll
@@ -47,7 +50,7 @@ for (const e of list) {
       const comp = await pg.locator('textarea, [contenteditable="true"], div[role="textbox"]').count().catch(() => 0);
       ok = comp > 0 && cta === 0;
     }
-    if (ok) { await context.storageState({ path: f }); note = "cookies refreshed + re-saved"; }
+    if (ok) { await writeSessionFile(f, await context.storageState()); note = "cookies refreshed + re-saved (encrypted)"; }
     results.push({ engine: e, status: ok ? "refreshed" : "expired", note });
   } catch (err) {
     results.push({ engine: e, status: "error", note: String(err?.message || err).slice(0, 120) });

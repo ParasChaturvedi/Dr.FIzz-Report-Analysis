@@ -187,6 +187,9 @@ async function main() {
     raw_html: err ? "" : String(r.raw_html || "").slice(0, 20000),
     parse_confidence: r.parse_confidence ?? null,
     private_mode: r.private_mode || null,
+    // Where the run was really asked from (country, locale, egress, in_market). No proxy credential is in it.
+    geo_target: r.geo_target ? { country: r.geo_target.country || null, locale: r.geo_target.locale || null, egress: r.geo_target.egress || null,
+      proxy_country: r.geo_target.proxy_country || null, host_country: r.geo_target.host_country || null, in_market: r.geo_target.in_market ?? null } : null,
     error: err,
     error_code: err ? (err.startsWith(LOCK_BUSY) ? "lock_busy" : "collector_error") : null,
     timestamp: r.timestamp || new Date().toISOString(),

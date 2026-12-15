@@ -725,7 +725,10 @@ def _changes_by_url(site_id: str, since) -> dict:
                                     {"before": 0, "after": 0}).sort("at", -1).limit(5000):
         out.setdefault(_norm(c.get("url")), []).append(
             {"action": c["action"], "at": _aware(c["at"]), "week_start": llm_runs.week_start(_aware(c["at"])), "field": c.get("field"),
-             "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"])})
+             "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"]),
+             # SEO suite edits (a person in the plugin's editor, meta box, bulk edit or redirects) are change records
+             # too (source seo_suite, sent by SuiteSync.php); the timeline says which kind each one is.
+             "source": c.get("source") or "doctorfizz", "suite_source": c.get("suite_source")})
     return out
 
 
@@ -750,7 +753,10 @@ def timeline(site_id: str, ws, weeks: int = TIMELINE_WEEKS) -> list[dict]:
     for c in changes:
         per_week[llm_runs.week_start(_aware(c["at"]))] = per_week.get(llm_runs.week_start(_aware(c["at"])), 0) + 1
         ev.append({"type": "change_" + c["action"], "at": _aware(c["at"]), "url": c.get("url"), "field": c.get("field"),
-                   "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"])})
+                   "recommendation_id": c.get("recommendation_id"), "change_id": str(c["_id"]),
+             # SEO suite edits (a person in the plugin's editor, meta box, bulk edit or redirects) are change records
+             # too (source seo_suite, sent by SuiteSync.php); the timeline says which kind each one is.
+             "source": c.get("source") or "doctorfizz", "suite_source": c.get("suite_source")})
     last_rs = last_sm = None
     for r in col("ve_weekly_reports").find({"site_id": site_id, "week_start": {"$gte": since, "$lte": ws}}).sort("week_start", 1):
         w = _aware(r["week_start"])

@@ -22,19 +22,17 @@ export const LOGIN_ENGINES = ["chatgpt", "gemini", "copilot"];
 
 // §19 — sessions are stored ENCRYPTED at rest (AES-256-GCM, TOKEN_ENCRYPTION_KEY) so
 // logged-in AI cookies never sit in plaintext in the cache collection. If the key is
-// unset we fall back to plaintext with a loud warning (so capture still works), and
-// load() transparently handles both shapes (incl. any legacy plaintext session).
+// unset we FAIL CLOSED: nothing is written (no plaintext fallback). load() still reads
+// both shapes so a legacy plaintext session keeps working until it is re-saved.
 function _encState(storageState) {
   try { return { enc: encryptJson(storageState) }; }
   catch (e) {
-    console.warn("[geo-session] TOKEN_ENCRYPTION_KEY missing — storing session UNENCRYPTED:", e?.message);
-    return { storageState };
+    throw new Error("TOKEN_ENCRYPTION_KEY is not set, so the session was not saved (sessions are never stored unencrypted)");
   }
 }
-function _decState(payload) {
-  if (payload?.enc) { try { return decryptJson(payload.enc); } catch { return null; } }
-  return payload?.storageState || null;   // legacy plaintext fallback
-}
+
+export { parseSessionFileText, readSessionFile, writeSessionFile } from "./sessionFile.js";
+import { readSessionFile } from "./sessionFile.js";
 
 const _key = (engine) => `geo-session:${String(engine || "").toLowerCase().trim()}`;
 const _envVar = (engine) => `GEO_SESSION_${String(engine || "").toUpperCase().trim()}`;
@@ -65,11 +63,8 @@ export async function loadGeoSession(engine) {
   // This makes the WORKER's login-engine collection reliable even if Mongo is unreachable or
   // a cached doc is momentarily missing — it no longer depends on the DB at all. On serverless
   // (no such file) this is a no-op and env/Mongo remain authoritative.
-  try {
-    const fs = await import("fs");
-    const p = `.geo-sessions/${String(engine || "").toLowerCase().trim()}.json`;
-    if (fs.existsSync(p)) { const s = JSON.parse(fs.readFileSync(p, "utf8")); if (s && typeof s === "object" && Array.isArray(s.cookies)) return s; }
-  } catch {}
+  const fromFile = await readSessionFile(`.geo-sessions/${String(engine || "").toLowerCase().trim()}.json`);
+  if (fromFile) return fromFile;
   return null;
 }
 

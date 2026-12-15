@@ -18,6 +18,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 import fs from "fs";
 import path from "path";
+import { writeSessionFile } from "../src/lib/seo/geo/sessionFile.js";
 
 const ENGINES = {
   chatgpt:    "https://chatgpt.com/",
@@ -111,7 +112,7 @@ while (Date.now() < deadline) {
   if (stable >= 2) {
     await sleep(1500);
     try {
-      await context.storageState({ path: out });
+      await writeSessionFile(out, await context.storageState());
       console.log(`\n✔ Detected login — saved session → ${out}`);
       saved = true;
     } catch (e) { console.log("save failed:", e?.message); }
@@ -119,7 +120,7 @@ while (Date.now() < deadline) {
   }
 }
 if (!saved && !closed) {
-  try { await context.storageState({ path: out }); console.log(`\n(timeout) Saved current state → ${out}. Re-run if it was not logged in.`); } catch {}
+  try { await writeSessionFile(out, await context.storageState()); console.log(`\n(timeout) Saved current state → ${out}. Re-run if it was not logged in.`); } catch (e) { console.log("save failed:", e?.message); }
 }
 console.log(`   (Session file is gitignored — keep it private.)\n`);
 

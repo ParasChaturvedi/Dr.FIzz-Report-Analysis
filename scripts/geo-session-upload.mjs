@@ -23,13 +23,13 @@ if (!process.env.TOKEN_ENCRYPTION_KEY) { console.error("REFUSING: TOKEN_ENCRYPTI
 
 const list = process.argv.slice(2).map((s) => s.toLowerCase()).filter(Boolean);
 const engines = list.length ? list : ["chatgpt", "gemini", "copilot"];
-const { saveGeoSession } = await import("../src/lib/seo/geo/sessions.js");
+const { saveGeoSession, parseSessionFileText } = await import("../src/lib/seo/geo/sessions.js");
 
 for (const e of engines) {
   const f = `.geo-sessions/${e}.json`;
   if (!existsSync(f)) { console.log(`${e}: no file ${f} — skip`); continue; }
   try {
-    const state = JSON.parse(readFileSync(f, "utf8"));
+    const state = parseSessionFileText(readFileSync(f, "utf8")); if (!state) throw new Error(`${f} is not a readable session (wrong or missing TOKEN_ENCRYPTION_KEY?)`);
     await saveGeoSession(e, state);
     console.log(`${e}: uploaded to Mongo (encrypted) — ${(state.cookies || []).length} cookies`);
   } catch (err) { console.log(`${e}: FAILED — ${String(err?.message || err).slice(0, 140)}`); }

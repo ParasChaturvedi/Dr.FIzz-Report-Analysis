@@ -321,3 +321,24 @@ def test_prompt_set_attempt_is_monthly(env, monkeypatch):
     n = len(calls)
     prompts, why = shortlist.build_prompts_monthly(SITE, kw_set, None, [], None)
     assert len(calls) == n and not prompts and "monthly update on" in why and "—" not in why
+
+
+def test_prompt_set_uses_full_architect_bundle(monkeypatch):
+    from dfve import shortlist
+    b = shortlist.architect_bundle()
+    assert len(b) > 40000 and "===== FILE: SKILL.md =====" in b
+    sysb = shortlist.architect_system()
+    assert sysb and sysb[0]["cache_control"] == {"type": "ephemeral"} and b in sysb[0]["text"]
+    seen = {}
+
+    class _Msg:
+        content = []
+
+    def fake_create(client, kind, **kw):
+        seen.update(kw)
+        return _Msg()
+    monkeypatch.setattr(shortlist.config, "ANTHROPIC_API_KEY", "x", raising=False)
+    import dfve.paid_cache as pc
+    monkeypatch.setattr(pc, "claude_create", fake_create)
+    shortlist._claude([{"role": "user", "content": "hi"}])
+    assert seen["system"][0]["text"].endswith(b)

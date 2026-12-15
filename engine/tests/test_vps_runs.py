@@ -470,3 +470,15 @@ def test_socket_answer_survives_a_peer_that_closed_before_our_half_close(vps, mo
     os.unlink(path)
     os.rmdir(tmp)
     assert r["via"] == "vps" and r["cited_urls"] == ["https://x.example/"]
+
+
+def test_location_from_collector_geo_target():
+    from dfve import vps_runs as v
+    loc = {"country_iso": "GB", "location_name": "United Kingdom"}
+    base = {"ok": True, "answer": "Some answer text that is long enough.", "citations": []}
+    pinned = v.parse_result("gemini", {**base, "geo_target": {"country": "gb", "locale": "en-GB", "egress": "proxy", "proxy_country": "gb", "host_country": "in", "in_market": True}}, loc)
+    assert pinned["location_code"] == "GB" and pinned["location_param"] == "geo_target" and "pinned to GB" in pinned["location_note"]
+    direct = v.parse_result("chatgpt", {**base, "geo_target": {"country": "gb", "egress": "direct_host", "host_country": "in", "in_market": False}}, loc)
+    assert direct["location_code"] is None
+    none = v.parse_result("chatgpt", base, loc)
+    assert none["location_code"] is None

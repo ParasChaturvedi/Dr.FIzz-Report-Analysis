@@ -58,7 +58,7 @@ import { connectBing, disconnectBing, getBingConn, importCsv, pullBing, submitBi
 import { connectClarity, disconnectClarity, getClarityConn, pullClarity } from "@/lib/plugin/claritySite";
 import { editKeyword, editKeywords, editPrompt, editPrompts, getWeights, saveWeights, weightsHistory } from "@/lib/plugin/shortlistEdit";
 import { draftProfile, ensureProfileIndexes, getProfile, profileHistory, saveProfile } from "@/lib/plugin/businessProfile";
-import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, pullGoogle, resubmitSitemaps, selectGoogleProperties, setGscWindow } from "@/lib/plugin/googleSite";
+import { disconnectGoogle, getGoogleConn, guessGsc, listGoogleProperties, resubmitSitemaps, selectGoogleProperties, setGscWindow } from "@/lib/plugin/googleSite";
 import { gtmState, guessContainer, listGtmContainers, pullGtm, selectGtmContainer } from "@/lib/plugin/gtmSite";
 import { markRequested } from "@/lib/plugin/applyFollowup";
 import { addSiteByUrl, isOtherSite, verifySite } from "@/lib/plugin/siteVerify";
@@ -384,7 +384,11 @@ async function handle(req, user, body) {
         if (ga4 && !ga) return json({ error: "That GA4 property is not in this Google account." }, 400);
         const r = await selectGoogleProperties(sid, { gsc_property: gsc, ga4_property: ga4, ga4_name: ga?.name || null });
         if (r.error) return json({ error: r.error }, 400);
-        return json({ ok: true, pull: await pullGoogle(found.site, await getGoogleConn(sid)) });
+        // The pull itself runs as an engine job (row 125): 202 + job_id, the page follows job_status.
+        const fresh = await getGoogleConn(sid);
+        if (fresh?.status !== "connected") return json({ ok: true, queued: false, pull: null });
+        const q = await enqueuePull(found.site, "google_pull", { by: `app:${String(user.email || "").toLowerCase()}` });
+        return q.ok ? json({ ok: true, queued: true, job_id: q.job_id, already: q.already }, 202) : json({ ok: true, queued: false, pull: null, error: q.error });
       }
       if (action === "google_window") {
         const r = await setGscWindow(sid, body.days);

@@ -859,8 +859,8 @@ async function _runLocal({ engineKeys, prompts, proxyCountry = "", regionLabel =
     // daily geo-session-refresh cron) sails through, so use it for chatgpt too, not just the
     // needsSession engines (gemini/copilot).
     if (!haveProfile && (cfg.needsSession || haveState)) {
-      if (haveState) storageState = stateFile;
-      else if (cfg.needsSession) { try { const { loadGeoSession } = await import("./sessions.js"); const s = await loadGeoSession(ek); if (s) storageState = s; } catch {} }
+      if (haveState) { try { const { readSessionFile } = await import("./sessions.js"); storageState = await readSessionFile(stateFile); } catch {} }
+      if (!storageState && cfg.needsSession) { try { const { loadGeoSession } = await import("./sessions.js"); const s = await loadGeoSession(ek); if (s) storageState = s; } catch {} }
       if (cfg.needsSession && !storageState) {
         for (const p of prompts) responses.push({ ...tagFor(p), error: `no session for ${ek} — capture (node scripts/geo-capture.mjs ${ek}) or store one (env GEO_SESSION_${ek.toUpperCase()} / Mongo).` });
         continue;

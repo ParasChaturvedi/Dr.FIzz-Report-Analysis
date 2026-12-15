@@ -198,10 +198,14 @@ async function latestRanks(siteId) {
     const row = { keyword: d.keyword, location: d.location || null, rank: d.rank ?? null, url: d.url || null, checked_at: iso(d.checked_at),
       source: d.source || null, error: d.error || null, found: d.found ?? null };
     const cur = out.get(k);
-    if (!cur) out.set(k, { ...row, last_ok: d.error ? null : undefined });
-    else if (cur.error && cur.last_ok === null && !d.error) cur.last_ok = row;
+    if (!cur) out.set(k, { ...row, last_ok: d.error ? null : undefined, previous: undefined, _oks: d.error ? 0 : 1 });
+    else {
+      if (cur.error && cur.last_ok === null && !d.error) cur.last_ok = row;
+      // previous: the successful check before the newest successful one (the rank tracker's change column).
+      if (!d.error) { cur._oks += 1; if (cur._oks === 2 && cur.previous === undefined) cur.previous = { rank: row.rank, checked_at: row.checked_at, found: row.found }; }
+    }
   }
-  return [...out.values()].map(({ last_ok, ...r }) => ({ ...r, last_ok: last_ok || null }));
+  return [...out.values()].map(({ last_ok, previous, _oks, ...r }) => ({ ...r, last_ok: last_ok || null, previous: previous || null }));
 }
 
 export async function buildDashboard(site, key) {

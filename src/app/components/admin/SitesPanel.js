@@ -593,7 +593,7 @@ function GoogleCard({ d, siteId, act, reload, canRun }) {
                 <option value="">{props.ga4 ? "Not this account" : "Could not load"}</option>
                 {(props.ga4 || []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select></label>
-            <button disabled={working || (!pick.gsc && !pick.ga4)} onClick={() => run({ action: "google_select", site_id: siteId, gsc_property: pick.gsc || null, ga4_property: pick.ga4 || null }, pullText)} style={btn(true)}>{working ? "Saving and pulling..." : "Save and pull data"}</button>
+            <button disabled={working || (!pick.gsc && !pick.ga4)} onClick={() => run({ action: "google_select", site_id: siteId, gsc_property: pick.gsc || null, ga4_property: pick.ga4 || null }, (r) => { if (r.queued && r.job_id) { pull.start(async () => r, {}, jobText); return "Saved. The pull is queued."; } return r.error ? `Saved. The pull could not be queued: ${r.error}` : pullText(r); })} style={btn(true)}>{working ? "Saving..." : "Save and pull data"}</button>
             {(props.errors || []).map((e, i) => <Notice key={i} tone="bad" className="w-full">{e}</Notice>)}
           </>}
         </div>

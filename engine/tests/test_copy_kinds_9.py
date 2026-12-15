@@ -156,3 +156,22 @@ def test_schema_rejects_nested_claim_types():
     bad, err = cw._check_schema(item, {"@context": "https://schema.org", "@type": "Organization", "name": "Acme Corp",
                                        "aggregateRating": {"@type": "AggregateRating", "ratingValue": 5}}, src)
     assert bad is None and err
+
+
+def test_body_section_for_thin_page():
+    f = {"rule_id": "content.thin", "url": "https://ex.test/svc", "problem": "thin", "evidence": {"metrics": {"word_count": 120}}}
+    assert copywriter.copy_kind(f) == "body_section"
+    page = {"title": "Roof repair", "h1": ["Roof repair"], "h2": ["Our process"], "main_lead": "We repair roofs in 2 days."}
+    it = copywriter.build_item("k", f, page)
+    assert it["kind"] == "body_section" and it["word_count"] == 120
+    assert copywriter.build_item("k", f, {}) is None  # nothing real to build from
+    src = json.dumps(it)
+    para = "We repair roofs and gutters for homes and small offices, starting with an inspection of the damage and a written plan you can check before any work begins on site."
+    v0, why = copywriter.check(it, {"heading": "What a roof repair includes", "paragraphs": [para, para + " Ask about [add your warranty]."]})
+    assert why is None and v0["heading"] == "What a roof repair includes"
+    v, e = copywriter._check_body(it, {"heading": "What a roof repair includes", "paragraphs": [para, para + " Ask about [add your warranty]."]}, src)
+    assert e is None and len(v["paragraphs"]) == 2
+    assert copywriter._check_body(it, {"heading": "Costs", "paragraphs": [para + " It costs 499 dollars.", para]}, src)[1]  # heading too short
+    assert copywriter._check_body(it, {"heading": "What it costs to fix", "paragraphs": [para + " It costs 499 dollars.", para + " Fast."]}, src)[1] == "number not in the page data"
+    assert copywriter._check_body(it, {"heading": "Our process", "paragraphs": [para, para + " ok"]}, src)[1] == "the page already has this heading"
+    assert copywriter.render("body_section", v).startswith("## What a roof repair includes\n\n")

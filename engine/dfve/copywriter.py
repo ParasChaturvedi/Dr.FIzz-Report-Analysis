@@ -14,6 +14,8 @@ from dfve/skills/*.md:
   schema_jsonld               JSON-LD for the schema.org types the page qualifies for; every value must be a
                               fact found on the page or in the business profile (no invented facts)
   llms_txt                    a site level /llms.txt built from the real crawled pages only
+  body_section                a new body section (an H2 and 2 to 4 paragraphs) for a thin page, built only from the
+                              page's own text, its headings and the finding's evidence (bracketed placeholders for gaps)
 
 Only answer_first (and titles and descriptions) can be 1-click applied (rules.APPLY_FIELDS); the other kinds are
 ready to paste.
@@ -76,6 +78,10 @@ SCHEMA_RULES = {"schema.missing", "geo.org_schema_missing"}
 LLMS_RULES = {"geo.llms_txt_missing"}
 EVIDENCE_RULES = {"evidence.unsourced_claims"}
 EVIDENCE_ITEMS = (2, 8)
+BODY_RULES = {"content.thin"}
+BODY_PARAS = (2, 4)
+BODY_PARA_WORDS = (30, 120)
+BODY_HEADING_WORDS = (2, 12)
 SCHEMA_MAX_CHARS = 4000
 LLMS_MAX_CHARS = 6000
 LLMS_MAX_PAGES = 40
@@ -89,6 +95,7 @@ KIND_SKILLS = {
     "evidence_block": ("seo-geo-content-writer-expert", "seo-geo-citation-reverse-engineer"),
     "schema_jsonld": ("seo-geo-content-writer-expert",),
     "llms_txt": ("seo-geo-linking-expert", "seo-geo-content-writer-expert"),
+    "body_section": ("seo-geo-content-writer-expert", "seo-geo-serp-gap-analyst"),
 }
 GENERIC_ANCHORS = {"click here", "read more", "learn more", "here", "this page", "more", "link", "this", "find out more", "see more"}
 _RANGE_DASH = re.compile(r"(?<=\d)\s*[\u2013\u2014]\s*(?=\d)")
@@ -330,6 +337,8 @@ def check(item: dict, draft):
         return _check_schema(item, draft, src)
     if kind == "llms_txt":
         return _check_llms(item, draft, src)
+    if kind == "body_section":
+        return _check_body(item, draft, src)
     return None, "unknown kind"
 
 
@@ -356,6 +365,29 @@ def _check_evidence(item: dict, draft, src: str):
     if invented_numbers(heading + " " + text, src):
         return None, "number not in the page data"
     return {"heading": heading, "text": text, "items": items, "source": source}, None
+
+
+def _check_body(item: dict, draft, src: str):
+    """A new body section: an H2 and 2 to 4 paragraphs, no number that is not in the page data, no dashes."""
+    if not isinstance(draft, dict):
+        return None, "not an object"
+    heading = _clean_line(draft.get("heading"), 120).lstrip("# ").strip()
+    if not (BODY_HEADING_WORDS[0] <= _words(heading) <= BODY_HEADING_WORDS[1]):
+        return None, "heading length"
+    paras = []
+    for x in draft.get("paragraphs") or []:
+        x = _clean_line(x, 1200) if isinstance(x, str) else ""
+        if x and BODY_PARA_WORDS[0] <= _words(x) <= BODY_PARA_WORDS[1] and x not in paras:
+            paras.append(x)
+    paras = paras[:BODY_PARAS[1]]
+    if len(paras) < BODY_PARAS[0]:
+        return None, "too few usable paragraphs"
+    if invented_numbers(heading + " " + " ".join(paras), src):
+        return None, "number not in the page data"
+    have = {_norm_fact(h) for h in item.get("headings") or [] if isinstance(h, str)}
+    if _norm_fact(heading) in have:
+        return None, "the page already has this heading"
+    return {"heading": heading, "paragraphs": paras}, None
 
 
 def _norm_fact(v: str) -> str:
@@ -466,6 +498,8 @@ def render(kind: str, value) -> str:
     """The ready-to-paste text stored on the recommendation."""
     if kind == "faq":
         return "\n\n".join(f"Q: {r['q']}\nA: {r['a']}" for r in value)
+    if kind == "body_section":
+        return "\n\n".join([f"## {value['heading']}"] + list(value.get("paragraphs") or []))
     if kind == "evidence_block":
         parts = [value.get("heading"), value.get("text")] + [f"- {x}" for x in value.get("items") or []]
         if value.get("source"):
@@ -500,6 +534,8 @@ def copy_kind(finding: dict) -> str | None:
         return "llms_txt"
     if rid in EVIDENCE_RULES:
         return "evidence_block"
+    if rid in BODY_RULES:
+        return "body_section"
     return None
 
 
@@ -648,6 +684,10 @@ def build_item(key: str, finding: dict, page: dict | None, pages: list[dict] | N
         item["claims"] = [c for c in claims if isinstance(c, str)][:8]
         if not item["claims"]:
             return None
+    if kind == "body_section":
+        if not (item["opening_text"] or item["headings"] or item["title"]):
+            return None  # nothing real on the page to build from: never a guess
+        item["word_count"] = metrics.get("word_count") or page.get("word_count")
     if kind in ("schema_jsonld", "llms_txt"):
         facts = profile_facts(profile)
         item["profile"] = facts or None
@@ -816,6 +856,13 @@ def _request(it: dict) -> dict:
                 "rules": f"{EVIDENCE_ITEMS[0]} to {EVIDENCE_ITEMS[1]} short facts taken from this item; never invent a source, "
                          "study, number or date: source is a bracketed placeholder such as [add the source of this figure]",
                 "answer_format": {"heading": "...", "text": "...", "items": ["..."], "source": "[...]"}}
+    if kind == "body_section":
+        return {**base, "write": "one new body section for this thin page", "word_count": it.get("word_count"),
+                "rules": f"one H2 heading ({BODY_HEADING_WORDS[0]} to {BODY_HEADING_WORDS[1]} words) the page does not have yet, "
+                         f"then {BODY_PARAS[0]} to {BODY_PARAS[1]} paragraphs of {BODY_PARA_WORDS[0]} to {BODY_PARA_WORDS[1]} words; "
+                         "answer the query first; facts only from this item (page text, headings, evidence); bracketed "
+                         "placeholders such as [add your price] for any fact that is missing; never invent numbers, names or claims",
+                "answer_format": {"heading": "...", "paragraphs": ["..."]}}
     if kind == "schema_jsonld":
         return {**base, "write": "JSON-LD structured data", "types": it.get("schema_types"), "business_profile": it.get("profile"),
                 "site": it.get("origin"),

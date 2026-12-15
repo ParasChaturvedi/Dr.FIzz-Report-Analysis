@@ -238,8 +238,17 @@ def _code_for_error(err: str) -> str:
     return "collector_error"
 
 
-def _location(engine: str, location: dict | None, proxy: str | None) -> dict:
+def _location(engine: str, location: dict | None, proxy: str | None, geo: dict | None = None) -> dict:
     iso = (location or {}).get("country_iso")
+    geo = geo if isinstance(geo, dict) else {}
+    # The collector pins every web-app engine to the site's country (locale, timezone, hl/gl and, with a
+    # per-country proxy user, the proxy exit). It reports what it really did as geo_target; in_market true
+    # means the request left from the target country, so the run is labelled with it. Otherwise it is not.
+    if engine not in ("google_aio", "claude") and iso and geo.get("country") and geo.get("in_market") is True:
+        how = (f"through the residential proxy pinned to {str(geo.get('proxy_country')).upper()}" if geo.get("egress") == "proxy"
+               else f"from the VPS network, which is in {str(geo.get('host_country') or '').upper()}")
+        return {"location": (location or {}).get("location_name"), "location_code": iso, "location_param": "geo_target",
+                "location_note": f"asked in the web app {how}, locale {geo.get('locale')}"}
     if engine == "google_aio":
         if iso:
             return {"location": (location or {}).get("location_name"), "location_code": iso, "location_param": "gl",
@@ -298,7 +307,7 @@ def parse_result(engine: str, data, location: dict | None = None) -> dict:
         "session_mode": data.get("session_mode") or ("api_logged_out" if is_api else "unknown"),
         "proxy": proxy, "language_code": None, "parse_confidence": data.get("parse_confidence"),
         "source": "vps_anthropic_api" if is_api else "vps_browser",
-        **_location(engine, location, proxy),
+        **_location(engine, location, proxy, data.get("geo_target")),
     }
     if is_api:
         out.update(web_search=True if urls else None, web_search_requested=True,

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from datetime import datetime, timezone
 
@@ -485,6 +486,32 @@ ARCHITECT_RULES = """Method (seo-geo-prompt-set-architect):
 - Quality check before answering: every prompt sounds like a real person, is specific to this market, is answerable by an AI engine with named sources or brands, and has no em dash or en dash."""
 
 
+_BUNDLE_PATH = os.path.join(os.path.dirname(__file__), "skills", "seo-geo-prompt-set-architect.bundle.md")
+_BUNDLE: list = []
+
+
+def architect_bundle() -> str:
+    """The FULL pinned seo-geo-prompt-set-architect bundle (SKILL.md + references + template), byte-identical to
+    src/lib/seo/geo/promptSetArchitect.bundle.js (scripts/test-architect-bundle.mjs). Empty when the file is missing."""
+    if not _BUNDLE:
+        try:
+            with open(_BUNDLE_PATH, encoding="utf-8") as f:
+                _BUNDLE.append(f.read())
+        except OSError:
+            _BUNDLE.append("")
+    return _BUNDLE[0]
+
+
+def architect_system() -> list | None:
+    """System blocks for the prompt-set call: the full bundle, cached (one write, then cheap reads on the follow-up)."""
+    b = architect_bundle()
+    if not b:
+        return None
+    return [{"type": "text", "text": "You run the seo-geo-prompt-set-architect skill below. Follow its method exactly, "
+             "then answer in the JSON shape the user message asks for (it overrides the skill's own output format).\n\n" + b,
+             "cache_control": {"type": "ephemeral"}}]
+
+
 def prompt_id_for(text: str) -> str:
     """Stable id: "p_" + 10 hex chars of sha1(prompt text lowercased). Same as promptIdFor in shortlistEdit.js."""
     return "p_" + hashlib.sha1(str(text or "").lower().encode("utf-8")).hexdigest()[:10]
@@ -520,8 +547,11 @@ def build_prompts_monthly(site: dict, kw_set: dict, gsc: dict | None, brand: lis
 def _claude(messages: list[dict]) -> str:
     import anthropic
     from . import paid_cache
-    msg = paid_cache.claude_create(anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY), "prompt_set",
-                                   model=config.COPY_MODEL, max_tokens=12000, messages=messages)
+    kw = {"model": config.COPY_MODEL, "max_tokens": 12000, "messages": messages}
+    system = architect_system()
+    if system:
+        kw["system"] = system
+    msg = paid_cache.claude_create(anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY), "prompt_set", **kw)
     _CLAUDE_CALLS[0] += 1
     return "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
 
@@ -635,7 +665,7 @@ def build_prompts(site: dict, kw_set: dict, gsc: dict | None, brand: list[str]) 
         + (f"Services the business sells (from its business profile): {', '.join(svc)}.\n" if svc else "")
         + (f"Target market: {market}. Phrase prompts as someone in that market would.\n" if market else "")
         + f"Write {n} prompts in total (never more than {MAX_PROMPTS}) a real buyer or researcher would type into ChatGPT, Gemini, Claude or Perplexity, used to measure whether AI answers cite or name this business.\n"
-        + ARCHITECT_RULES + "\n"
+        + (ARCHITECT_RULES if not architect_bundle() else "Method: the seo-geo-prompt-set-architect skill in the system prompt; key rules again:\n" + ARCHITECT_RULES) + "\n"
         "Rules: neutral and non-branded (never name this business or any competitor); natural, specific; no em dashes or en dashes; "
         f"split across three campaigns: {', '.join(CAMPAIGNS)}. "
         "Base every head prompt on one of the given keywords or questions and return it as source_query, plus target_url = the url given with it (or null).\n"
